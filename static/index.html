@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BTC Up/Down — предсказатель</title>
+  <link rel="stylesheet" href="/static/style.css?v=9">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+</head>
+<body>
+<div id="alert-overlay" class="alert-overlay" hidden></div>
+<div id="alert-banner" class="alert-banner" role="alert" hidden></div>
+<div id="trade-banner" class="trade-banner" hidden></div>
+<div id="balance-overlay" class="alert-overlay" hidden></div>
+<div id="balance-window" class="balance-window" role="alertdialog" aria-modal="true" hidden>
+  <div class="balance-title">Баланса не достаточно для продолжения торговли</div>
+  <p id="balance-window-text"></p>
+  <button type="button" id="balance-window-close">Закрыть</button>
+</div>
+<header>
+  <div class="header-main">
+    <h1 id="page-title">BTC Up/Down</h1>
+    <div id="tf-tabs" class="tabs tf-tabs" role="tablist" aria-label="Режим рынка"></div>
+  </div>
+  <div class="alert-controls">
+    <div id="alert-tf-toggles" class="alert-tf-toggles" title="Уведомления по режимам: у каждого своя лучшая стратегия"></div>
+    <button id="alert-unverified" type="button" title="Показывать баннер и звук до подтверждения стратегии (в базу сигнал пишется всегда)">Показ до подтверждения</button>
+    <label class="alert-volume" title="Громкость сигнала">
+      <span id="alert-volume-label">70%</span>
+      <input id="alert-volume" type="range" min="0" max="100" step="5" value="70">
+    </label>
+    <button id="alert-enable" type="button">Включить звук</button>
+    <button id="alert-test" type="button">Проверить</button>
+  </div>
+  <div id="watch-status" class="muted small"></div>
+  <div id="autotrade-bar" class="autotrade-bar">
+    <button id="auto-master" type="button">Запуск</button>
+    <button id="auto-keys" type="button" title="Проверить ключи из .env: вход и баланс, без ставки">Проверить ключи</button>
+    <span id="autotrade-bar-text" class="muted">автоставки: загрузка…</span>
+    <span id="autotrade-key-result" class="muted"></span>
+  </div>
+  <div id="summary" class="muted">загрузка…</div>
+  <div id="stale-banner" class="stale-banner" hidden></div>
+</header>
+
+<main>
+  <section class="grid two">
+    <article class="card" id="live-card">
+      <div class="card-head">
+        <h2>Текущее окно</h2>
+        <span id="live-range" class="muted"></span>
+      </div>
+      <div class="live-top">
+        <div>
+          <div class="label">До конца</div>
+          <div id="countdown" class="big">—</div>
+          <div class="progress"><div id="progress-bar"></div></div>
+        </div>
+        <div>
+          <div class="label">Цена ставки</div>
+          <div class="prices">
+            <span class="up">Up <b id="price-up">—</b></span>
+            <span class="down">Down <b id="price-down">—</b></span>
+          </div>
+          <div id="leader" class="muted"></div>
+        </div>
+        <div>
+          <div class="label">BTC</div>
+          <div id="btc-ptb" class="muted">Цена на старте: —</div>
+          <div id="btc-spot" class="muted">Binance: —</div>
+        </div>
+      </div>
+      <div id="forecast-current" class="forecast"></div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2>Следующее окно</h2>
+        <span id="next-range" class="muted"></span>
+      </div>
+      <div id="forecast-next" class="forecast"></div>
+      <p class="muted small">Модель для следующего окна считает цену старта равной текущему споту.
+        Серия берётся по последним разрешённым окнам.</p>
+    </article>
+  </section>
+
+  <section class="card" id="autotrade-card">
+    <div class="card-head">
+      <h2>Автоставки</h2>
+      <span id="autotrade-summary" class="muted"></span>
+    </div>
+    <p class="muted small">Показан только выбранный режим. Ставка идёт по его уведомлению.
+      Стоп в шапке останавливает все режимы и помнит, какие были включены. Бумага ордер не отправляет.
+      После победы прибавка обнуляется, множитель возвращается к ×1.
+      Каждый следующий проигрыш снова прибавляет или умножает.</p>
+    <div id="autotrade-controls" class="auto-grid"></div>
+    <h3 class="small">События</h3>
+    <ul id="autotrade-events" class="auto-events"></ul>
+    <h3 class="small">Журнал</h3>
+    <div class="table-wrap"><table id="autotrade-bets"></table></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Точность системы</h2>
+      <span class="muted">угадано = сторона с прогнозом больше 50% совпала с исходом</span>
+    </div>
+    <div id="accuracy" class="accuracy"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>История уведомлений</h2>
+      <span class="muted">лидер выбранного режима</span>
+    </div>
+    <div id="alert-history"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Последние исходы</h2>
+      <span id="rolling" class="muted"></span>
+    </div>
+    <div id="ribbon" class="ribbon"></div>
+    <p class="muted small">✓ — ставка угадала исход, ✗ — нет. Если по окну было уведомление, отметка по его ставке
+      (та же, что в «Истории уведомлений»). Если уведомления не было — по прогнозу системы до старта окна
+      (последний из блока «Следующее окно»; если сборщик его пропустил — первые секунды окна; для окон до запуска
+      сборщика — проверочный). Яркая отметка с жёлтой рамкой — уверенность прогноза системы от 55%,
+      бледная — около 50/50. Нажмите на окно, чтобы увидеть, как менялась цена ставки Up внутри окна.</p>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Цена ставки Up внутри окна</h2>
+      <span id="ticks-title" class="muted"></span>
+    </div>
+    <div class="chart-box"><canvas id="ticks-chart" aria-label="Цена ставки Up внутри окна"></canvas></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Статистика по периодам</h2>
+      <div class="tabs" role="tablist">
+        <button data-bucket="day" class="active">День</button>
+        <button data-bucket="week">Неделя</button>
+        <button data-bucket="month">Месяц</button>
+      </div>
+    </div>
+    <div class="chart-box"><canvas id="agg-chart" aria-label="Доля Up и число окон по периодам"></canvas></div>
+    <div class="table-wrap"><table id="agg-table"></table></div>
+  </section>
+
+  <section class="grid two">
+    <article class="card">
+      <h2>Доля Up по часу UTC</h2>
+      <div class="chart-box small-chart"><canvas id="hour-chart" aria-label="Доля Up по часу UTC"></canvas></div>
+    </article>
+    <article class="card">
+      <h2>Доля Up после серии</h2>
+      <div class="chart-box small-chart"><canvas id="streak-chart" aria-label="Доля Up после серии исходов"></canvas></div>
+      <p class="muted small">−3 = перед окном было три Down подряд, +3 = три Up подряд.</p>
+    </article>
+  </section>
+
+  <section class="grid two">
+    <article class="card">
+      <h2>До какой цены опускалась ставка победителя</h2>
+      <div class="chart-box small-chart"><canvas id="winner-chart" aria-label="Минимальная цена ставки победившей стороны"></canvas></div>
+      <p class="muted small">Последние 30 дней. Для окон до запуска сборщика история ставок редкая
+        (около 6 точек на окно), поэтому минимум грубый.</p>
+    </article>
+    <article class="card">
+      <h2>Качество прогноза</h2>
+      <div id="quality"></div>
+    </article>
+  </section>
+
+  <section class="card" id="selection-card">
+    <div class="card-head">
+      <h2>Отбор</h2>
+      <span id="selection-summary" class="muted"></span>
+    </div>
+    <p class="muted small">Только выбранный режим. Лидер берётся с первых двух третей окон.
+      Последняя треть его проверяет и сама лидера не назначает.</p>
+    <div id="selection-now"></div>
+    <ul id="selection-log" class="auto-events"></ul>
+  </section>
+
+  <details class="card details-card" id="strategies-card">
+    <summary class="details-summary">
+      <span class="details-title">Стратегии торговли</span>
+      <span id="strategies-summary" class="muted details-hint">метод × вход × правило</span>
+    </summary>
+    <div id="strategies" class="details-body"></div>
+  </details>
+
+  <details class="card details-card" id="effectiveness-card">
+    <summary class="details-summary">
+      <span class="details-title">Эффективность</span>
+      <span id="effectiveness-summary" class="muted details-hint">журнал ставок по режимам</span>
+    </summary>
+    <div id="effectiveness" class="details-body"></div>
+  </details>
+</main>
+
+<script src="/static/app.js?v=13"></script>
+</body>
+</html>

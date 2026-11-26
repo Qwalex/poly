@@ -1,0 +1,282 @@
+"""Публичные API Polymarket (Gamma, CLOB, crypto-price) для серий BTC Up/Down (режимы — app/timeframes.py)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+
+from app.timeframes import NEW_YORK, TF_5M, Timeframe
+
+log = logging.getLogger(__name__)
+
+GAMMA = "https://gamma-api.polymarket.com"
+CLOB = "https://clob.polymarket.com"
+CRYPTO_PRICE = "https://polymarket.com/api/crypto/crypto-price"
+
+# crypto-price отвечает "Timestamp too old" для окон старше 30 дней.
+CRYPTO_PRICE_MAX_AGE = 30 * 86400
+SERIES_PAGE = 100  # больше Gamma за один запрос не отдаёт
+
+
+def start_from_slug(slug: str) -> int:
+    return int(slug.rsplit("-", 1)[1])
+
+
+def _iso_ts(value: Any) -> int | None:
+    if not value:
+        return None
+    try:
+        return int(datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def _iso(ts: int) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+          "november", "december")
+_MONTH = "(" + "|".join(MONTHS) + ")"
+# bitcoin-up-or-down-may-28-1-am-et-candle, bitcoin-up-or-down-october-15-2026-1pm-et
+HOURLY_SLUG = re.compile(_MONTH + r"-(\d{1,2})(?:-(\d{4}))?-(\d{1,2})-?(am|pm)-et")
+# bitcoin-up-or-down-on-march-15-noon, bitcoin-up-or-down-on-june-1-2026 (дата — день конца окна)
+DAILY_SLUG = re.compile(r"-on-" + _MONTH + r"-(\d{1,2})(?:-(\d{4}))?")
+
+
+def _legacy_start(slug: str, tf: Timeframe, year_hint: int) -> int | None:
+    """Старт окна по текстовому slug: даты в Gamma у старых событий округлены и неточны."""
+    m = (DAILY_SLUG if tf.noon_et else HOURLY_SLUG).search(slug)
+    if not m:
+        return None
+    month, day = MONTHS.index(m.group(1)) + 1, int(m.group(2))
+    year = int(m.group(3)) if m.group(3) else year_hint
+    try:
+        if tf.noon_et:
+            return tf.prev_start(int(datetime(year, month, day, 12, tzinfo=NEW_YORK).timestamp()))
+        hour = int(m.group(4)) % 12 + (12 if m.group(5) == "pm" else 0)
+        return int(datetime(year, month, day, hour, tzinfo=NEW_YORK).timestamp())
+    except ValueError:
+        return None
+
+
+def _loads(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return default
+    return value
+
+
+def _float(value: Any) -> float | None:
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_event(event: dict, tf: Timeframe = TF_5M, legacy: bool = False) -> dict | None:
+    """Сводит событие Gamma к строке таблицы `windows`.
+
+    legacy — событие старого формата из выгрузки по серии (текстовый slug вида
+    bitcoin-up-or-down-october-15-2026-1pm-et): старт берётся из eventStartTime или из конца окна."""
+    slug = event.get("slug") or ""
+    if not event.get("markets"):
+        return None
+    market = event["markets"][0]
+    if slug.startswith(tf.slug_prefix):
+        start = start_from_slug(slug)
+        end = tf.next_start(start)
+    elif legacy:
+        end = _iso_ts(market.get("endDate") or event.get("endDate"))
+        start = _iso_ts(market.get("eventStartTime") or event.get("startTime"))
+        if start is not None and tf.window_start(start) == start:
+            # Разовые рынки другой длины в серии пропускаем.
+            if end is not None and abs(end - tf.next_start(start)) > tf.window // 2:
+                return None
+        else:
+            # У ранних событий старта нет, а конец округлён (у часовых — общий 12:00 UTC на весь день),
+            # поэтому окно берём из даты в slug.
+            year = datetime.fromtimestamp(end or 0, timezone.utc).year
+            start = _legacy_start(slug, tf, year)
+            if start is not None and end is not None and start > end + 2 * 86400:
+                start = _legacy_start(slug, tf, year - 1)
+            if start is None or tf.window_start(start) != start:
+                return None
+        end = tf.next_start(start)
+    else:
+        return None
+
+    outcomes = _loads(market.get("outcomes"), ["Up", "Down"])
+    prices = _loads(market.get("outcomePrices"), [])
+    tokens = _loads(market.get("clobTokenIds"), [])
+    up_idx = outcomes.index("Up") if "Up" in outcomes else 0
+    down_idx = outcomes.index("Down") if "Down" in outcomes else 1 - up_idx
+
+    outcome = "pending"
+    if market.get("closed") and isinstance(prices, list) and len(prices) == 2 and up_idx < len(prices):
+        up_price = _float(prices[up_idx])
+        # Закрытый рынок часто остаётся на 0.99/0.01, а не ровно на 0 и 1.
+        if up_price is not None and up_price >= 0.99:
+            outcome = "up"
+        elif up_price is not None and up_price <= 0.01:
+            outcome = "down"
+
+    meta = event.get("eventMetadata") or {}
+    price_to_beat = _float(meta.get("priceToBeat"))
+    final_price = _float(meta.get("finalPrice"))
+    volume = _float(market.get("volumeNum")) or _float(event.get("volume")) or 0.0
+    resolution_source = market.get("resolutionSource") or event.get("resolutionSource")
+    price_source = "binance" if "binance" in (resolution_source or "").lower() else "gamma"
+
+    return {
+        "start_ts": start,
+        "slug": slug,
+        "end_ts": end,
+        "event_id": str(event.get("id") or ""),
+        "condition_id": market.get("conditionId"),
+        "up_token": tokens[up_idx] if isinstance(tokens, list) and len(tokens) == 2 and up_idx < 2 else None,
+        "down_token": tokens[down_idx] if isinstance(tokens, list) and len(tokens) == 2 and 0 <= down_idx < 2 else None,
+        "resolution_source": resolution_source,
+        "price_to_beat": price_to_beat,
+        "final_price": final_price,
+        "btc_price_source": price_source if price_to_beat is not None else None,
+        "outcome": outcome,
+        "volume": volume,
+    }
+
+
+class PolymarketClient:
+    def __init__(self, concurrency: int = 4, timeout: float = 30.0, attempts: int = 5):
+        self._timeout = timeout
+        self._concurrency = concurrency
+        self._http = self._open()
+        self._sem = asyncio.Semaphore(concurrency)
+        self._attempts = attempts
+
+    def _open(self) -> httpx.AsyncClient:
+        # keepalive выключен: полузакрытый сокет в пуле сидит до таймаута на каждом запросе,
+        # и живой тик больше не публикует окно.
+        return httpx.AsyncClient(
+            timeout=self._timeout,
+            headers={"User-Agent": "polyhistory/0.1"},
+            trust_env=False,
+            limits=httpx.Limits(max_connections=self._concurrency * 2, max_keepalive_connections=0),
+        )
+
+    async def close(self) -> None:
+        await self._http.aclose()
+
+    async def _request(self, method: str, url: str, **kwargs) -> Any:
+        delay = 1.0
+        for attempt in range(self._attempts):
+            if attempt:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 20)
+            async with self._sem:
+                try:
+                    resp = await self._http.request(method, url, **kwargs)
+                except httpx.HTTPError as exc:
+                    log.warning("%s %s: %s %s", method, url, type(exc).__name__, exc)
+                    resp = None
+            if resp is not None:
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    log.warning("%s %s -> %s, повтор", method, url, resp.status_code)
+                elif resp.status_code >= 400:
+                    return {"_error": resp.status_code, "_body": resp.text[:300]}
+                else:
+                    return resp.json()
+        raise RuntimeError(f"{method} {url}: запрос не удался после повторов")
+
+    async def events_by_starts(self, starts: list[int], tf: Timeframe = TF_5M) -> list[dict]:
+        """Пакет событий по slug; отсутствующие окна API просто не возвращает."""
+        params = [("slug", tf.slug_for(s)) for s in starts] + [("limit", len(starts))]
+        data = await self._request("GET", f"{GAMMA}/events", params=params)
+        if not isinstance(data, list):
+            return []
+        return [w for w in (parse_event(e, tf) for e in data) if w]
+
+    async def event(self, start: int, tf: Timeframe = TF_5M) -> dict | None:
+        rows = await self.events_by_starts([start], tf)
+        return rows[0] if rows else None
+
+    async def series_events(self, tf: Timeframe, end_min: int, end_max: int) -> list[dict]:
+        """Окна серии с концом в [end_min, end_max] — в том числе старого формата с текстовыми slug."""
+        out, offset = [], 0
+        while True:
+            data = await self._request("GET", f"{GAMMA}/events", params={
+                "series_id": tf.series_id, "end_date_min": _iso(end_min), "end_date_max": _iso(end_max),
+                "order": "endDate", "ascending": "true", "limit": SERIES_PAGE, "offset": offset})
+            if not isinstance(data, list):
+                break
+            out += [w for w in (parse_event(e, tf, legacy=True) for e in data) if w]
+            if len(data) < SERIES_PAGE:
+                break
+            offset += SERIES_PAGE
+        return out
+
+    async def midpoints(self, tokens: list[str]) -> dict[str, float]:
+        data = await self._request("POST", f"{CLOB}/midpoints", json=[{"token_id": t} for t in tokens])
+        if not isinstance(data, dict) or "_error" in data:
+            return {}
+        return {k: float(v) for k, v in data.items() if _float(v) is not None}
+
+    async def quotes(self, tokens: list[str]) -> dict[str, dict]:
+        """Лучшие bid и ask: ask — цена, по которой можно купить сейчас, bid — продать.
+        В /prices сторона SELL отдаёт ask, BUY — bid."""
+        data = await self._request("POST", f"{CLOB}/prices",
+                                   json=[{"token_id": t, "side": s} for t in tokens for s in ("BUY", "SELL")])
+        if not isinstance(data, dict) or "_error" in data:
+            return {}
+        return {token: {"bid": _float(sides.get("BUY")), "ask": _float(sides.get("SELL"))}
+                for token, sides in data.items() if isinstance(sides, dict)}
+
+    async def clob_winner(self, condition_id: str) -> str | None:
+        """Победитель по CLOB (флаг winner у токена); часто появляется раньше, чем closed в Gamma."""
+        data = await self._request("GET", f"{CLOB}/markets/{condition_id}")
+        if not isinstance(data, dict) or "_error" in data:
+            return None
+        for token in data.get("tokens") or []:
+            if token.get("winner"):
+                outcome = str(token.get("outcome", "")).lower()
+                if outcome in ("up", "down"):
+                    return outcome
+        return None
+
+    async def prices_history(self, token: str, start_ts: int, end_ts: int) -> list[tuple[int, float]]:
+        data = await self._request(
+            "GET",
+            f"{CLOB}/prices-history",
+            params={"market": token, "startTs": start_ts, "endTs": end_ts, "fidelity": 1},
+        )
+        if not isinstance(data, dict):
+            return []
+        return [(int(p["t"]), float(p["p"])) for p in data.get("history", [])]
+
+    async def crypto_price(self, start_ts: int, tf: Timeframe = TF_5M, symbol: str = "BTC") -> dict | None:
+        """openPrice = цена на старте окна (price to beat), closePrice = итоговая цена.
+
+        symbol по умолчанию BTC. У режимов без crypto_price_variant метод по-прежнему ничего не делает."""
+        if not tf.crypto_price_variant:
+            return None
+        data = await self._request(
+            "GET",
+            CRYPTO_PRICE,
+            params={"symbol": symbol, "eventStartTime": start_ts, "variant": tf.crypto_price_variant},
+        )
+        if not isinstance(data, dict) or "_error" in data or "error" in data:
+            return None
+        return {
+            "open": _float(data.get("openPrice")),
+            "close": _float(data.get("closePrice")),
+            "completed": bool(data.get("completed")),
+        }
