@@ -89,13 +89,15 @@ async def _backfill_legacy(conn: sqlite3.Connection, client: PolymarketClient, t
     return total
 
 
-async def backfill_klines(conn: sqlite3.Connection, http: httpx.AsyncClient) -> int:
-    total = await _backfill_klines_head(conn, http)
+async def backfill_klines(conn: sqlite3.Connection, http: httpx.AsyncClient,
+                          symbol: str = "BTCUSDT", start_ts: int | None = None) -> int:
+    floor = KLINES_START_TS if start_ts is None else start_ts
+    total = await _backfill_klines_head(conn, http, symbol, floor)
     last = conn.execute("SELECT MAX(ts) FROM klines").fetchone()[0]
-    start = (last + 60) if last else KLINES_START_TS
+    start = (last + 60) if last else floor
     now = int(time.time())
     while start < now - 60:
-        rows = await fetch_klines(http, start, MAX_LIMIT)
+        rows = await fetch_klines(http, start, MAX_LIMIT, symbol=symbol)
         # Незакрытая текущая минута не сохраняется.
         rows = [r for r in rows if r[0] + 60 <= now]
         if not rows:
@@ -104,19 +106,21 @@ async def backfill_klines(conn: sqlite3.Connection, http: httpx.AsyncClient) -> 
         total += len(rows)
         start = rows[-1][0] + 60
         if total % 50000 < MAX_LIMIT:
-            log.info("свечи BTC: до %s, всего %d", time.strftime("%Y-%m-%d %H:%M", time.gmtime(start)), total)
+            log.info("свечи %s: до %s, всего %d", symbol,
+                     time.strftime("%Y-%m-%d %H:%M", time.gmtime(start)), total)
     return total
 
 
-async def _backfill_klines_head(conn: sqlite3.Connection, http: httpx.AsyncClient) -> int:
-    """Свечи раньше уже сохранённых — до KLINES_START_TS (старые серии 1h/1d начинаются раньше 5m)."""
-    cursor = db.get_meta(conn, "klines_head_cursor", KLINES_START_TS)
+async def _backfill_klines_head(conn: sqlite3.Connection, http: httpx.AsyncClient,
+                                symbol: str = "BTCUSDT", floor: int = KLINES_START_TS) -> int:
+    """Свечи раньше уже сохранённых — до начала серии (у BTC старые 1h/1d раньше 5m)."""
+    cursor = db.get_meta(conn, "klines_head_cursor", floor)
     total = 0
     while True:
         stop = conn.execute("SELECT MIN(ts) FROM klines WHERE ts >= ?", (cursor,)).fetchone()[0]
         if stop is None or stop <= cursor:
             break
-        rows = [r for r in await fetch_klines(http, cursor, MAX_LIMIT) if r[0] < stop]
+        rows = [r for r in await fetch_klines(http, cursor, MAX_LIMIT, symbol=symbol) if r[0] < stop]
         if not rows:
             break
         db.upsert_klines(conn, rows)
@@ -124,7 +128,8 @@ async def _backfill_klines_head(conn: sqlite3.Connection, http: httpx.AsyncClien
         cursor = rows[-1][0] + 60
         db.set_meta(conn, "klines_head_cursor", cursor)
         if total % 50000 < MAX_LIMIT:
-            log.info("ранние свечи BTC: до %s, всего %d", time.strftime("%Y-%m-%d", time.gmtime(cursor)), total)
+            log.info("ранние свечи %s: до %s, всего %d", symbol,
+                     time.strftime("%Y-%m-%d", time.gmtime(cursor)), total)
     return total
 
 

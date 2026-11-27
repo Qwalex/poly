@@ -17,8 +17,43 @@ const TF_LABELS = { "5m": "5 минут", "15m": "15 минут", "1h": "1 ча�
 let bucket = "day";
 let selectedSlug = null;
 let liveState = null;
-let currentTf = (location.hash.replace(/^#/, "") || "5m");
-if (!TF_LABELS[currentTf]) currentTf = "5m";
+const ASSETS = {
+  btc: { name: "BTC", frames: ["5m", "15m", "1h", "4h", "1d"] },
+  eth: { name: "ETH", frames: ["5m", "15m", "1h", "4h", "1d"] },
+  sol: { name: "SOL", frames: ["5m", "15m", "1h", "4h", "1d"] },
+  xrp: { name: "XRP", frames: ["5m", "15m", "1h", "4h", "1d"] },
+  xau: { name: "золото", frames: ["15m", "1h"] },
+};
+function frameOf(tf) {
+  const i = String(tf || "").lastIndexOf("-");
+  return i === -1 ? tf : tf.slice(i + 1);
+}
+function assetOf(tf) {
+  const i = String(tf || "").lastIndexOf("-");
+  return i === -1 ? "btc" : tf.slice(0, i);
+}
+function readLocation() {
+  const raw = location.hash.replace(/^#/, "");
+  if (TF_LABELS[raw]) return { asset: "btc", tf: raw };
+  const m = raw.match(/^(eth|sol|xrp|xau)\/(5m|15m|1h|4h|1d)$/);
+  if (m && ASSETS[m[1]].frames.includes(m[2])) return { asset: m[1], tf: `${m[1]}-${m[2]}` };
+  return { asset: "btc", tf: "5m" };
+}
+const _opened = readLocation();
+let currentAsset = _opened.asset;
+let currentTf = _opened.tf;
+function apiOrigin() {
+  const onAlt = location.port === "8051";
+  if (currentAsset === "btc") return onAlt ? "http://127.0.0.1:8050" : "";
+  return onAlt ? "" : "http://127.0.0.1:8051";
+}
+function apiUrl(url) {
+  if (/^https?:/.test(url)) return url;
+  return apiOrigin() + url;
+}
+function pageName() {
+  return `${ASSETS[currentAsset].name} Up/Down ${TF_LABELS[frameOf(currentTf)] || frameOf(currentTf)}`;
+}
 let windowSec = 300;
 // Живой край сигналов системы (¢ на акцию) из /api/accuracy; ниже 2 ¢ — предупреждение в «Что делать».
 let liveSignalEdge = null;
@@ -46,9 +81,10 @@ const hm = (ts) => new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-di
 const dt = (ts) => new Date(ts * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 
 function withTf(url) {
-  if (/[?&]tf=/.test(url)) return url;
-  const join = url.includes("?") ? "&" : "?";
-  return `${url}${join}tf=${encodeURIComponent(currentTf)}`;
+  const full = apiUrl(url);
+  if (/[?&]tf=/.test(full)) return full;
+  const join = full.includes("?") ? "&" : "?";
+  return `${full}${join}tf=${encodeURIComponent(currentTf)}`;
 }
 
 function slowFetchText(e) {
@@ -79,38 +115,88 @@ function axisUnit(seconds) {
   return { div: 1, label: "секунды от начала окна" };
 }
 
-function setTf(tf) {
-  if (!TF_LABELS[tf] || tf === currentTf) return;
-  currentTf = tf;
-  location.hash = tf;
+function resetViews() {
   selectedSlug = null;
   liveState = null;
+  autoSnapshot = null;
   Object.keys(windowsBySlug).forEach((k) => delete windowsBySlug[k]);
   Object.keys(charts).forEach((id) => { charts[id].destroy(); delete charts[id]; });
-  $("page-title").textContent = `BTC Up/Down ${TF_LABELS[tf]}`;
-  document.title = `BTC Up/Down ${tf} — предсказатель`;
-  document.querySelectorAll("#tf-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tf === tf));
-  renderWatch(watchByTf[tf]);
-  if (autoSnapshot) paintAuto(autoSnapshot);
-  refreshSelection();
-  refreshLive().then(refreshSlow);
 }
 
-function renderTfTabs(list) {
-  const el = $("tf-tabs");
+function applyScreen() {
+  const title = pageName();
+  $("page-title").textContent = title;
+  document.title = `${title} — предсказатель`;
+  const spot = $("spot-label");
+  if (spot) spot.textContent = ASSETS[currentAsset].name;
+  renderAssetTabs();
+  renderTfTabs();
+  renderAlertTfToggles();
+  renderWatch(watchByTf[currentTf]);
+  if (alertSources.origin !== apiOrigin()) {
+    if (alertSources.all) {
+      alertSources.all.close();
+      delete alertSources.all;
+    }
+    connectAlerts();
+  }
+  refreshSelection();
+  refreshLive().then(refreshSlow);
+  refreshWatchAll();
+  refreshAutotrade();
+}
+
+function setTf(tf) {
+  const frame = frameOf(tf);
+  if (!TF_LABELS[frame]) return;
+  const next = currentAsset === "btc" ? frame : `${currentAsset}-${frame}`;
+  if (!ASSETS[currentAsset].frames.includes(frame) || next === currentTf) return;
+  currentTf = next;
+  location.hash = currentAsset === "btc" ? frame : `${currentAsset}/${frame}`;
+  resetViews();
+  applyScreen();
+}
+
+function setAsset(key) {
+  if (!ASSETS[key] || key === currentAsset) return;
+  currentAsset = key;
+  const frame = ASSETS[key].frames.includes(frameOf(currentTf)) ? frameOf(currentTf) : ASSETS[key].frames[0];
+  currentTf = key === "btc" ? frame : `${key}-${frame}`;
+  location.hash = key === "btc" ? frame : `${key}/${frame}`;
+  resetViews();
+  applyScreen();
+}
+
+function renderAssetTabs() {
+  const el = $("asset-tabs");
+  if (!el) return;
   el.innerHTML = "";
-  (list || Object.keys(TF_LABELS).map((key) => ({ key, label: TF_LABELS[key] }))).forEach((tf) => {
+  Object.entries(ASSETS).forEach(([key, asset]) => {
     const b = document.createElement("button");
     b.type = "button";
-    b.dataset.tf = tf.key;
-    b.textContent = tf.key;
-    b.title = tf.label || TF_LABELS[tf.key];
-    if (tf.key === currentTf) b.classList.add("active");
-    b.onclick = () => setTf(tf.key);
+    b.textContent = asset.name;
+    b.classList.toggle("active", key === currentAsset);
+    b.onclick = () => setAsset(key);
     el.appendChild(b);
   });
-  $("page-title").textContent = `BTC Up/Down ${TF_LABELS[currentTf]}`;
-  document.title = `BTC Up/Down ${currentTf} — предсказатель`;
+}
+
+function renderTfTabs() {
+  const el = $("tf-tabs");
+  el.innerHTML = "";
+  ASSETS[currentAsset].frames.forEach((frame) => {
+    const key = currentAsset === "btc" ? frame : `${currentAsset}-${frame}`;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.dataset.tf = key;
+    b.textContent = frame;
+    b.title = TF_LABELS[frame];
+    if (key === currentTf) b.classList.add("active");
+    b.onclick = () => setTf(key);
+    el.appendChild(b);
+  });
+  $("page-title").textContent = pageName();
+  document.title = `${pageName()} — предсказатель`;
 }
 
 function chart(id, config) {
@@ -300,31 +386,33 @@ function renderForecast(el, f) {
     probRow("Система", f.system, f.system != null && Math.max(f.system, 1 - f.system) >= SIGNAL_LEVEL
       ? `<b>сигнал: ${f.system > 0.5 ? "Up" : "Down"}</b> · модель + рынок`
       : "модель + рынок; уверенность ниже 55% — не сигнал") +
-    rsiEmaBlock(f.rsi_ema, currentTf);
+    rsiEmaBlock(f.rsi_ema, frameOf(currentTf));
 }
 
 function contextNote() {
   const tail = " «Заметно» — отличие от 50% больше двух стандартных ошибок. В совет это не входит.";
-  if (currentTf === "1d") {
+  const scale = frameOf(currentTf);
+  if (scale === "1d") {
     return "Для дня смотрим дневные RSI и EMA и тренд за сутки, 3 и 7 дней. Ход внутри дня в модель не подставляется." + tail;
   }
-  if (currentTf === "1h") {
+  if (scale === "1h") {
     return "Для часа смотрим RSI и EMA по часовым, 4-часовым и дневным свечам, тренд — за 4 часа, сутки и 3 дня." + tail;
   }
-  if (currentTf === "4h") {
+  if (scale === "4h") {
     return "Для 4 часов смотрим RSI и EMA по 4-часовым и дневным свечам, тренд — за сутки и 3 дня." + tail;
   }
   return "На всей истории после сильного роста за 1–4 ч чаще был откат, после падения — отскок, а не продолжение; с октября 2026 перекос пропал. В модели тренд ухудшал прогноз на проверке, поэтому на 5 и 15 минутах её не меняли." + tail;
 }
 
 function modelNote() {
-  if (currentTf === "1d") {
+  const scale = frameOf(currentTf);
+  if (scale === "1d") {
     return "логистическая регрессия: ход BTC от цены старта, RSI, Боллинджер и MACD по дневным свечам, серия, час";
   }
-  if (currentTf === "1h") {
+  if (scale === "1h") {
     return "логистическая регрессия: ход BTC от цены старта, RSI, Боллинджер и MACD по часовым свечам, серия, час";
   }
-  if (currentTf === "4h") {
+  if (scale === "4h") {
     return "логистическая регрессия: ход BTC от цены старта, RSI, Боллинджер и MACD по 4-часовым свечам, серия, час";
   }
   return "логистическая регрессия: ход BTC от цены старта, RSI, Боллинджер, MACD, серия, час";
@@ -737,7 +825,7 @@ async function refreshStrategies() {
   const intro = `<p class="muted small">Окон с исходом: <b>${r.windows}</b>${since}. Первый тик в 10 с от входа;
     подбор — 2/3 окон, проверка — треть. Подтверждение: ≥${r.min_bets} ставок на проверке и нижняя граница ROI &gt; 0.
     «Эффективность» — обзор журнала по всей выборке, ставку не разрешает. ${currentTf === "1h"
-    ? "На часе уведомления идут по лидеру подбора: рынок, через 1 мин, всегда вероятная сторона. Это лучшая доходность на подборе. Проверка её ещё не подтвердила, поэтому «Что делать» и ордера её не исполняют."
+    ? "На часе уведомление: рынок, через 15 мин после старта, всегда вероятная сторона. Подбор выбирал первую минуту. Проверка 15-ю минуту не подтвердила."
     : "Уведомления идут по одному правилу: система за 15 с, только если котировка не выше её вероятности. Допуск цены остаётся на ордере. Новые окна после 25 ноября подтверждают правило при нижней границе ROI &gt; 0."}
     WATCH («модель за 10 с») в таблице сравнения остаётся, пока проверка режима его не подтвердит. Совет «Что делать» ждёт того же подтверждения.</p>`;
   const entryName = (e) => (e < 0 ? `${e} с` : e === 0 ? "старт" : `+${e} с`);
@@ -833,7 +921,7 @@ function trendBestCell(item) {
 async function refreshEffectiveness() {
   let r;
   try {
-    const res = await fetch("/api/effectiveness");
+    const res = await fetch(apiUrl("/api/effectiveness"));
     if (!res.ok) throw new Error(res.status);
     r = await res.json();
   } catch (e) {
@@ -909,7 +997,7 @@ async function refreshEffectiveness() {
       <tr><th>Режим</th><th>Окон</th><th>ROI проверки</th><th>Лидер подбора</th><th>Статус</th></tr>
       ${summaryRows || "<tr><td colspan=\"5\" class=\"muted\">нет данных</td></tr>"}
     </table></div>
-    <h3 class="small">Методы (${TF_LABELS[currentTf] || currentTf})</h3>
+    <h3 class="small">Методы (${TF_LABELS[frameOf(currentTf)] || currentTf})</h3>
     <div class="table-plain"><table>
       <tr><th>Метод</th><th>Угадано</th><th>Brier</th><th>Край над ценой</th></tr>
       ${methodRows}
@@ -993,7 +1081,7 @@ let audioCtx = null;
 let alertShown = null;
 let titleTimer = null;
 let beepTimer = null;
-const baseTitle = () => `BTC Up/Down ${currentTf} — предсказатель`;
+const baseTitle = () => `${pageName()} — предсказатель`;
 let alertVolume = (() => {
   const v = Number(localStorage.getItem("alertVolume"));
   return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.7;
@@ -1075,29 +1163,32 @@ function reloadAlertTf() {
 }
 
 function alertEnabled(tf) {
-  return Boolean(TF_LABELS[tf] && alertTf[tf]);
+  const frame = frameOf(tf);
+  if (!TF_LABELS[frame] || assetOf(tf) !== currentAsset) return false;
+  return alertTf[tf] !== false;
 }
 
 function renderAlertTfToggles() {
   const el = $("alert-tf-toggles");
   if (!el) return;
   el.innerHTML = "";
-  Object.keys(TF_LABELS).forEach((tf) => {
+  ASSETS[currentAsset].frames.forEach((frame) => {
+    const tf = currentAsset === "btc" ? frame : `${currentAsset}-${frame}`;
     const w = watchByTf[tf];
     const ready = Boolean(w && w.verified);
     const b = document.createElement("button");
     b.type = "button";
     b.dataset.tf = tf;
-    b.textContent = tf;
-    b.classList.toggle("on", Boolean(alertTf[tf]));
+    b.textContent = frame;
+    b.classList.toggle("on", alertEnabled(tf));
     b.classList.toggle("ready", ready);
     b.classList.toggle("waiting", Boolean(w) && !ready);
     const t = (w && w.test) || {};
-    b.title = (alertTf[tf] ? "уведомления включены" : "уведомления выключены") +
-      ` · ${TF_LABELS[tf]}` +
+    b.title = (alertEnabled(tf) ? "уведомления включены" : "уведомления выключены") +
+      ` · ${TF_LABELS[frame]}` +
       (w ? (ready ? " · сигнал готов" : ` · ждёт подтверждения ${t.n || 0}/${w.min_bets || 30}`) : "");
     b.onclick = () => {
-      alertTf[tf] = !alertTf[tf];
+      alertTf[tf] = !alertEnabled(tf);
       saveAlertTf();
       if (!alertTf[tf]) pruneDisabledAlerts();
       renderAlertTfToggles();
@@ -1110,7 +1201,9 @@ function renderAlertTfToggles() {
 function renderWatch(w) {
   const el = $("watch-status");
   if (!el) return;
-  const enabled = Object.keys(TF_LABELS).filter((tf) => alertTf[tf]);
+  const enabled = ASSETS[currentAsset].frames
+    .map((frame) => (currentAsset === "btc" ? frame : `${currentAsset}-${frame}`))
+    .filter((tf) => alertEnabled(tf));
   if (!enabled.length) {
     el.textContent = "уведомления выключены для всех режимов — включите 5m / 15m / 1h / 4h / 1d кнопками выше";
     return;
@@ -1266,8 +1359,9 @@ function handleAlert(a, tf) {
   reloadAlertTf();
   // Канал (SSE, опрос, страница) и подпись сигнала должны быть оба включены:
   // иначе 5m, пришедший с подписью другого режима, проходит фильтр «только 1h».
-  const channel = TF_LABELS[tf] ? tf : null;
-  const payload = TF_LABELS[a.tf] ? a.tf : null;
+  const known = (name) => (TF_LABELS[frameOf(name)] && ASSETS[assetOf(name)] ? name : null);
+  const channel = known(tf);
+  const payload = known(a.tf);
   const keyTf = payload || channel;
   if (!keyTf || (channel && !alertEnabled(channel)) || (payload && !alertEnabled(payload))) return;
   const key = `${keyTf}:${a.start_ts}`;
@@ -1289,7 +1383,7 @@ async function pollAlerts() {
   if (alertsInflight) return;
   alertsInflight = true;
   try {
-    const r = await fetch("/api/alerts/active", {cache: "no-store", signal: AbortSignal.timeout(8000)});
+    const r = await fetch(apiUrl("/api/alerts/active"), {cache: "no-store", signal: AbortSignal.timeout(8000)});
     if (!r.ok) return;
     const data = await r.json();
     Object.entries(data || {}).forEach(([tf, a]) => {
@@ -1300,10 +1394,11 @@ async function pollAlerts() {
 }
 
 function connectAlerts() {
-  // Один поток на все режимы. Четыре EventSource забивали лимит соединений, и /api/live не доходил.
+  // Один поток на все режимы выбранного актива. Четыре EventSource забивали лимит соединений.
   if (alertSources.all) return;
-  const source = new EventSource("/api/alerts?tf=all");
+  const source = new EventSource(apiUrl("/api/alerts?tf=all"));
   alertSources.all = source;
+  alertSources.origin = apiOrigin();
   source.onmessage = (e) => {
     try {
       const msg = JSON.parse(e.data);
@@ -1327,7 +1422,7 @@ async function refreshWatchAll() {
   if (watchInflight) return;
   watchInflight = true;
   try {
-    const r = await fetch("/api/watch", {cache: "no-store", signal: AbortSignal.timeout(8000)});
+    const r = await fetch(apiUrl("/api/watch"), {cache: "no-store", signal: AbortSignal.timeout(8000)});
     if (!r.ok) return;
     const data = await r.json();
     watchByTf = data || {};
@@ -1363,8 +1458,12 @@ window.addEventListener("storage", (e) => {
   renderWatch(watchByTf[currentTf]);
 });
 window.addEventListener("hashchange", () => {
-  const tf = location.hash.replace(/^#/, "");
-  if (TF_LABELS[tf] && tf !== currentTf) setTf(tf);
+  const next = readLocation();
+  if (next.asset === currentAsset && next.tf === currentTf) return;
+  currentAsset = next.asset;
+  currentTf = next.tf;
+  resetViews();
+  applyScreen();
 });
 
 let lastAlertSummary = "";
@@ -1383,8 +1482,8 @@ function alertIndicators(r, tf) {
     prob("рынок", r.p_market), prob("история", r.p_history), prob("модель", r.p_model),
     prob("система", r.p_system), prob("Chainlink", r.p_fair),
   ].join(" · ");
-  const trends = (TREND_SCALES[tf] || TREND_SCALES["5m"]).map(([name, key]) => trend(name, r[key])).join(" · ");
-  const bars = rsiEmaBlock(r, tf);
+  const trends = (TREND_SCALES[frameOf(tf)] || TREND_SCALES["5m"]).map(([name, key]) => trend(name, r[key])).join(" · ");
+  const bars = rsiEmaBlock(r, frameOf(tf));
   return `${probs}<br>тренд ${trends}${bars ? `<br>${bars}` : ""}`;
 }
 
@@ -1431,7 +1530,7 @@ async function refreshAlertHistory() {
       lastAlertSummary = "";
       renderWatch(watchByTf[tf]);
     }
-    const label = TF_LABELS[tf] || tf;
+    const label = TF_LABELS[frameOf(tf)] || tf;
     if (!rows.length) {
       el.innerHTML = `<p class="muted">Для ${label} пока пусто. Сигнал пишется в момент входа лучшей стратегии этого режима.
         Баннер: «Звук включён» и при необходимости «Показ до подтверждения».</p>`;
@@ -1579,7 +1678,7 @@ async function autoJSON(url, options) {
   if (typeof AbortSignal !== "undefined" && AbortSignal.timeout && !opts.signal) {
     opts.signal = AbortSignal.timeout(8000);
   }
-  const response = await fetch(url, opts);
+  const response = await fetch(apiUrl(url), opts);
   if (!response.ok) {
     let detail = "";
     try { detail = (await response.json()).detail || ""; } catch { /* тело не json */ }
@@ -1637,7 +1736,7 @@ function renderAutoBar(data) {
   const own = !row ? "" : row.enabled
     ? ` · ${row.mode === "live" ? "живые" : "бумага"} ${usd(row.next_stake)}`
     : " · выключен";
-  text.textContent = `${TF_LABELS[currentTf] || currentTf} · ${running ? "запуск" : "стоп"} · ${keys}${balance}${client}${own}`;
+  text.textContent = `${TF_LABELS[frameOf(currentTf)] || currentTf} · ${running ? "запуск" : "стоп"} · ${keys}${balance}${client}${own}`;
 }
 
 function renderAutoControls(data) {
@@ -1646,7 +1745,7 @@ function renderAutoControls(data) {
   if (!root) return;
   const row = data.timeframes[currentTf];
   const running = data.master.running ? "запуск" : "стоп";
-  if (summary) summary.textContent = row ? `${TF_LABELS[currentTf]} · ${row.status} · ${running}` : running;
+  if (summary) summary.textContent = row ? `${TF_LABELS[frameOf(currentTf)]} · ${row.status} · ${running}` : running;
   const sameTab = root.dataset.tf === currentTf;
   if (sameTab && (autoBusy || root.contains(document.activeElement))) return;
   if (!row) return;
@@ -1668,7 +1767,7 @@ function autoCard(data, tf) {
     ? `<p class="muted small">последний пропуск: ${esc(row.last_skip.reason)}</p>` : "";
   return `<article class="auto-tf${row.enabled ? " on" : ""}${row.mode === "live" ? " live" : ""}" data-tf="${tf}">
     <div class="auto-tf-head">
-      <label><input type="checkbox" data-field="enabled" ${row.enabled ? "checked" : ""}> ${esc(TF_LABELS[tf])}</label>
+      <label><input type="checkbox" data-field="enabled" ${row.enabled ? "checked" : ""}> ${esc(TF_LABELS[frameOf(tf)] || tf)}</label>
       <b>${esc(row.status)}</b>
     </div>
     ${warn}
@@ -1756,7 +1855,7 @@ async function resetAutoDay(tf) {
   const row = autoSnapshot && autoSnapshot.timeframes[tf];
   const now = row ? signedUsd(row.today_pnl) : "—";
   const limit = row ? usd(row.daily_loss_usd) : "—";
-  const name = TF_LABELS[tf] || tf;
+  const name = TF_LABELS[frameOf(tf)] || tf;
   if (!window.confirm(`Сбросить дневной счёт ${name}? Сейчас ${now}, лимит ${limit} останется. Дальше в лимит войдут только новые результаты. Режим сам не включится.`)) return;
   error.textContent = "";
   try {
@@ -1896,7 +1995,7 @@ function renderAutoBets(data) {
 }
 
 async function openAutoAlert(tf, start) {
-  if (TF_LABELS[tf] && tf !== currentTf) setTf(tf);
+  if (tf !== currentTf && TF_LABELS[frameOf(tf)]) setTf(tf);
   await refreshAlertHistory();
   const card = document.querySelector(`[data-alert="${tf}-${start}"]`);
   if (!card) return;
@@ -1963,7 +2062,10 @@ $("auto-master").onclick = toggleAutoMaster;
 $("balance-window-close").onclick = hideBalanceWindow;
 $("auto-keys").onclick = testAutoKeys;
 
-getJSON("/api/timeframes").then(renderTfTabs).catch(() => renderTfTabs());
+renderAssetTabs();
+renderTfTabs();
+const spotLabel = $("spot-label");
+if (spotLabel) spotLabel.textContent = ASSETS[currentAsset].name;
 connectAlerts();
 pollAlerts();
 refreshWatchAll();

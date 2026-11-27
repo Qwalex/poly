@@ -32,7 +32,8 @@ from app.collector import BarsCache, Collector
 from app.futures import backfill_futures
 from app.model import Predictor, hit_rate, train
 from app.polymarket import PolymarketClient
-from app.timeframes import TF_5M, TF_OR_ALL, TF_PATTERN, TIMEFRAMES, Timeframe
+from app.runtime import Host, current_host
+from app.timeframes import Timeframe
 from app.telegram_bot import run_telegram
 from app.trading import AutoTrader
 
@@ -78,6 +79,31 @@ def _load_env(override: bool = False) -> None:
 _load_env()
 
 state: dict = {}
+HOST: Host = current_host()
+# Ключ режима: 5m или eth-5m. Проверка вхождения — в _frame, чтобы один код обслуживал оба процесса.
+_TF_RE = r"^[a-z0-9]+(?:-[a-z0-9]+)?$"
+_TF_ALL_RE = r"^(?:all|[a-z0-9]+(?:-[a-z0-9]+)?)$"
+
+
+def _frame(tf: str) -> Timeframe:
+    frame = HOST.frames.get(tf)
+    if frame is None:
+        raise HTTPException(404, "неизвестный режим")
+    return frame
+
+
+def _same(tf: Timeframe) -> bool:
+    """Окна и общие свечи лежат в одном файле. Так устроен только 5m BTC."""
+    return HOST.market_for(tf).path.resolve() == tf.db_path.resolve()
+
+
+def _open_market(tf: Timeframe):
+    """Своё соединение со свечами режима. Соединение сборщика из пула потоков не берём."""
+    return db.connect(HOST.market_for(tf).path, init=False, shared=False)
+
+
+def _open_auto():
+    return db.connect(HOST.auto_path, init=False, shared=False)
 
 
 def _slot(tf: Timeframe) -> dict:
@@ -85,8 +111,8 @@ def _slot(tf: Timeframe) -> dict:
 
 
 def _train_job(tf: Timeframe) -> dict | None:
-    conn = db.connect(tf.db_path, shared=tf is TF_5M)
-    shared = conn if tf is TF_5M else db.connect(init=False)
+    conn = db.connect(tf.db_path, init=False, shared=False)
+    shared = conn if _same(tf) else _open_market(tf)
     try:
         return train(conn, tf, shared)
     finally:
@@ -97,7 +123,7 @@ def _train_job(tf: Timeframe) -> dict | None:
 
 def _strategies_job(tf: Timeframe) -> dict:
     conn = db.connect(tf.db_path, init=False, shared=False)
-    shared = db.connect(init=False) if tf is not TF_5M else conn
+    shared = conn if _same(tf) else _open_market(tf)
     try:
         entries = tf.entries
         rows = db.signal_rows(conn, min(entries), max(entries) + strategies.ENTRY_TOLERANCE)
@@ -139,7 +165,7 @@ async def refresh_strategies(tf: Timeframe) -> None:
 
 def _log_selection(tf: Timeframe, result: dict) -> None:
     """Пишет действие отбора в общую базу и в лог. Повтор без изменений пропускает."""
-    conn = db.connect(init=False)
+    conn = _open_auto()
     try:
         event = strategies.selection_event(result, db.selection_last(conn, tf.key), tf.key)
         if not event:
@@ -197,7 +223,7 @@ def _with_stale(payload: dict) -> dict:
     return payload
 
 
-async def live_watchdog(bars_cache: BarsCache, http: httpx.AsyncClient) -> None:
+async def live_watchdog(http: httpx.AsyncClient) -> None:
     """Раз в минуту: WARNING, если live застыл. Дольше 5 минут — один пинг свечей, без рестарта."""
     while True:
         await asyncio.sleep(WATCHDOG_EVERY)
@@ -215,16 +241,17 @@ async def live_watchdog(bars_cache: BarsCache, http: httpx.AsyncClient) -> None:
         log.warning("сборщик не обновляется: %s", ", ".join(stuck))
         if worst <= STALE_PING_AFTER:
             continue
-        try:
-            await asyncio.wait_for(bars_cache.get(http), timeout=6)
-            log.warning("мягкий пинг свечей после простоя сборщика")
-        except Exception as exc:
-            log.warning("пинг свечей не удался: %r", exc)
+        for cache in state.get("caches") or []:
+            try:
+                await asyncio.wait_for(cache.get(http), timeout=6)
+                log.warning("мягкий пинг свечей после простоя сборщика")
+            except Exception as exc:
+                log.warning("пинг свечей не удался: %r", exc)
 
 
 def _context_job(tf: Timeframe) -> dict:
     conn = db.connect(tf.db_path, init=False, shared=False)
-    shared = db.connect(init=False) if tf is not TF_5M else conn
+    shared = conn if _same(tf) else _open_market(tf)
     try:
         return context.build_tables(conn, shared, tf)
     finally:
@@ -235,7 +262,7 @@ def _context_job(tf: Timeframe) -> dict:
 
 def _journal_job(tf: Timeframe) -> int:
     conn = db.connect(tf.db_path, init=False, shared=False)
-    shared = conn if tf is TF_5M else db.connect(init=False)
+    shared = conn if _same(tf) else _open_market(tf)
     try:
         return journal.backfill(conn, shared, tf)
     finally:
@@ -245,7 +272,7 @@ def _journal_job(tf: Timeframe) -> int:
 
 
 def _effectiveness_job() -> dict:
-    conns = {key: db.connect(tf.db_path, init=False, shared=False) for key, tf in TIMEFRAMES.items()}
+    conns = {key: db.connect(tf.db_path, init=False, shared=False) for key, tf in HOST.frames.items()}
     try:
         return effectiveness.report(conns)
     finally:
@@ -254,16 +281,29 @@ def _effectiveness_job() -> dict:
 
 
 def _load_predictor(predictor: Predictor, tf: Timeframe) -> None:
-    conn = db.connect(tf.db_path, shared=tf is TF_5M)
+    conn = db.connect(tf.db_path, init=False, shared=False)
     try:
         predictor.load(conn)
     finally:
         conn.close()
 
 
-async def maintenance(shared, clients: dict[str, PolymarketClient], http: httpx.AsyncClient) -> None:
-    """Догоняет пропущенные окна, свечи и цены BTC; по 300 окон за проход добирает историю ставок;
-    пересчитывает сравнение стратегий. Общие шаги (свечи, фьючерсы) — один раз."""
+async def _choose_symbol(http: httpx.AsyncClient, symbols: tuple[str, ...]) -> str:
+    """Первый символ, по которому Binance отдал свечу. Один символ не проверяем: BTC так и остаётся BTCUSDT."""
+    if len(symbols) == 1:
+        return symbols[0]
+    from app.binance import fetch_klines
+    start = int(time.time()) - 180
+    for symbol in symbols:
+        if await fetch_klines(http, start, limit=2, symbol=symbol, attempts=2):
+            return symbol
+    log.warning("свечи %s не ответили, беру %s", ", ".join(symbols), symbols[0])
+    return symbols[0]
+
+
+async def maintenance(clients: dict[str, PolymarketClient], http: httpx.AsyncClient) -> None:
+    """Догоняет пропущенные окна, свечи и цены; по 300 окон за проход добирает историю ставок;
+    пересчитывает сравнение стратегий. Свечи и фьючерсы — по одному разу на каждую общую базу."""
     async def price_history(tf: Timeframe) -> None:
         conn = _slot(tf)["conn"]
         # Не живой клиент: его очередь из сотен исторических запросов перестаёт пускать цены текущего окна.
@@ -295,38 +335,54 @@ async def maintenance(shared, clients: dict[str, PolymarketClient], http: httpx.
 
     while True:
         # Лидер для уведомлений не ждёт догон свечей: это чтение своей базы.
-        for tf in TIMEFRAMES.values():
+        for tf in HOST.frames.values():
             try:
                 await refresh_strategies(tf)
             except Exception as exc:
                 log.warning("фоновое обслуживание, шаг «сравнение стратегий %s»: %r", tf.key, exc)
 
-        # Общие шаги сначала: свечи нужны всем режимам для fill_btc_from_klines.
-        for name, step in (
-            ("свечи Binance", lambda: backfill_klines(shared, http)),
-            ("фьючерсы Binance", lambda: backfill_futures(shared, http)),
-        ):
+        # Свечи нужны дописанию цены старта. У BTC база одна, у активов — своя на символ.
+        seen: list = []
+        for tf in HOST.frames.values():
+            market = HOST.market_for(tf)
+            if market in seen:
+                continue
+            seen.append(market)
+            conn = db.connect(market.path, init=False, shared=False)
             try:
-                await step()
-            except Exception as exc:
-                log.warning("фоновое обслуживание, шаг «%s»: %r", name, exc)
+                for name, step in (
+                    (f"свечи {market.symbol}", lambda m=market, c=conn: backfill_klines(
+                        c, http, m.symbol, m.kline_start)),
+                    (f"фьючерсы {market.symbol}", lambda m=market, c=conn: backfill_futures(c, http, m.symbol)),
+                ):
+                    try:
+                        await step()
+                    except Exception as exc:
+                        log.warning("фоновое обслуживание, шаг «%s»: %r", name, exc)
+            finally:
+                conn.close()
 
-        for tf in TIMEFRAMES.values():
+        for tf in HOST.frames.values():
             conn = _slot(tf)["conn"]
             client = clients[tf.key]
+            market_conn = conn if _same(tf) else db.connect(HOST.market_for(tf).path, init=False, shared=False)
             steps = {
                 f"журнал ставок {tf.key}": lambda t=tf: fill_journal(t),
                 f"тренд и серии {tf.key}": lambda t=tf: market_context(t),
                 f"исходы {tf.key}": lambda t=tf, c=conn, cl=client: backfill_outcomes(c, cl, parallel=2, tf=t),
-                f"цены BTC {tf.key}": lambda t=tf, c=conn, cl=client: backfill_btc_prices(c, cl, t, shared),
+                f"цены {tf.key}": lambda t=tf, c=conn, s=market_conn: backfill_btc_prices(c, client, t, s),
                 f"история цен ставок {tf.key}": lambda t=tf: price_history(t),
                 f"переобучение {tf.key}": lambda t=tf: retrain(t),
             }
-            for name, step in steps.items():
-                try:
-                    await step()
-                except Exception as exc:
-                    log.warning("фоновое обслуживание, шаг «%s»: %r", name, exc)
+            try:
+                for name, step in steps.items():
+                    try:
+                        await step()
+                    except Exception as exc:
+                        log.warning("фоновое обслуживание, шаг «%s»: %r", name, exc)
+            finally:
+                if market_conn is not conn:
+                    market_conn.close()
         try:
             await refresh_effectiveness()
         except Exception as exc:
@@ -347,27 +403,41 @@ async def _balance_loop(trader: AutoTrader) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    shared = db.connect()
-    trader = AutoTrader(shared)
+    http = httpx.AsyncClient(timeout=15, trust_env=False)
+    markets = HOST.markets()
+    for market in markets:
+        market.symbol = await _choose_symbol(http, market.symbols)
+    # Общая база создаётся здесь. У BTC это polyhistory.sqlite, у актива — его market.sqlite.
+    market_conns = {market.path.resolve(): db.connect(market.path, shared=True) for market in markets}
+    auto = market_conns.get(HOST.auto_path.resolve()) or db.connect(HOST.auto_path, shared=True)
+    trader = AutoTrader(auto)
     trader.recover()
     state["trader"] = trader
-    http = httpx.AsyncClient(timeout=15, trust_env=False)
-    feed = ChainlinkFeed()
-    bars_cache = BarsCache()
+    feeds = {}
+    caches = {}
+    for market in markets:
+        feeds.setdefault(market.chainlink, ChainlinkFeed(market.chainlink))
+        caches.setdefault(market.symbol, BarsCache(market.symbol))
+    state["caches"] = list(caches.values())
     tfs: dict[str, dict] = {}
     clients: dict[str, PolymarketClient] = {}
-    tasks = [asyncio.create_task(feed.run()), asyncio.create_task(_balance_loop(trader))]
+    tasks = [asyncio.create_task(feed.run()) for feed in feeds.values()]
+    tasks.append(asyncio.create_task(_balance_loop(trader)))
 
-    for tf in TIMEFRAMES.values():
-        conn = shared if tf is TF_5M else db.connect(tf.db_path)
-        # У режимов кроме 5m — свои клиенты, чтобы не занимать семафор 5m.
+    for tf in HOST.frames.values():
+        market = HOST.market_for(tf)
+        shared = market_conns[market.path.resolve()]
+        conn = shared if _same(tf) else db.connect(tf.db_path)
+        # У режимов кроме писателя свечей — свои клиенты, чтобы не занимать его семафор.
         # Одна короткая попытка: повтор на 8 с держал тик ~17 с, и часы на экране стояли.
-        live = PolymarketClient(concurrency=4 if tf is TF_5M else 2, timeout=4, attempts=1)
+        live = PolymarketClient(concurrency=4 if HOST.is_writer(tf) else 2, timeout=4, attempts=1)
         resolve = PolymarketClient(concurrency=2, timeout=8, attempts=2)
         bg = PolymarketClient(concurrency=2)
         predictor = Predictor(tf)
         await asyncio.to_thread(_load_predictor, predictor, tf)
-        collector = Collector(tf, conn, shared, live, http, predictor, feed, resolve, bars_cache, trader)
+        collector = Collector(
+            tf, conn, shared, live, http, predictor, feeds[market.chainlink], resolve,
+            caches[market.symbol], trader, writes_shared=HOST.is_writer(tf))
         tfs[tf.key] = {"conn": conn, "collector": collector, "predictor": predictor,
                        "strategies": None, "clients": (live, resolve, bg)}
         clients[tf.key] = bg
@@ -378,13 +448,16 @@ async def lifespan(app: FastAPI):
         ]
 
     state["tfs"] = tfs
-    state["shared"] = shared
-    # Совместимость: старый код и дашборд по умолчанию смотрят на 5m.
-    state["collector"] = tfs["5m"]["collector"]
-    state["predictor"] = tfs["5m"]["predictor"]
-    tasks.append(asyncio.create_task(maintenance(shared, clients, http)))
-    tasks.append(asyncio.create_task(live_watchdog(bars_cache, http)))
-    tasks.append(asyncio.create_task(run_telegram()))
+    state["shared"] = auto
+    first = next(iter(tfs))
+    state["collector"] = tfs[first]["collector"]
+    state["predictor"] = tfs[first]["predictor"]
+    tasks.append(asyncio.create_task(maintenance(clients, http)))
+    tasks.append(asyncio.create_task(live_watchdog(http)))
+    if HOST.telegram:
+        tasks.append(asyncio.create_task(run_telegram()))
+    else:
+        log.info("активы без телеграма: %s", ", ".join(HOST.frames))
     try:
         yield
     finally:
@@ -394,15 +467,18 @@ async def lifespan(app: FastAPI):
         for slot in tfs.values():
             for c in slot["clients"]:
                 await c.close()
-            if slot["conn"] is not shared:
+            if slot["conn"] not in market_conns.values() and slot["conn"] is not auto:
                 slot["conn"].close()
         await http.aclose()
-        shared.close()
+        if auto not in market_conns.values():
+            auto.close()
+        for conn in market_conns.values():
+            conn.close()
 
 
-def reader(tf: str = Query("5m", pattern=TF_PATTERN)):
+def reader(tf: str = Query("5m", pattern=_TF_RE)):
     """Своё соединение на запрос: эндпоинты выполняются в пуле потоков, а сборщик пишет из цикла событий."""
-    frame = TIMEFRAMES[tf]
+    frame = _frame(tf)
     conn = db.connect(frame.db_path, init=False, shared=False)
     try:
         yield conn, frame
@@ -411,13 +487,22 @@ def reader(tf: str = Query("5m", pattern=TF_PATTERN)):
 
 
 app = FastAPI(title="polyhistory", lifespan=lifespan)
+if HOST.cors:
+    from fastapi.middleware.cors import CORSMiddleware
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:8050", "http://localhost:8050",
+                       "http://127.0.0.1:8051", "http://localhost:8051"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path == "/" or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/overview") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -430,16 +515,164 @@ def index() -> FileResponse:
     return FileResponse(STATIC / "index.html")
 
 
+@app.get("/overview")
+def overview() -> FileResponse:
+    return FileResponse(STATIC / "overview.html")
+
+
+def _forecast_brief(conn) -> dict:
+    """Точность и уверенность системы по всем записанным прогнозам одного режима."""
+    row = conn.execute(
+        """SELECT COUNT(*) AS n,
+                  SUM((p_system > 0.5) = (outcome = 'up')) AS hits,
+                  SUM(CASE WHEN p_system >= 0.5 THEN p_system ELSE 1 - p_system END >= 0.55) AS confident,
+                  AVG(CASE WHEN p_system >= 0.5 THEN p_system ELSE 1 - p_system END) AS confidence
+           FROM forecasts
+           WHERE outcome IN ('up', 'down') AND p_system IS NOT NULL AND p_system != 0.5"""
+    ).fetchone()
+    n = int(row["n"] or 0)
+    return {
+        "n": n,
+        "accuracy": (row["hits"] / n) if n else None,
+        "confident_share": (row["confident"] / n) if n else None,
+        "confidence": row["confidence"],
+    }
+
+
+def _leader_brief(conn, tf_key: str) -> dict:
+    """Последний лидер подбора. Подтверждён только если проверка уже пройдена."""
+    row = db.selection_last(conn, tf_key)
+    if not row or not row.get("label"):
+        return {"label": None, "verified": False}
+    return {
+        "label": row.get("label"),
+        "verified": bool(row.get("verified")),
+        "train_n": row.get("train_n") or 0,
+        "train_roi": row.get("train_roi"),
+        "train_lo": row.get("train_lo"),
+        "test_n": row.get("test_n") or 0,
+        "test_roi": row.get("test_roi"),
+        "test_lo": row.get("test_lo"),
+        "windows": row.get("windows") or 0,
+        "split_at": row.get("split_at"),
+    }
+
+
+def _names(tf: Timeframe) -> tuple[str, str, str]:
+    if "-" in tf.key:
+        asset, frame = tf.key.split("-", 1)
+        title = {"eth": "ETH", "sol": "SOL", "xrp": "XRP", "xau": "золото"}.get(asset, asset)
+        return title, frame, tf.label.split(", ", 1)[-1]
+    return "BTC", tf.key, tf.label
+
+
+def _auto_book(conn) -> tuple[bool, dict]:
+    """Общий запуск и настройки режимов. Без лестницы ставок: сводке хватает флагов."""
+    cfg = db.auto_config_map(conn)
+    master = cfg.get("master") or {}
+    return bool(master.get("running")), cfg
+
+
+def _auto_brief(cfg: dict | None, running: bool, watch_verified: bool) -> dict:
+    """Включены ли автоставки режима и доходит ли это до ордера."""
+    row = cfg or {}
+    enabled = bool(row.get("enabled"))
+    mode = row.get("mode") or "paper"
+    verified_only = bool(row.get("verified_only"))
+    if not enabled:
+        state = "off"
+    elif not running:
+        state = "stopped"
+    elif verified_only and not watch_verified:
+        state = "waiting"
+    elif mode == "live":
+        state = "live"
+    else:
+        state = "paper"
+    return {
+        "enabled": enabled,
+        "mode": mode,
+        "running": running,
+        "verified_only": verified_only,
+        "state": state,
+    }
+
+
+def _board_row(tf: Timeframe, selection, watch: dict | None, auto_cfg: dict | None, running: bool) -> dict:
+    asset, frame, frame_label = _names(tf)
+    conn = db.connect(tf.db_path, init=False, shared=False)
+    try:
+        accuracy = _forecast_brief(conn)
+    finally:
+        conn.close()
+    leader = _leader_brief(selection, tf.key)
+    watch = watch or {}
+    verified = bool(watch.get("verified"))
+    return {
+        "key": tf.key,
+        "asset": asset,
+        "frame": frame,
+        "frame_label": frame_label,
+        "accuracy": accuracy,
+        "leader": leader,
+        "auto": _auto_brief(auto_cfg, running, verified),
+        "watch": {
+            "label": watch.get("label"),
+            "entry": watch.get("entry"),
+            "verified": verified,
+        },
+    }
+
+
+@app.get("/api/board")
+async def board() -> dict:
+    """Сводка по тикерам и интервалам. Лидер подбора не становится рабочим из-за плюса на проверке."""
+    selection = db.connect(HOST.auto_path, init=False, shared=False)
+    try:
+        running, cfg = _auto_book(selection)
+        rows = []
+        for tf in HOST.frames.values():
+            watch = None
+            slot = state.get("tfs", {}).get(tf.key)
+            if slot:
+                watch = (slot["collector"].watch or {})
+                watch = strategies.watch_summary(watch) or watch
+            rows.append(_board_row(tf, selection, watch, cfg.get(tf.key), running))
+    finally:
+        selection.close()
+    assets_note = None
+    if not HOST.cors:
+        remote: dict = {}
+        try:
+            async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
+                response = await client.get("http://127.0.0.1:8051/api/watch")
+                response.raise_for_status()
+                remote = response.json()
+        except Exception:
+            assets_note = "сервер активов не отвечает, уведомления ETH, SOL, XRP и золота не прочитаны"
+            remote = {}
+        from app.assets import catalog, auto_db_path
+        asset_selection = db.connect(auto_db_path(), init=False, shared=False)
+        try:
+            running, cfg = _auto_book(asset_selection)
+            for _, tf in catalog():
+                watch = remote.get(tf.key) or {}
+                rows.append(_board_row(tf, asset_selection, watch, cfg.get(tf.key), running))
+        finally:
+            asset_selection.close()
+    return {"rows": rows, "assets_note": assets_note}
+
+
 @app.get("/api/timeframes")
 def timeframes() -> list[dict]:
-    return [tf.info() for tf in TIMEFRAMES.values()]
+    return [tf.info() for tf in HOST.frames.values()]
 
 
 @app.get("/api/watch")
 def watch_all() -> dict:
     """Статус отслеживаемой стратегии по каждому режиму — для переключателей уведомлений."""
     out = {}
-    for tf in TIMEFRAMES.values():
+    for tf in HOST.frames.values():
         collector = _slot(tf)["collector"]
         age = _stale_for(collector.live)
         skip = collector.alert_skip
@@ -473,7 +706,7 @@ def live(dep=Depends(reader)) -> dict:
     slot = _slot(tf)
     # Своё соединение: state["shared"] — это соединение сборщика 5m, а синхронный
     # эндпоинт выполняется в пуле потоков. Совместный доступ роняет запись сборщика.
-    shared = conn if tf is TF_5M else db.connect(init=False)
+    shared = conn if _same(tf) else _open_market(tf)
     try:
         payload = {**slot["collector"].live, "summary": _cached_summary(conn, shared, tf.key),
                    "tf": tf.info()}
@@ -484,8 +717,8 @@ def live(dep=Depends(reader)) -> dict:
 
 
 @app.get("/api/forecast")
-def forecast(tf: str = Query("5m", pattern=TF_PATTERN)) -> dict:
-    frame = TIMEFRAMES[tf]
+def forecast(tf: str = Query("5m", pattern=_TF_RE)) -> dict:
+    frame = _frame(tf)
     slot = _slot(frame)
     live = slot["collector"].live
     model = slot["predictor"].model or {}
@@ -528,8 +761,8 @@ def winner_min(days: int = Query(30, ge=1, le=400), dep=Depends(reader)) -> list
 
 
 @app.get("/api/patterns")
-def patterns(tf: str = Query("5m", pattern=TF_PATTERN)) -> dict:
-    tables = _slot(TIMEFRAMES[tf])["predictor"].tables or {}
+def patterns(tf: str = Query("5m", pattern=_TF_RE)) -> dict:
+    tables = _slot(_frame(tf))["predictor"].tables or {}
     return {k: tables.get(k) for k in ("overall", "hour", "dow", "streak")}
 
 
@@ -622,7 +855,7 @@ def accuracy(dep=Depends(reader)) -> dict:
 def _autotrade_view() -> dict:
     data = state["trader"].snapshot()
     for key, block in data["timeframes"].items():
-        watch = (_slot(TIMEFRAMES[key])["collector"].watch or {})
+        watch = (_slot(HOST.frames[key])["collector"].watch or {})
         block["strategy_label"] = watch.get("label")
         block["strategy_verified"] = bool(watch.get("verified"))
     return data
@@ -635,7 +868,7 @@ async def autotrade_status() -> dict:
 
 
 @app.get("/api/autotrade/bets")
-async def autotrade_bets(tf: str = Query("all", pattern=TF_OR_ALL),
+async def autotrade_bets(tf: str = Query("all", pattern=_TF_ALL_RE),
                          limit: int = Query(80, ge=1, le=500)) -> dict:
     rows = state["trader"].bets(None if tf == "all" else tf, limit)
     return {"tf": tf, "rows": rows}
@@ -675,13 +908,13 @@ async def autotrade_update(body: dict = Body(...)) -> dict:
 
 
 @app.get("/api/alerts")
-async def alerts(request: Request, tf: str = Query("all", pattern=TF_OR_ALL)) -> StreamingResponse:
+async def alerts(request: Request, tf: str = Query("all", pattern=_TF_ALL_RE)) -> StreamingResponse:
     """Сигнал отслеживаемой стратегии потоком (Server-Sent Events): фоновые вкладки браузер опрашивает
     не чаще раза в минуту, а 10-секундный момент входа пропускать нельзя.
 
     Один поток на все режимы: четыре отдельных EventSource занимали весь лимит соединений браузера
     (6 на хост), и запрос /api/live больше не доходил — на экране застывали старые цены."""
-    frames = list(TIMEFRAMES.values()) if tf == "all" else [TIMEFRAMES[tf]]
+    frames = list(HOST.frames.values()) if tf == "all" else [_frame(tf)]
     collectors = [_slot(frame)["collector"] for frame in frames]
 
     async def stream():
@@ -720,7 +953,7 @@ async def alerts(request: Request, tf: str = Query("all", pattern=TF_OR_ALL)) ->
 def alerts_active() -> dict:
     """Активные сигналы всех режимов сразу — надёжнее четырёх SSE при одновременном 5m+15m+1h."""
     out = {}
-    for frame in TIMEFRAMES.values():
+    for frame in HOST.frames.values():
         alert = _slot(frame)["collector"].live.get("alert")
         if alert:
             out[frame.key] = alert
@@ -728,11 +961,11 @@ def alerts_active() -> dict:
 
 
 @app.get("/api/alerts/history")
-def alerts_history(tf: str = Query("5m", pattern=TF_OR_ALL),
+def alerts_history(tf: str = Query("5m", pattern=_TF_ALL_RE),
                    limit: int = Query(0, ge=0, le=20000)) -> dict:
     """История уведомлений лидера режима. Пишутся в БД сразу при сигнале и хранятся постоянно.
     tf=all — все режимы; limit=0 — все строки за всё время, иначе последние N."""
-    frames = list(TIMEFRAMES.values()) if tf == "all" else [TIMEFRAMES[tf]]
+    frames = list(HOST.frames.values()) if tf == "all" else [_frame(tf)]
     rows: list[dict] = []
     total = {"n": 0, "settled": 0, "wins": 0, "avg_ret": None, "first_at": None, "last_at": None}
     all_rets: list[float] = []
@@ -773,15 +1006,15 @@ def alerts_history(tf: str = Query("5m", pattern=TF_OR_ALL),
 
 
 @app.get("/api/selection")
-def selection_log(tf: str = Query("5m", pattern=TF_PATTERN),
+def selection_log(tf: str = Query("5m", pattern=_TF_RE),
                   limit: int = Query(40, ge=1, le=200)) -> dict:
     """Текущий лидер режима и хронология отбора. Сама ставка отсюда не ставится."""
-    frame = TIMEFRAMES[tf]
+    frame = _frame(tf)
     current = _slot(frame).get("strategies") or {}
     best = current.get("best")
     train = (best or {}).get("train") or {}
     test = (best or {}).get("test") or {}
-    conn = db.connect(init=False)
+    conn = _open_auto()
     try:
         rows = db.selection_rows(conn, tf, limit)
     finally:
@@ -806,9 +1039,9 @@ def selection_log(tf: str = Query("5m", pattern=TF_PATTERN),
 
 
 @app.get("/api/strategies")
-def strategies_report(tf: str = Query("5m", pattern=TF_PATTERN)) -> dict:
+def strategies_report(tf: str = Query("5m", pattern=_TF_RE)) -> dict:
     """Сравнение стратегий: пересчитывается в фоне раз в MAINTENANCE_EVERY секунд."""
-    frame = TIMEFRAMES[tf]
+    frame = _frame(tf)
     return _slot(frame).get("strategies") or strategies.evaluate([], tf=frame)
 
 
@@ -819,7 +1052,7 @@ def effectiveness_report() -> dict:
     if cached:
         return cached
     # Не соединения сборщиков: этот эндпоинт синхронный и идёт из пула потоков.
-    conns = {key: db.connect(tf.db_path, init=False, shared=False) for key, tf in TIMEFRAMES.items()}
+    conns = {key: db.connect(tf.db_path, init=False, shared=False) for key, tf in HOST.frames.items()}
     try:
         return effectiveness.report(conns)
     finally:

@@ -32,15 +32,17 @@ SERIES = {
 }
 
 
-async def _page(http: httpx.AsyncClient, endpoint: str, start: int, end: int) -> list[dict]:
-    r = await http.get(f"{FAPI}/{endpoint}", params={"symbol": "BTCUSDT", "period": "5m", "limit": 500,
+async def _page(http: httpx.AsyncClient, endpoint: str, start: int, end: int,
+                symbol: str = "BTCUSDT") -> list[dict]:
+    r = await http.get(f"{FAPI}/{endpoint}", params={"symbol": symbol, "period": "5m", "limit": 500,
                                                      "startTime": start * 1000, "endTime": end * 1000})
     r.raise_for_status()
     data = r.json()
     return data if isinstance(data, list) else []
 
 
-async def backfill_futures(conn: sqlite3.Connection, http: httpx.AsyncClient) -> int:
+async def backfill_futures(conn: sqlite3.Connection, http: httpx.AsyncClient,
+                           symbol: str = "BTCUSDT") -> int:
     """Догружает каждый ряд от последней сохранённой точки (не раньше 30 дней назад) до текущего момента."""
     now = int(time.time())
     floor = now - KEEP_DAYS * 86400 + PERIOD
@@ -49,7 +51,7 @@ async def backfill_futures(conn: sqlite3.Connection, http: httpx.AsyncClient) ->
         start = max(floor, (db.futures_last(conn, column) or 0) + PERIOD)
         while start < now:
             end = min(now, start + PAGE * PERIOD)
-            rows = [(int(r["timestamp"]) // 1000, parse(r)) for r in await _page(http, endpoint, start, end)]
+            rows = [(int(r["timestamp"]) // 1000, parse(r)) for r in await _page(http, endpoint, start, end, symbol)]
             if not rows:
                 # Пустая страница не перепрыгивается: иначе дыра остаётся, как только дальше что-то запишется.
                 break
@@ -63,5 +65,5 @@ async def backfill_futures(conn: sqlite3.Connection, http: httpx.AsyncClient) ->
                 break
             start = nxt
     if total:
-        log.info("фьючерсы Binance: записано %d точек", total)
+        log.info("фьючерсы %s: записано %d точек", symbol, total)
     return total

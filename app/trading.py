@@ -358,16 +358,36 @@ class Exchange:
             self.balance = balance
             self.balance_at = time.time()
             self.error = None
-        if allowance <= 0:
-            allow = " Разрешения на списание нет, живая ставка пока не пройдёт."
-        elif allowance > 1_000_000:
-            allow = " Разрешение на списание есть."
-        else:
-            allow = f" Разрешено списать {allowance:.2f} $."
         log.info("проверка ключей прошла, баланс %.2f", balance)
         return {"ok": True, "balance": round(balance, 2), "allowance": round(min(allowance, 1_000_000), 2),
                 "message": (f"Ключи подходят, тип подписи {info['signature_type']} ({kind}){wallet}. "
-                            f"Баланс {balance:.2f} $.{allow} Ставка не отправлялась.")}
+                            f"Баланс {balance:.2f} $.{_allowance_note(allowance)} Ставка не отправлялась.")}
+
+    def balance_now(self) -> dict:
+        """Читает коллатерал pUSD. Ордер не отправляет и клиент не сбрасывает."""
+        info = self.keys()
+        if not info["ready"]:
+            return {"ok": False, "balance": None, "allowance": None,
+                    "message": "В .env нет приватного ключа или адреса кошелька. Ордер не ставился."}
+        problem = _key_problem()
+        if problem:
+            return {"ok": False, "balance": None, "allowance": None, "message": problem}
+        with self._lock:
+            try:
+                balance, allowance = self._balance(self._ensure())
+            except Exception as exc:
+                self.error = _safe(str(exc))[:300]
+                log.info("баланс автоставок не прочитан: %s", self.error)
+                return {"ok": False, "balance": None, "allowance": None,
+                        "message": f"Баланс не прочитан: {self.error}. Ордер не ставился."}
+            self.balance = balance
+            self.balance_at = time.time()
+            self.error = None
+        log.info("баланс Polymarket %.2f", balance)
+        return {"ok": True, "balance": round(balance, 2),
+                "allowance": round(min(allowance, 1_000_000), 2),
+                "message": (f"Баланс Polymarket {balance:.2f} $."
+                            f"{_allowance_note(allowance)} Ордер не ставился.")}
 
     def refresh_balance(self) -> float | None:
         with self._lock:
@@ -408,6 +428,7 @@ class Exchange:
             "best_ask": best, "limit": limit, "tick": tick, "min_shares": book["min_size"],
             "depth_usd": round(depth, 4), "balance": round(balance, 2),
             "allowance": round(allowance, 2), "neg_risk": book["neg_risk"],
+            "book_version": book["version"],
         }
         log.debug("стакан %s %s", str(token)[:12], _safe(json.dumps(detail, ensure_ascii=False)))
         skip = _preview_skip(best, limit, depth, stake, balance, allowance)
@@ -422,13 +443,9 @@ class Exchange:
             from py_clob_client_v2 import (
                 MarketOrderArgs, OrderType, PartialCreateOrderOptions, Side,
             )
-            kwargs = {
-                "token_id": str(preview["token"]),
-                "amount": float(preview["stake"]),
-                "side": Side.BUY,
-                "price": float(preview["limit"]),
-                "order_type": OrderType.FAK,
-            }
+            kwargs = _market_order_kwargs(preview)
+            kwargs["side"] = Side.BUY
+            kwargs["order_type"] = OrderType.FAK
             try:
                 args = MarketOrderArgs(**kwargs, user_usdc_balance=float(preview["balance"]))
             except TypeError:
@@ -486,6 +503,14 @@ def _key_problem() -> str | None:
     return None
 
 
+def _allowance_note(allowance: float) -> str:
+    if allowance <= 0:
+        return " Разрешения на списание нет, живая ставка пока не пройдёт."
+    if allowance > 1_000_000:
+        return " Разрешение на списание есть."
+    return f" Разрешено списать {allowance:.2f} $."
+
+
 def _allowance_raw(raw: Any) -> int:
     """Биржа отдаёт allowances: адрес контракта → сумма. Поля allowance может не быть."""
     single = _field(raw, "allowance")
@@ -533,6 +558,9 @@ def book_retry_deadline(alert: dict, now: float | None = None) -> float:
         return cap
     frame = TIMEFRAMES.get(str(alert.get("tf") or ""))
     if frame is None:
+        from app.main import HOST
+        frame = HOST.frames.get(str(alert.get("tf") or ""))
+    if frame is None:
         return cap
     return min(cap, float(frame.next_start(start) - _BOOK_TAIL_S))
 
@@ -550,6 +578,20 @@ def _book_can_retry(skip: str | None) -> bool:
         or skip.startswith("в стакане до лимита")
         or skip == "в стакане нет продажи"
     )
+
+
+def _market_order_kwargs(preview: dict) -> dict:
+    """Исход V2 подписывается как position_id на бирже V3. Старый рынок BTC остаётся token_id."""
+    token = str(preview["token"])
+    kwargs = {
+        "amount": float(preview["stake"]),
+        "price": float(preview["limit"]),
+    }
+    if str(preview.get("book_version") or "").lower() == "v2":
+        kwargs["position_id"] = token
+    else:
+        kwargs["token_id"] = token
+    return kwargs
 
 
 def _order_options(cls, preview: dict):
@@ -581,7 +623,12 @@ def _read_book(book: Any) -> dict:
         min_size = 0
     if not math.isfinite(min_size) or min_size < 0:
         min_size = 0
-    return {"asks": asks, "tick": tick, "min_size": min_size, "neg_risk": bool(_field(book, "neg_risk"))}
+    version = _field(book, "version")
+    return {
+        "asks": asks, "tick": tick, "min_size": min_size,
+        "neg_risk": bool(_field(book, "neg_risk")),
+        "version": None if version in (None, "") else str(version),
+    }
 
 
 def _preview_skip(best, limit, depth, stake, balance, allowance) -> str | None:
@@ -658,8 +705,11 @@ class AutoTrader:
         return any(cfg[tf]["enabled"] and cfg[tf]["mode"] == "live" for tf in db.AUTO_TFS)
 
     def _settings(self) -> sqlite3.Connection:
-        """Своё соединение: карточка не должна читать застрявший запрос сборщика."""
-        return db.connect(init=False)
+        """Своё соединение: карточка не должна читать застрявший запрос сборщика.
+
+        У BTC это основная база. У остальных активов — их журнал, не база BTC."""
+        from app.main import HOST
+        return db.connect(HOST.auto_path, init=False, shared=False)
 
     def apply_update(self, body: dict) -> None:
         conn = self._settings()

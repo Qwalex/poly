@@ -28,7 +28,10 @@ KINDS = {**TOPICS, "crypto_prices": "spot"}
 
 
 class ChainlinkFeed:
-    def __init__(self) -> None:
+    def __init__(self, symbol: str = "btc/usd") -> None:
+        # Без аргумента — BTC, как раньше. Фильтр без пробела: с пробелом поток отдаёт только снимок.
+        self.symbol = symbol
+        self._filter = json.dumps({"symbol": symbol}, separators=(",", ":"))
         self.series: dict[str, dict[int, float]] = {"spot": {}, "twap": {}}
         self.last_message = 0.0
 
@@ -92,7 +95,7 @@ class ChainlinkFeed:
         except ValueError:
             return
         payload = msg.get("payload") or {}
-        if payload.get("symbol") != "btc/usd":
+        if payload.get("symbol") != self.symbol:
             return
         topic = msg.get("topic")
         self.last_message = time.time()
@@ -108,9 +111,9 @@ class ChainlinkFeed:
             try:
                 async with websockets.connect(RTDS_URL, open_timeout=15, ping_interval=None) as ws:
                     await ws.send(json.dumps({"action": "subscribe", "subscriptions": [
-                        {"topic": topic, "type": "*", "filters": SYMBOL_FILTER} for topic in TOPICS
+                        {"topic": topic, "type": "*", "filters": self._filter} for topic in TOPICS
                     ]}))
-                    log.info("поток Chainlink подключён")
+                    log.info("поток Chainlink %s подключён", self.symbol)
                     pinger = asyncio.create_task(self._ping(ws))
                     try:
                         while True:

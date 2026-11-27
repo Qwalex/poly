@@ -22,7 +22,7 @@ except ImportError:
 
 from app import context, db, fair, journal, strategies
 from app.advice import DecisionKeeper, advise, threshold
-from app.binance import fetch_klines
+from app.binance import SYMBOL, fetch_klines
 from app.chainlink import ChainlinkFeed
 from app.model import RSI_EMA_FIELDS, Predictor, model_history_bars, resample, streak_from_recent
 from app.polymarket import PolymarketClient
@@ -50,7 +50,8 @@ class BarsCache:
     Кто пришёл, пока запрос ещё идёт, получает прошлый набор и не ждёт. Иначе четыре режима
     стоят в очереди за одним таймаутом, и экран не обновляется."""
 
-    def __init__(self) -> None:
+    def __init__(self, symbol: str = SYMBOL) -> None:
+        self.symbol = symbol
         self.bars: list[tuple] = []
         self.updated_at = 0.0
         self._lock = asyncio.Lock()
@@ -69,7 +70,7 @@ class BarsCache:
         bars: list[tuple] = []
         try:
             bars = await asyncio.wait_for(
-                fetch_klines(http, None, BARS_LIMIT, attempts=1, timeout=3), timeout=4)
+                fetch_klines(http, None, BARS_LIMIT, attempts=1, timeout=3, symbol=self.symbol), timeout=4)
         except asyncio.TimeoutError:
             log.info("свечи Binance не успели за 4 с, на экране остаётся прошлый набор")
         finally:
@@ -105,8 +106,10 @@ class Collector:
     def __init__(self, tf: Timeframe, conn: sqlite3.Connection, shared: sqlite3.Connection,
                  client: PolymarketClient, http: httpx.AsyncClient, predictor: Predictor,
                  feed: ChainlinkFeed, resolve_client: PolymarketClient, bars_cache: BarsCache,
-                 trader=None):
+                 trader=None, writes_shared: bool | None = None):
         self.tf = tf
+        # None — прежняя проверка «это пятиминутный BTC». Явный флаг пишет свечи только своего актива.
+        self._writes_shared = writes_shared
         self.conn = conn
         self.shared = shared
         self.client = client
@@ -125,7 +128,10 @@ class Collector:
         self.edge_level: dict | None = None   # порог уверенности с положительным краем на проверке
         self.prefer_market: bool = False      # живая модель не точнее рынка — базис совета = рынок
         self.context_tables: dict = {}  # context.build_tables: доля Up по тренду и серии
-        self.watch: dict | None = strategies.hour_stub() if tf.key == "1h" else strategies.frozen_stub()
+        if tf.key == "1h":
+            self.watch: dict | None = strategies.hour_stub()
+        else:
+            self.watch = strategies.frozen_stub()
         self.alert: dict | None = None  # её сигнал в момент входа
         self.listeners = 0              # открытые вкладки дашборда, слушающие /api/alerts
         self.live: dict = {}
@@ -145,6 +151,8 @@ class Collector:
 
     @property
     def is_shared_writer(self) -> bool:
+        if self._writes_shared is not None:
+            return self._writes_shared
         return self.tf is TF_5M
 
     async def run(self) -> None:
@@ -618,7 +626,7 @@ class Collector:
         Готовый ряд держится 30 секунд — ход внутри окна модель и так берёт из спота.
         """
         bar = self.tf.bar
-        if self.tf is TF_5M:
+        if self.tf.bar == 60:
             if len(self.bars) < 100:
                 return None
             return [b[0] for b in self.bars], [b[1] for b in self.bars], [b[4] for b in self.bars]

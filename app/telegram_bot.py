@@ -58,6 +58,7 @@ DEFAULT_NOTIFY = {key: True for key in NOTIFY_LABELS}
 _SKIP_NOISE = ("общий стоп", "режим выключен")
 COMMANDS = [
     {"command": "menu", "description": "Состояние автоставок"},
+    {"command": "balance", "description": "Баланс pUSD на Polymarket"},
     {"command": "bets", "description": "Последние ставки"},
     {"command": "alerts", "description": "Сигналы стратегий"},
     {"command": "help", "description": "Что бот делает и чего не делает"},
@@ -354,8 +355,10 @@ def status_keyboard(view: dict) -> dict:
         [(tf, f"tf:{tf}") for tf in TFS],
         [master],
         [("Ставки", "bets"), ("Сигналы", "alerts")],
-        [("События", "events"), ("Ключи", "keys")],
-        [("Уведомления", "notify"), ("Справка", "help")],
+        [("Баланс", "balance"), ("Ключи", "keys")],
+        [("События", "events"), ("Уведомления", "notify")],
+        [("Справка", "help")],
+        [("ETH SOL XRP золото", "assets")],
         [("Обновить", "home")],
     ])
 
@@ -582,7 +585,7 @@ def screen_help() -> tuple[str, dict]:
         "<b>Что умеет бот</b>\n"
         "Состояние автоставок, журнал ставок, сигналы и их исходы, лента событий.\n"
         "Запуск и стоп, включение режима, бумага или живые, база, прогрессия, потолок, "
-        "допуск, «только подтверждённые», дневной лимит и его сброс, проверка ключей.\n\n"
+        "допуск, «только подтверждённые», дневной лимит и его сброс, баланс Polymarket, проверка ключей.\n\n"
         "<b>Чего бот не делает</b>\n"
         "Сам ордер не создаёт. Ставка выходит один раз на окно и только по уведомлению стратегии.\n\n"
         "<b>Как не потерять деньги</b>\n"
@@ -971,6 +974,170 @@ class Bot:
                 log.warning("телеграм: не отправилось в %s: %s", chat, exc)
         return ok
 
+    async def _asset_view(self) -> dict:
+        async with httpx.AsyncClient(timeout=8) as client:
+            response = await client.get("http://127.0.0.1:8051/api/autotrade")
+            response.raise_for_status()
+            return response.json()
+
+    async def _asset_post(self, body: dict) -> dict:
+        async with httpx.AsyncClient(timeout=8) as client:
+            response = await client.post("http://127.0.0.1:8051/api/autotrade", json=body)
+            response.raise_for_status()
+            return response.json()
+
+    async def _asset_show(self, chat: int, message_id: int | None, view: dict, tf: str | None = None,
+                          flash: str | None = None) -> None:
+        frames = view.get("timeframes") or {}
+        if tf and tf in frames:
+            row = frames[tf]
+            mode = "живые" if row.get("mode") == "live" else "бумага"
+            check = "да" if row.get("verified_only") else "нет"
+            text = "\n".join([
+                f"<b>{esc(tf)}</b> · {'вкл' if row.get('enabled') else 'выкл'} · {mode}",
+                f"Общий {'запуск' if (view.get('master') or {}).get('running') else 'стоп'}",
+                f"База {money(row.get('base_usd'))} · допуск {f2(row.get('slippage'))} · только подтверждённые: {check}",
+                esc(row.get("status") or ""),
+            ])
+            prog = PROG.get(row.get("progression"), "—")
+            markup = kb([
+                [("Выключить" if row.get("enabled") else "Включить", f"az:on:{tf}"),
+                 ("На бумагу" if row.get("mode") == "live" else "На живые", f"az:mode:{tf}")],
+                [("База", f"az:set:{tf}:base"), ("Допуск", f"az:set:{tf}:slip")],
+                [(f"Только подтверждённые: {check}", f"az:ver:{tf}")],
+                [(f"Прогрессия: {prog}", f"az:prog:{tf}")],
+                [("К списку", "assets"), ("К BTC", "home")],
+            ])
+        else:
+            master = "запуск" if (view.get("master") or {}).get("running") else "стоп"
+            lines = ["<b>ETH, SOL, XRP, золото</b>", f"Общий {master}. Живые сами не включаются."]
+            buttons = []
+            row_buttons = []
+            for key, row in frames.items():
+                switch = "вкл" if row.get("enabled") else "выкл"
+                mode = "живые" if row.get("mode") == "live" else "бумага"
+                lines.append(f"<b>{esc(key)}</b> · {switch} · {mode}")
+                row_buttons.append((key, f"az:tf:{key}"))
+                if len(row_buttons) == 2:
+                    buttons.append(row_buttons)
+                    row_buttons = []
+            if row_buttons:
+                buttons.append(row_buttons)
+            run = ("Стоп", "az:stop") if (view.get("master") or {}).get("running") else ("Запуск", "az:run")
+            buttons.append([run, ("К BTC", "home")])
+            text, markup = "\n".join(lines), kb(buttons)
+        await self.show(chat, _with_flash(text, flash), markup, message_id)
+
+    async def _asset_callback(self, chat: int, data: str, message_id: int | None) -> None:
+        try:
+            view = await self._asset_view()
+        except Exception as exc:
+            log.warning("телеграм: активы не прочитаны: %s", exc)
+            await self.show(chat, "Сервер активов на порту 8051 не ответил.",
+                            kb([[("Ещё раз", "assets"), ("К BTC", "home")]]), message_id)
+            return
+        if data == "assets":
+            await self._asset_show(chat, message_id, view)
+            return
+        parts = data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        tf = parts[2] if len(parts) > 2 else ""
+        frames = view.get("timeframes") or {}
+        if action == "tf" and tf in frames:
+            await self._asset_show(chat, message_id, view, tf)
+            return
+        if action == "stop":
+            await self._asset_post({"running": False})
+            await self._asset_show(chat, message_id, await self._asset_view(), flash="Стоп.")
+            return
+        if action == "run":
+            live = [key for key, row in frames.items() if row.get("enabled") and row.get("mode") == "live"]
+            if live:
+                self.confirm_until[(chat, "az:yes:run")] = time.time() + 60
+                await self.show(chat, f"Запустить живые режимы: {esc(', '.join(live))}?",
+                                kb([[("Да", "az:yes:run"), ("Нет", "assets")]]), message_id)
+                return
+            await self._asset_post({"running": True})
+            await self._asset_show(chat, message_id, await self._asset_view(), flash="Запуск.")
+            return
+        if action == "yes" and parts[2:3] == ["run"]:
+            if not self._fresh_confirm(chat, "az:yes:run"):
+                await self._expired(chat, message_id)
+                return
+            await self._asset_post({"running": True})
+            await self._asset_show(chat, message_id, await self._asset_view(), flash="Запуск.")
+            return
+        if action == "yes" and len(parts) > 3:
+            kind = parts[2]
+            picked = parts[3]
+            token = f"az:yes:{kind}:{picked}"
+            if not self._fresh_confirm(chat, token) or picked not in frames:
+                await self._expired(chat, message_id)
+                return
+            if kind == "on":
+                await self._asset_post({"tf": picked, "enabled": True})
+            elif kind == "mode":
+                await self._asset_post({"tf": picked, "mode": "live"})
+            await self._asset_show(chat, message_id, await self._asset_view(), picked, "Сохранено.")
+            return
+        if tf not in frames:
+            await self._asset_show(chat, message_id, view)
+            return
+        row = frames[tf]
+        if action == "on":
+            enabled = not row.get("enabled")
+            if enabled and row.get("mode") == "live":
+                self.confirm_until[(chat, f"az:yes:on:{tf}")] = time.time() + 60
+                await self.show(chat, f"Включить живой режим {esc(tf)}?",
+                                kb([[("Да", f"az:yes:on:{tf}"), ("Нет", f"az:tf:{tf}")]]), message_id)
+                return
+            await self._asset_post({"tf": tf, "enabled": enabled})
+        elif action == "mode":
+            live = row.get("mode") != "live"
+            if live:
+                self.confirm_until[(chat, f"az:yes:mode:{tf}")] = time.time() + 60
+                await self.show(chat, f"Перевести {esc(tf)} на живые ордера?",
+                                kb([[("Да", f"az:yes:mode:{tf}"), ("Нет", f"az:tf:{tf}")]]), message_id)
+                return
+            await self._asset_post({"tf": tf, "mode": "paper"})
+        elif action == "ver":
+            await self._asset_post({"tf": tf, "verified_only": not row.get("verified_only")})
+        elif action == "prog":
+            order = ["off", "add", "multiply"]
+            current = row.get("progression") if row.get("progression") in order else "off"
+            await self._asset_post({"tf": tf, "progression": order[(order.index(current) + 1) % len(order)]})
+        elif action == "set" and len(parts) > 3 and parts[3] in FIELDS:
+            field = parts[3]
+            key, title, hint = FIELDS[field]
+            self.pending[chat] = {"tf": tf, "field": field, "remote": True}
+            await self.show(
+                chat, f"{esc(title)} для {esc(tf)}. Сейчас {esc(row.get(key))}. Пришлите число ({esc(hint)}).",
+                kb([[("Отмена", f"az:tf:{tf}")]]), message_id)
+            return
+        else:
+            await self._asset_show(chat, message_id, view, tf if tf in frames else None)
+            return
+        await self._asset_show(chat, message_id, await self._asset_view(), tf, "Сохранено.")
+
+    async def _asset_number(self, chat: int, text: str, wait: dict) -> None:
+        tf = wait["tf"]
+        try:
+            number = parse_number(text)
+        except ValueError:
+            title = FIELDS[wait["field"]][1]
+            await self.show(chat, f"Жду число для «{esc(title)}». /menu отменяет.",
+                            kb([[("Отмена", f"az:tf:{tf}")]]), self.panel.get(chat))
+            return
+        field = FIELDS[wait["field"]][0]
+        self.pending.pop(chat, None)
+        try:
+            await self._asset_post({"tf": tf, field: number})
+            await self._asset_show(chat, self.panel.get(chat), await self._asset_view(), tf, "Сохранено.")
+        except Exception as exc:
+            log.warning("телеграм: настройка актива не сохранилась: %s", exc)
+            await self.show(chat, "Сервер активов не принял число.",
+                            kb([[("К списку", "assets")]]), self.panel.get(chat))
+
     async def on_text(self, chat: int, text: str) -> None:
         command = command_name(text)
         if command:
@@ -978,6 +1145,9 @@ class Bot:
             await self.on_command(chat, command)
             return
         wait = self.pending.get(chat)
+        if wait and wait.get("remote"):
+            await self._asset_number(chat, text, wait)
+            return
         if not wait:
             await self._status(chat, None)
             return
@@ -997,6 +1167,8 @@ class Bot:
     async def on_command(self, chat: int, command: str) -> None:
         if command in ("start", "menu", "status"):
             await self._status(chat, None)
+        elif command == "balance":
+            await self._balance(chat, None)
         elif command == "bets":
             await self._bets(chat, None, None)
         elif command == "alerts":
@@ -1014,6 +1186,9 @@ class Bot:
 
     async def on_callback(self, chat: int, data: str, message_id: int | None) -> None:
         self.pending.pop(chat, None)
+        if data == "assets" or data.startswith("az:"):
+            await self._asset_callback(chat, data, message_id)
+            return
         if data in ("home", "status"):
             await self._status(chat, message_id)
             return
@@ -1042,6 +1217,9 @@ class Bot:
             return
         if data == "events":
             await self._events_screen(chat, message_id)
+            return
+        if data == "balance":
+            await self._balance(chat, message_id)
             return
         if data == "keys":
             await self._keys(chat, message_id)
@@ -1282,6 +1460,26 @@ class Bot:
     async def _notify(self, chat: int, message_id: int | None) -> None:
         text, markup = screen_notify(self.store.data["notify"])
         await self.show(chat, text, markup, message_id)
+
+    async def _balance(self, chat: int, message_id: int | None) -> None:
+        await self.show(chat, "Читаю баланс Polymarket. Ордер не ставлю.",
+                        kb([[("К состоянию", "home")]]), message_id)
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(self._read_balance), 30)
+            text = esc(result.get("message") or "Баланс не прочитан. Ордер не ставился.")
+        except asyncio.TimeoutError:
+            text = "Баланс не успел ответить за 30 секунд. Ордер не ставился."
+        except Exception as exc:
+            text = "Баланс не прочитан: " + esc(clip(str(exc), 200)) + ". Ордер не ставился."
+        await self.show(chat, text, kb([[("Ещё раз", "balance")], [("К состоянию", "home")]]), message_id)
+
+    def _read_balance(self) -> dict:
+        from app.main import _load_env, state
+        _load_env(override=True)
+        trader = state.get("trader")
+        if trader is None:
+            return {"ok": False, "message": "Автоставки ещё не готовы. Ордер не ставился."}
+        return trader.exchange.balance_now()
 
     async def _keys(self, chat: int, message_id: int | None) -> None:
         await self.show(chat, "Проверяю ключи. Ордер не ставлю.",

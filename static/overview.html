@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Сводка точности и стратегий</title>
+  <link rel="stylesheet" href="/static/style.css?v=11">
+</head>
+<body class="overview">
+<header>
+  <div class="header-main">
+    <h1>Сводка</h1>
+    <a class="overview-link" href="/">к рынкам</a>
+  </div>
+  <div id="board-note" class="muted small">загрузка…</div>
+</header>
+<main>
+  <p class="muted small overview-note">Точность и уверенность — по всем записанным прогнозам системы. Лидер выбран на первых двух третях окон. Он подтверждён, только если на последней трети не меньше 30 ставок и нижняя граница доходности выше нуля. Плюс только на проверке рабочим правилом не считается.</p>
+
+  <article class="card" id="auto-card">
+    <div class="card-head">
+      <h2>Автоставки</h2>
+      <span class="muted small">включённые режимы</span>
+    </div>
+    <div id="auto-books" class="auto-books"></div>
+  </article>
+
+  <article class="card board-card">
+    <div class="table-plain board-scroll">
+      <table class="board">
+        <thead>
+          <tr>
+            <th class="words">Тикер</th>
+            <th class="words">Интервал</th>
+            <th class="words">Автоставки</th>
+            <th><button type="button" id="sort-accuracy" title="Сортировать по точности системы">Точность</button></th>
+            <th>Уверенность</th>
+            <th>Уверенных</th>
+            <th class="words">Статус</th>
+            <th>Подбор</th>
+            <th>Проверка</th>
+            <th class="words">Лидер подбора</th>
+            <th class="words">Уведомление</th>
+          </tr>
+        </thead>
+        <tbody id="board-body"></tbody>
+      </table>
+    </div>
+  </article>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const pct = (v, d = 0) => (v == null || Number.isNaN(Number(v)) ? "—" : `${(v * 100).toFixed(d)}%`);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (ch) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
+}[ch]));
+
+const AUTO_TEXT = {
+  off: "выкл",
+  stopped: "вкл, общий стоп",
+  waiting: "вкл, ждут подтверждения",
+  live: "живые",
+  paper: "бумага",
+};
+
+function marketHref(row) {
+  if (!row.key || !String(row.key).includes("-")) return `/#${row.frame || row.key || "5m"}`;
+  const [asset, frame] = String(row.key).split("-");
+  return `/#${asset}/${frame}`;
+}
+
+function roiHtml(v) {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  const cls = v > 0 ? "up" : v < 0 ? "down" : "";
+  return `<span class="${cls}">${v >= 0 ? "+" : ""}${(v * 100).toFixed(1)}%</span>`;
+}
+
+function half(n, value, lo) {
+  if (!n) return "—";
+  return `${n} · ${roiHtml(value)}<br><span class="muted">низ ${roiHtml(lo)}</span>`;
+}
+
+function status(leader) {
+  if (!leader || !leader.label) return {text: "ещё не посчитана", cls: "muted"};
+  if (leader.verified) return {text: "подтверждена", cls: "up"};
+  if ((leader.test_n || 0) < 30) return {text: "мало ставок", cls: "muted"};
+  return {text: "на проверке", cls: "wait"};
+}
+
+function autoState(auto) {
+  const state = (auto && auto.state) || "off";
+  return {state, text: AUTO_TEXT[state] || AUTO_TEXT.off};
+}
+
+let boardData = null;
+let accuracyDesc = true;
+
+function accuracyValue(row) {
+  const value = row.accuracy && row.accuracy.accuracy;
+  return value == null || Number.isNaN(Number(value)) ? null : Number(value);
+}
+
+function bookRows(rows, assets) {
+  return rows.filter((row) => assets ? row.asset !== "BTC" : row.asset === "BTC");
+}
+
+function renderBooks(rows) {
+  const books = [
+    {title: "BTC", rows: bookRows(rows, false)},
+    {title: "ETH, SOL, XRP, золото", rows: bookRows(rows, true)},
+  ];
+  $("auto-books").innerHTML = books.map((book) => {
+    const running = book.rows.some((row) => row.auto && row.auto.running);
+    const on = book.rows.filter((row) => row.auto && row.auto.enabled);
+    const chips = on.map((row) => {
+      const auto = autoState(row.auto);
+      return `<a class="chip ${esc(auto.state)}" href="${esc(marketHref(row))}">${esc(row.asset)} ${esc(row.frame_label || row.frame)} · ${esc(auto.text)}</a>`;
+    }).join("");
+    return `<section class="auto-book ${running ? "on" : ""}">
+      <div class="auto-book-head">
+        <b>${esc(book.title)}</b>
+        <span class="${running ? "up" : "muted"}">${running ? "общий запуск включён" : "общий запуск выключен"}</span>
+      </div>
+      <div class="auto-chips">${chips || `<span class="muted">включённых режимов нет</span>`}</div>
+    </section>`;
+  }).join("");
+}
+
+function render(data) {
+  const note = $("board-note");
+  const stamp = new Date().toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
+  note.textContent = data.assets_note || `обновлено ${stamp}`;
+  const rows = (data.rows || []).slice().sort((a, b) => {
+    const left = accuracyValue(a);
+    const right = accuracyValue(b);
+    if (left == null && right == null) return 0;
+    if (left == null) return 1;
+    if (right == null) return -1;
+    return accuracyDesc ? right - left : left - right;
+  });
+  renderBooks(rows);
+  const sortButton = $("sort-accuracy");
+  if (sortButton) sortButton.textContent = accuracyDesc ? "Точность ↓" : "Точность ↑";
+  $("board-body").innerHTML = rows.map((row) => {
+    const acc = row.accuracy || {};
+    const leader = row.leader || {};
+    const watch = row.watch || {};
+    const mark = status(leader);
+    const auto = autoState(row.auto);
+    const n = acc.n || 0;
+    const thin = acc.accuracy == null || n < 30;
+    const accCls = thin ? "muted" : (acc.accuracy >= 0.55 ? "up" : acc.accuracy < 0.5 ? "down" : "");
+    const href = marketHref(row);
+    return `<tr class="auto-${esc(auto.state)}">
+      <td class="words"><a href="${esc(href)}">${esc(row.asset)}</a></td>
+      <td class="words"><a href="${esc(href)}">${esc(row.frame_label || row.frame)}</a></td>
+      <td class="words"><span class="pill ${esc(auto.state)}">${esc(auto.text)}</span></td>
+      <td><span class="acc-num ${accCls}">${pct(acc.accuracy)}</span><br><span class="muted">${n}</span></td>
+      <td>${pct(acc.confidence)}</td>
+      <td>${pct(acc.confident_share)}</td>
+      <td class="words"><span class="pill ${esc(mark.cls)}">${esc(mark.text)}</span></td>
+      <td>${half(leader.train_n, leader.train_roi, leader.train_lo)}</td>
+      <td>${half(leader.test_n, leader.test_roi, leader.test_lo)}</td>
+      <td class="words rule">${esc(leader.label || "нет")}</td>
+      <td class="words rule">${esc(watch.label || "—")}</td>
+    </tr>`;
+  }).join("") || `<tr><td class="words" colspan="11">нет данных</td></tr>`;
+}
+
+async function load() {
+  try {
+    const response = await fetch("/api/board", {cache: "no-store"});
+    if (!response.ok) throw new Error(String(response.status));
+    boardData = await response.json();
+    render(boardData);
+  } catch (e) {
+    $("board-note").textContent = "сводка не загрузилась";
+  }
+}
+$("sort-accuracy").onclick = () => {
+  accuracyDesc = !accuracyDesc;
+  if (boardData) render(boardData);
+};
+load();
+setInterval(load, 60000);
+</script>
+</body>
+</html>

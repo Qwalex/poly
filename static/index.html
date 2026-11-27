@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BTC Up/Down — предсказатель</title>
-  <link rel="stylesheet" href="/static/style.css?v=9">
+  <link rel="stylesheet" href="/static/style.css?v=10">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 </head>
 <body>
@@ -20,7 +20,9 @@
 <header>
   <div class="header-main">
     <h1 id="page-title">BTC Up/Down</h1>
+    <div id="asset-tabs" class="tabs tf-tabs" role="tablist" aria-label="Актив"></div>
     <div id="tf-tabs" class="tabs tf-tabs" role="tablist" aria-label="Режим рынка"></div>
+    <a class="overview-link" href="/overview">сводка</a>
   </div>
   <div class="alert-controls">
     <div id="alert-tf-toggles" class="alert-tf-toggles" title="Уведомления по режимам: у каждого своя лучшая стратегия"></div>
@@ -65,7 +67,7 @@
           <div id="leader" class="muted"></div>
         </div>
         <div>
-          <div class="label">BTC</div>
+          <div class="label" id="spot-label">BTC</div>
           <div id="btc-ptb" class="muted">Цена на старте: —</div>
           <div id="btc-spot" class="muted">Binance: —</div>
         </div>
@@ -203,6 +205,6 @@
   </details>
 </main>
 
-<script src="/static/app.js?v=13"></script>
+<script src="/static/app.js?v=19"></script>
 </body>
 </html>
