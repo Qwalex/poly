@@ -68,9 +68,11 @@ def _load_env(override: bool = False) -> None:
                 continue
             found[name] = value.strip().strip('"').strip("'")
     if override:
-        for name in [key for key in os.environ if key.startswith("POLYMARKET_") and key not in found]:
-            os.environ.pop(name, None)
-        os.environ.update(found)
+        # Нет файла — не затирать переменные, которые передал Docker.
+        if path.is_file():
+            for name in [key for key in os.environ if key.startswith("POLYMARKET_") and key not in found]:
+                os.environ.pop(name, None)
+            os.environ.update(found)
         return
     for name, value in found.items():
         os.environ.setdefault(name, value)

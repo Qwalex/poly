@@ -31,6 +31,7 @@ services:
       - "8050:8050"
     volumes:
       - polyhistory-data:/app/data
+      - ./.env:/app/.env:ro
     restart: unless-stopped
 
 volumes:
