@@ -102,8 +102,10 @@ def _open_market(tf: Timeframe):
     return db.connect(HOST.market_for(tf).path, init=False, shared=False)
 
 
-def _open_auto():
-    return db.connect(HOST.auto_path, init=False, shared=False)
+def _open_auto(tf: Timeframe | None = None):
+    """Журнал автоставок режима. Без режима — журнал BTC."""
+    path = HOST.auto_path if tf is None else HOST.auto_path_for(tf.key)
+    return db.connect(path, init=False, shared=False)
 
 
 def _slot(tf: Timeframe) -> dict:
@@ -164,8 +166,8 @@ async def refresh_strategies(tf: Timeframe) -> None:
 
 
 def _log_selection(tf: Timeframe, result: dict) -> None:
-    """Пишет действие отбора в общую базу и в лог. Повтор без изменений пропускает."""
-    conn = _open_auto()
+    """Пишет действие отбора в журнал режима и в лог. Повтор без изменений пропускает."""
+    conn = _open_auto(tf)
     try:
         event = strategies.selection_event(result, db.selection_last(conn, tf.key), tf.key)
         if not event:
@@ -390,13 +392,13 @@ async def maintenance(clients: dict[str, PolymarketClient], http: httpx.AsyncCli
         await asyncio.sleep(MAINTENANCE_EVERY)
 
 
-async def _balance_loop(trader: AutoTrader) -> None:
+async def _balance_loop(traders: list[AutoTrader]) -> None:
     """Баланс для шапки, пока включён хотя бы один живой режим. Ставку этот цикл не ставит."""
     while True:
         await asyncio.sleep(30)
         try:
-            if trader.wants_balance():
-                await asyncio.to_thread(trader.exchange.refresh_balance)
+            if any(trader.wants_balance() for trader in traders):
+                await asyncio.to_thread(traders[0].exchange.refresh_balance)
         except Exception:
             log.info("баланс автоставок не прочитан")
 
@@ -409,10 +411,24 @@ async def lifespan(app: FastAPI):
         market.symbol = await _choose_symbol(http, market.symbols)
     # Общая база создаётся здесь. У BTC это polyhistory.sqlite, у актива — его market.sqlite.
     market_conns = {market.path.resolve(): db.connect(market.path, shared=True) for market in markets}
-    auto = market_conns.get(HOST.auto_path.resolve()) or db.connect(HOST.auto_path, shared=True)
-    trader = AutoTrader(auto)
-    trader.recover()
-    state["trader"] = trader
+    from app.trading import Exchange
+    exchange = Exchange()
+    journal_conns: list = []
+    traders: list[AutoTrader] = []
+    traders_by_tf: dict[str, AutoTrader] = {}
+    for path, keys in HOST.journals():
+        conn = market_conns.get(path.resolve())
+        if conn is None:
+            conn = db.connect(path, shared=True, auto_tfs=keys)
+            journal_conns.append(conn)
+        trader = AutoTrader(conn, exchange, keys, path)
+        trader.recover()
+        traders.append(trader)
+        for key in keys:
+            traders_by_tf[key] = trader
+    state["trader"] = traders_by_tf.get("5m") or traders[0]
+    state["asset_trader"] = next((item for item in traders if item is not state["trader"]), None)
+    state["traders"] = traders_by_tf
     feeds = {}
     caches = {}
     for market in markets:
@@ -422,7 +438,7 @@ async def lifespan(app: FastAPI):
     tfs: dict[str, dict] = {}
     clients: dict[str, PolymarketClient] = {}
     tasks = [asyncio.create_task(feed.run()) for feed in feeds.values()]
-    tasks.append(asyncio.create_task(_balance_loop(trader)))
+    tasks.append(asyncio.create_task(_balance_loop(traders)))
 
     for tf in HOST.frames.values():
         market = HOST.market_for(tf)
@@ -437,7 +453,7 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(_load_predictor, predictor, tf)
         collector = Collector(
             tf, conn, shared, live, http, predictor, feeds[market.chainlink], resolve,
-            caches[market.symbol], trader, writes_shared=HOST.is_writer(tf))
+            caches[market.symbol], traders_by_tf[tf.key], writes_shared=HOST.is_writer(tf))
         tfs[tf.key] = {"conn": conn, "collector": collector, "predictor": predictor,
                        "strategies": None, "clients": (live, resolve, bg)}
         clients[tf.key] = bg
@@ -448,7 +464,7 @@ async def lifespan(app: FastAPI):
         ]
 
     state["tfs"] = tfs
-    state["shared"] = auto
+    state["shared"] = market_conns[HOST.auto_path.resolve()]
     first = next(iter(tfs))
     state["collector"] = tfs[first]["collector"]
     state["predictor"] = tfs[first]["predictor"]
@@ -467,11 +483,11 @@ async def lifespan(app: FastAPI):
         for slot in tfs.values():
             for c in slot["clients"]:
                 await c.close()
-            if slot["conn"] not in market_conns.values() and slot["conn"] is not auto:
+            if slot["conn"] not in market_conns.values() and slot["conn"] not in journal_conns:
                 slot["conn"].close()
         await http.aclose()
-        if auto not in market_conns.values():
-            auto.close()
+        for conn in journal_conns:
+            conn.close()
         for conn in market_conns.values():
             conn.close()
 
@@ -627,40 +643,22 @@ def _board_row(tf: Timeframe, selection, watch: dict | None, auto_cfg: dict | No
 @app.get("/api/board")
 async def board() -> dict:
     """Сводка по тикерам и интервалам. Лидер подбора не становится рабочим из-за плюса на проверке."""
-    selection = db.connect(HOST.auto_path, init=False, shared=False)
-    try:
-        running, cfg = _auto_book(selection)
-        rows = []
-        for tf in HOST.frames.values():
-            watch = None
-            slot = state.get("tfs", {}).get(tf.key)
-            if slot:
-                watch = (slot["collector"].watch or {})
-                watch = strategies.watch_summary(watch) or watch
-            rows.append(_board_row(tf, selection, watch, cfg.get(tf.key), running))
-    finally:
-        selection.close()
-    assets_note = None
-    if not HOST.cors:
-        remote: dict = {}
+    rows = []
+    for path, keys in HOST.journals():
+        selection = db.connect(path, init=False, shared=False)
         try:
-            async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
-                response = await client.get("http://127.0.0.1:8051/api/watch")
-                response.raise_for_status()
-                remote = response.json()
-        except Exception:
-            assets_note = "сервер активов не отвечает, уведомления ETH, SOL, XRP и золота не прочитаны"
-            remote = {}
-        from app.assets import catalog, auto_db_path
-        asset_selection = db.connect(auto_db_path(), init=False, shared=False)
-        try:
-            running, cfg = _auto_book(asset_selection)
-            for _, tf in catalog():
-                watch = remote.get(tf.key) or {}
-                rows.append(_board_row(tf, asset_selection, watch, cfg.get(tf.key), running))
+            running, cfg = _auto_book(selection)
+            for key in keys:
+                tf = HOST.frames[key]
+                watch = None
+                slot = state.get("tfs", {}).get(tf.key)
+                if slot:
+                    watch = (slot["collector"].watch or {})
+                    watch = strategies.watch_summary(watch) or watch
+                rows.append(_board_row(tf, selection, watch, cfg.get(tf.key), running))
         finally:
-            asset_selection.close()
-    return {"rows": rows, "assets_note": assets_note}
+            selection.close()
+    return {"rows": rows, "assets_note": None}
 
 
 @app.get("/api/timeframes")
@@ -852,8 +850,18 @@ def accuracy(dep=Depends(reader)) -> dict:
     }
 
 
-def _autotrade_view() -> dict:
-    data = state["trader"].snapshot()
+def _trader_for(tf: str | None) -> AutoTrader:
+    """Журнал режима. Без режима — журнал BTC, им пользуется телеграм."""
+    if tf:
+        found = state.get("traders", {}).get(tf)
+        if found is None:
+            raise HTTPException(400, "неизвестный режим")
+        return found
+    return state["trader"]
+
+
+def _autotrade_view(tf: str | None = None) -> dict:
+    data = _trader_for(tf).snapshot()
     for key, block in data["timeframes"].items():
         watch = (_slot(HOST.frames[key])["collector"].watch or {})
         block["strategy_label"] = watch.get("label")
@@ -862,15 +870,16 @@ def _autotrade_view() -> dict:
 
 
 @app.get("/api/autotrade")
-async def autotrade_status() -> dict:
-    """Состояние автоставок всех режимов, лента и журнал. Торговлю само по себе не включает."""
-    return _autotrade_view()
+async def autotrade_status(tf: str | None = Query(None, pattern=_TF_RE)) -> dict:
+    """Состояние автоставок журнала этого режима. Торговлю само по себе не включает."""
+    return _autotrade_view(tf)
 
 
 @app.get("/api/autotrade/bets")
 async def autotrade_bets(tf: str = Query("all", pattern=_TF_ALL_RE),
                          limit: int = Query(80, ge=1, le=500)) -> dict:
-    rows = state["trader"].bets(None if tf == "all" else tf, limit)
+    book = None if tf == "all" else tf
+    rows = _trader_for(book).bets(None if tf == "all" else tf, limit)
     return {"tf": tf, "rows": rows}
 
 
@@ -890,21 +899,23 @@ async def autotrade_keys_test() -> dict:
 @app.post("/api/autotrade/day/reset")
 async def autotrade_reset_day(body: dict = Body(...)) -> dict:
     """Сбрасывает накопленный дневной результат режима. Лимит в долларах не меняет."""
+    tf = body.get("tf") if isinstance(body.get("tf"), str) else None
     try:
-        state["trader"].reset_daily(body.get("tf"))
+        _trader_for(tf).reset_daily(body.get("tf"))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return _autotrade_view()
+    return _autotrade_view(tf)
 
 
 @app.post("/api/autotrade")
 async def autotrade_update(body: dict = Body(...)) -> dict:
     """Общий стоп/запуск и настройки одного режима. Чужие поля не затирают сохранённые."""
+    tf = body.get("tf") if isinstance(body.get("tf"), str) else None
     try:
-        state["trader"].apply_update(body)
+        _trader_for(tf).apply_update(body)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return _autotrade_view()
+    return _autotrade_view(tf)
 
 
 @app.get("/api/alerts")
@@ -1014,7 +1025,7 @@ def selection_log(tf: str = Query("5m", pattern=_TF_RE),
     best = current.get("best")
     train = (best or {}).get("train") or {}
     test = (best or {}).get("test") or {}
-    conn = _open_auto()
+    conn = _open_auto(frame)
     try:
         rows = db.selection_rows(conn, tf, limit)
     finally:

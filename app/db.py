@@ -300,7 +300,8 @@ WINDOW_FIELDS = (
 )
 
 
-def connect(path: Path = DB_PATH, init: bool = True, shared: bool | None = None) -> sqlite3.Connection:
+def connect(path: Path = DB_PATH, init: bool = True, shared: bool | None = None,
+            auto_tfs: tuple[str, ...] | None = None) -> sqlite3.Connection:
     """Автокоммит; запись — только через `write()`. Соединение не делить между потоками.
     shared — создавать общие таблицы (свечи, Chainlink, фьючерсы); по умолчанию только в основной базе."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -318,7 +319,11 @@ def connect(path: Path = DB_PATH, init: bool = True, shared: bool | None = None)
             bet_columns = {r["name"] for r in conn.execute("PRAGMA table_info(auto_bets)")}
             if "prog_note" not in bet_columns:
                 conn.execute("ALTER TABLE auto_bets ADD COLUMN prog_note TEXT")
-            ensure_auto_config(conn)
+            # Строки BTC не сеются в журнал активов и в их базы свечей.
+            if path.resolve() == DB_PATH.resolve():
+                ensure_auto_config(conn)
+            elif auto_tfs is not None:
+                ensure_auto_config(conn, auto_tfs)
         for table, column, kind in (("windows", "provisional", "TEXT"), ("forecasts", "p_system", "REAL"),
                                     ("backtest_predictions", "p_system", "REAL"), ("forecasts", "p_fair", "REAL"),
                                     ("backtest_predictions", "p_fair", "REAL"), ("price_ticks", "fair", "REAL"),
@@ -563,29 +568,33 @@ def settle_alerts(conn: sqlite3.Connection, start_ts: int | None = None) -> int:
 
 
 def backfill_alert_snapshots(conn: sqlite3.Connection, klines: sqlite3.Connection) -> None:
-    """Старые уведомления без снимка: вероятности — из ближайшего тика того же окна, тренд — из свечей BTC."""
+    """Старые уведомления без снимка: вероятности — из ближайшего тика того же окна, тренд — из свечей BTC.
+
+    Ближайший тик считается отдельно: UPDATE с ORDER BY по столбцу той же таблицы
+    SQLite 3.46 (образ Debian) отклоняет, 3.53 на Windows — принимает."""
     with write(conn):
-        conn.execute(
-            """UPDATE alert_history SET
-                   p_market = (SELECT s.up FROM signal_ticks s
-                               WHERE s.start_ts = alert_history.start_ts
-                               ORDER BY ABS(s.ts - alert_history.at), s.ts DESC LIMIT 1),
-                   p_history = (SELECT s.p_history FROM signal_ticks s
-                                WHERE s.start_ts = alert_history.start_ts
-                                ORDER BY ABS(s.ts - alert_history.at), s.ts DESC LIMIT 1),
-                   p_model = (SELECT s.p_model FROM signal_ticks s
-                              WHERE s.start_ts = alert_history.start_ts
-                              ORDER BY ABS(s.ts - alert_history.at), s.ts DESC LIMIT 1),
-                   p_system = (SELECT s.p_system FROM signal_ticks s
-                               WHERE s.start_ts = alert_history.start_ts
-                               ORDER BY ABS(s.ts - alert_history.at), s.ts DESC LIMIT 1),
-                   p_fair = (SELECT s.p_fair FROM signal_ticks s
-                             WHERE s.start_ts = alert_history.start_ts
-                             ORDER BY ABS(s.ts - alert_history.at), s.ts DESC LIMIT 1)
+        pending = conn.execute(
+            """SELECT start_ts, at FROM alert_history
                WHERE p_market IS NULL AND p_history IS NULL AND p_model IS NULL
                  AND p_system IS NULL AND p_fair IS NULL
                  AND EXISTS (SELECT 1 FROM signal_ticks s WHERE s.start_ts = alert_history.start_ts)"""
-        )
+        ).fetchall()
+        for row in pending:
+            tick = conn.execute(
+                """SELECT up, p_history, p_model, p_system, p_fair
+                   FROM signal_ticks WHERE start_ts = ?
+                   ORDER BY ABS(ts - ?), ts DESC LIMIT 1""",
+                (row["start_ts"], row["at"]),
+            ).fetchone()
+            if not tick:
+                continue
+            conn.execute(
+                """UPDATE alert_history
+                   SET p_market = ?, p_history = ?, p_model = ?, p_system = ?, p_fair = ?
+                   WHERE start_ts = ?""",
+                (tick["up"], tick["p_history"], tick["p_model"], tick["p_system"], tick["p_fair"],
+                 row["start_ts"]),
+            )
     _backfill_trend_15m(conn, klines)
     pending = conn.execute(
         """SELECT start_ts, at FROM alert_history
@@ -1313,18 +1322,19 @@ def insert_selection(conn: sqlite3.Connection, row: dict) -> None:
         )
 
 
-def ensure_auto_config(conn: sqlite3.Connection) -> None:
+def ensure_auto_config(conn: sqlite3.Connection, tfs: tuple[str, ...] | None = None) -> None:
     """Пустые строки настроек. Повторный запуск не затирает уже сохранённые.
 
     Один раз включает «только подтверждённые», снимает день с живых ставок и оставляет базу 1 $.
-    Дальше эти поля меняет только пользователь."""
+    Дальше эти поля меняет только пользователь. tfs — режимы этого журнала, не чужого."""
+    keys = AUTO_TFS if tfs is None else tfs
     now = int(time.time())
     with write(conn):
         conn.execute(
             """INSERT OR IGNORE INTO auto_config (tf, running, updated_at) VALUES ('master', 0, ?)""",
             (now,),
         )
-        for tf in AUTO_TFS:
+        for tf in keys:
             conn.execute(
                 """INSERT OR IGNORE INTO auto_config
                        (tf, verified_only, base_usd, slippage, updated_at)

@@ -15,15 +15,15 @@
 
 ## Запуск
 
+Один сервер на порту 8050: BTC, ETH, SOL, XRP и золото. Журнал автоставок BTC остаётся в `data/polyhistory.sqlite`, журнал остальных активов — в `data/assets/auto.sqlite`.
+
 ```bash
-pip install -r requirements.txt
-python -m app.backfill --tf all     # история всех режимов; можно --tf 5m|15m|1h|1d
-uvicorn app.main:app --port 8050    # дашборд: http://localhost:8050
+docker compose up -d --build
 ```
 
-Бэкафилл можно прервать и запустить снова — он продолжит с места остановки. `--history-all` тянет цены ставок за всю историю. Приложение само догоняет пропуски раз в 10 минут.
+Дашборд: http://localhost:8050. Базы при первом старте копируются из `data/` в том Docker и дальше пишутся там: SQLite на папке Windows внутри контейнера часто блокируется. Повторный старт уже заполненный том не перезаписывает.
 
-Для непрерывного сбора: `powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1` регистрирует задачу Планировщика `polyhistory`. Лог — `data/server.log`.
+Разовый догон истории с хоста, пока контейнер остановлен: `python -m app.backfill --tf all`. Внутри контейнера то же самое, базы в томе. Приложение само догоняет пропуски раз в 10 минут.
 
 ## Источники
 
@@ -92,7 +92,9 @@ uvicorn app.main:app --port 8050    # дашборд: http://localhost:8050
 - `app/futures.py` — фьючерсы Binance
 - `app/trading.py` — автоставки: бумага, живой ордер, лестница суммы, журнал
 - `app/telegram_bot.py` — телеграм: ставки, сигналы, запуск и настройки автоставок
-- `app/main.py` — API и фоновые задачи
+- `app/main.py` — API и фоновые задачи, один процесс на все активы
+- `app/asset_server.py` — прежний вход, тот же процесс
+- `docker-compose.yml` — запуск сервера и том с базами
 - `static/` — дашборд
 - `data/polyhistory*.sqlite` — базы (в git не попадают)
 

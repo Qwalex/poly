@@ -1,0 +1,37 @@
+services:
+  init:
+    image: python:3.11-slim
+    volumes:
+      - polyhistory-data:/data
+      - ./data:/seed:ro
+    command:
+      - python
+      - -c
+      - |
+        import pathlib, shutil
+        dest = pathlib.Path("/data")
+        seed = pathlib.Path("/seed")
+        dest.mkdir(parents=True, exist_ok=True)
+        if (dest / "polyhistory.sqlite").exists():
+            print("volume already has the btc database")
+        elif not (seed / "polyhistory.sqlite").exists():
+            raise SystemExit("seed data/polyhistory.sqlite is missing")
+        else:
+            shutil.copytree(seed, dest, dirs_exist_ok=True)
+            print("copied data into the volume")
+    restart: "no"
+
+  app:
+    build: .
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    env_file: .env
+    ports:
+      - "8050:8050"
+    volumes:
+      - polyhistory-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  polyhistory-data:

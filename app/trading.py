@@ -14,6 +14,7 @@ import os
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from app import db
@@ -685,10 +686,13 @@ def _parse_order(data: dict, stake: float, limit: float) -> dict:
 
 
 class AutoTrader:
-    def __init__(self, conn: sqlite3.Connection, exchange: Exchange | None = None) -> None:
+    def __init__(self, conn: sqlite3.Connection, exchange: Exchange | None = None,
+                 tfs: tuple[str, ...] | None = None, path: Path | None = None) -> None:
         self.conn = conn
         self.exchange = exchange or Exchange()
-        db.ensure_auto_config(conn)
+        self.tfs = tuple(db.AUTO_TFS if tfs is None else tfs)
+        self.path = path
+        db.ensure_auto_config(conn, self.tfs)
 
     def recover(self) -> None:
         rows = db.mark_auto_unconfirmed(self.conn)
@@ -702,12 +706,14 @@ class AutoTrader:
         cfg = db.auto_config_map(self.conn)
         if not cfg["master"]["running"] or not self.exchange.keys()["ready"]:
             return False
-        return any(cfg[tf]["enabled"] and cfg[tf]["mode"] == "live" for tf in db.AUTO_TFS)
+        return any(cfg[tf]["enabled"] and cfg[tf]["mode"] == "live" for tf in self.tfs)
 
     def _settings(self) -> sqlite3.Connection:
         """Своё соединение: карточка не должна читать застрявший запрос сборщика.
 
         У BTC это основная база. У остальных активов — их журнал, не база BTC."""
+        if self.path is not None:
+            return db.connect(self.path, init=False, shared=False)
         from app.main import HOST
         return db.connect(HOST.auto_path, init=False, shared=False)
 
@@ -724,7 +730,7 @@ class AutoTrader:
             if body.get("tf") is None:
                 return
             tf = body["tf"]
-            if tf not in db.AUTO_TFS:
+            if tf not in self.tfs:
                 raise ValueError("неизвестный режим")
             current = db.auto_config_map(conn)[tf]
             patch = clean_tf_patch(current, body)
@@ -737,7 +743,7 @@ class AutoTrader:
 
     def reset_daily(self, tf: str) -> None:
         """Обнуляет накопленный дневной результат. Сумма лимита и выключатель не меняются."""
-        if tf not in db.AUTO_TFS:
+        if tf not in self.tfs:
             raise ValueError("неизвестный режим")
         conn = self._settings()
         try:
@@ -764,7 +770,7 @@ class AutoTrader:
         master = cfg["master"]
         keys = self.exchange.public()
         frames = {}
-        for tf in db.AUTO_TFS:
+        for tf in self.tfs:
             row = cfg[tf]
             settled = db.settled_auto_bets(conn, tf, row["mode"])
             ladder = ladder_state(row, settled)
@@ -822,7 +828,7 @@ class AutoTrader:
 
     def _prepare(self, alert: dict) -> tuple | None:
         tf = alert.get("tf")
-        if tf not in db.AUTO_TFS:
+        if tf not in self.tfs:
             log.info("автоставка: режим %s не обслуживается", tf)
             return None
         cfg = db.auto_config_map(self.conn)
@@ -988,7 +994,7 @@ class AutoTrader:
             limit_price=preview["limit"], filled_usd=0, detail={"order_id": order_id, "reason": reason})
 
     def settle_resolved(self, tf: str, windows: sqlite3.Connection) -> None:
-        if tf not in db.AUTO_TFS:
+        if tf not in self.tfs:
             return
         for bet in db.unsettled_filled_bets(self.conn, tf):
             row = windows.execute(

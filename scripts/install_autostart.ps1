@@ -1,6 +1,5 @@
-# Регистрирует задачу Планировщика "polyhistory": при входе в Windows запускает scripts/run_server.ps1
-# через run_server.vbs — так не появляется даже мелькающее окно консоли.
-# Удалить: Unregister-ScheduledTask -TaskName polyhistory -Confirm:$false
+# Раньше регистрировал задачу Планировщика. Сервер теперь запускает Docker: docker compose up -d --build
+# Удалить старую задачу, если она ещё есть: Unregister-ScheduledTask -TaskName polyhistory -Confirm:$false
 
 $script = Join-Path $PSScriptRoot "run_server.vbs"
 $action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$script`""

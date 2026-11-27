@@ -43,9 +43,7 @@ const _opened = readLocation();
 let currentAsset = _opened.asset;
 let currentTf = _opened.tf;
 function apiOrigin() {
-  const onAlt = location.port === "8051";
-  if (currentAsset === "btc") return onAlt ? "http://127.0.0.1:8050" : "";
-  return onAlt ? "" : "http://127.0.0.1:8051";
+  return "";
 }
 function apiUrl(url) {
   if (/^https?:/.test(url)) return url;
@@ -1887,14 +1885,14 @@ async function toggleAutoMaster() {
   if (!autoSnapshot) return;
   const running = !autoSnapshot.master.running;
   if (running) {
-    const live = AUTO_TF.filter((tf) => {
+    const live = Object.keys(autoSnapshot.timeframes).filter((tf) => {
       const row = autoSnapshot.timeframes[tf];
       return row && row.enabled && row.mode === "live";
     });
     if (live.length && !window.confirm(`Запустить автоставки? Живые режимы: ${live.join(", ")}. Они будут покупать на Polymarket.`)) return;
   }
   try {
-    await postAuto({running});
+    await postAuto({running, tf: currentTf});
   } catch (e) {
     const text = $("autotrade-bar-text");
     if (text) text.textContent = e.message || String(e);
@@ -2005,7 +2003,7 @@ async function openAutoAlert(tf, start) {
 
 async function refreshAutotrade() {
   try {
-    paintAuto(await autoJSON("/api/autotrade"));
+    paintAuto(await autoJSON(`/api/autotrade?tf=${encodeURIComponent(currentTf)}`));
   } catch (e) {
     const summary = $("autotrade-summary");
     if (summary) summary.textContent = "не удалось загрузить";

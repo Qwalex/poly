@@ -1,10 +1,6 @@
-"""ETH, SOL, XRP и золото. Запуск: uvicorn app.asset_server:app --port 8051
+"""Совместимый вход. Раньше это был отдельный процесс на порту 8051.
 
-Базы BTC, журнал автоставок BTC и телеграм не трогает. ACTIVE задаётся до импорта app.main.
+BTC, ETH, SOL, XRP и золото теперь в одном сервере `app.main` на порту 8050.
 """
 
-import app.runtime as runtime
-
-runtime.ACTIVE = runtime.asset_host()
-
-from app.main import app  # noqa: E402
+from app.main import app  # noqa: F401

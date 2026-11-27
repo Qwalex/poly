@@ -663,7 +663,7 @@ class Store:
 
 
 def live_state() -> dict:
-    from app.main import state
+    from app.main import HOST, state
     out = {"alerts": {}, "skips": {}, "ages": {}, "leaders": {}}
     now = time.time()
     for key, slot in state.get("tfs", {}).items():
@@ -678,10 +678,19 @@ def live_state() -> dict:
         if collector.alert:
             out["alerts"][key] = dict(collector.alert)
         skip = collector.alert_skip
-        frame = TIMEFRAMES.get(key)
+        frame = HOST.frames.get(key)
         if skip and frame and now - float(skip.get("at") or 0) < 2 * frame.window:
             out["skips"][key] = dict(skip)
     return out
+
+
+def _asset_trader():
+    """Журнал ETH, SOL, XRP и золота. Это не журнал BTC."""
+    from app.main import state
+    trader = state.get("asset_trader")
+    if trader is None:
+        raise RuntimeError("автоставки активов ещё не готовы")
+    return trader
 
 
 def build_view() -> dict:
@@ -757,8 +766,9 @@ def alert_report() -> list[tuple]:
 
 
 def alerts_after(ts: int) -> list[dict]:
+    from app.main import HOST
     found = []
-    for tf, frame in TIMEFRAMES.items():
+    for tf, frame in HOST.frames.items():
         if not frame.db_path.exists():
             continue
         conn = db.connect(frame.db_path, init=False, shared=False)
@@ -975,16 +985,12 @@ class Bot:
         return ok
 
     async def _asset_view(self) -> dict:
-        async with httpx.AsyncClient(timeout=8) as client:
-            response = await client.get("http://127.0.0.1:8051/api/autotrade")
-            response.raise_for_status()
-            return response.json()
+        return await asyncio.to_thread(_asset_trader().snapshot)
 
     async def _asset_post(self, body: dict) -> dict:
-        async with httpx.AsyncClient(timeout=8) as client:
-            response = await client.post("http://127.0.0.1:8051/api/autotrade", json=body)
-            response.raise_for_status()
-            return response.json()
+        trader = _asset_trader()
+        await asyncio.to_thread(trader.apply_update, body)
+        return await asyncio.to_thread(trader.snapshot)
 
     async def _asset_show(self, chat: int, message_id: int | None, view: dict, tf: str | None = None,
                           flash: str | None = None) -> None:
@@ -1033,7 +1039,7 @@ class Bot:
             view = await self._asset_view()
         except Exception as exc:
             log.warning("телеграм: активы не прочитаны: %s", exc)
-            await self.show(chat, "Сервер активов на порту 8051 не ответил.",
+            await self.show(chat, "Автоставки активов ещё не готовы.",
                             kb([[("Ещё раз", "assets"), ("К BTC", "home")]]), message_id)
             return
         if data == "assets":
