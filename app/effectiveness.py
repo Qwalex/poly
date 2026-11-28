@@ -8,6 +8,7 @@ import time
 from collections import defaultdict
 
 from app import db, strategies
+from app.i18n import market_label, tr
 from app.model import hit_rate, predicted_side
 from app.timeframes import TIMEFRAMES, Timeframe
 
@@ -116,7 +117,11 @@ def _trend_mode(trend_key: str) -> str:
     return "other"
 
 
-_MODE_LABEL = {"up": "только рост", "down": "только падение", "with": "по тренду", "against": "против тренда"}
+def _mode_label(mode: str) -> str:
+    return {
+        "up": tr("only up"), "down": tr("only down"),
+        "with": tr("with the trend"), "against": tr("against the trend"),
+    }.get(mode, mode)
 
 
 def _ensemble(calls: list[dict]) -> dict:
@@ -226,7 +231,7 @@ def _trend_tests(groups: dict[tuple, list[dict]], cut: int | None) -> list[dict]
         trend = strategies.trend_from_key(tkey)
         rule = strategies.rule_from_key(rule_key)
         item = {
-            "mode": mode, "mode_label": _MODE_LABEL[mode],
+            "mode": mode, "mode_label": _mode_label(mode),
             "label": strategies.label(method, entry, rule, trend),
             "base_label": strategies.label(method, entry, rule, None),
             "n": te_f["n"], "filter_roi": te_f["roi"], "base_roi": te_b["roi"],
@@ -288,50 +293,65 @@ def _strategies_report(calls: list[dict], recent_from: int) -> dict:
 
 def _vectors(tf: Timeframe, methods: dict, strat: dict, windows: int, forecasts_n: int) -> list[str]:
     out = []
+    label = market_label(tf)
     if windows < MIN_BETS:
-        out.append(f"{tf.label}: в журнале {windows} разных окон — меньше {MIN_BETS}, выводы по стратегиям пока ненадёжны")
+        out.append(tr("{label}: the journal has {windows} different windows — under {min_bets}, strategy conclusions are still thin",
+                      label=label, windows=windows, min_bets=MIN_BETS))
     elif not (strat.get("best") and strat["best"]["train"].get("n", 0) >= MIN_BETS):
-        out.append(f"{tf.label}: ни одна стратегия не набрала {MIN_BETS} ставок на подборе")
+        out.append(tr("{label}: no strategy has {min_bets} bets on the fit", label=label, min_bets=MIN_BETS))
     if forecasts_n < MIN_BETS:
-        out.append(f"{tf.label}: живых прогнозов с исходом {forecasts_n} — мало для оценки методов")
+        out.append(tr("{label}: {n} live forecasts with an outcome — too few to judge methods",
+                      label=label, n=forecasts_n))
     sys = methods.get("system") or {}
     if sys.get("n") and sys.get("significant") is False and sys.get("rate") is not None:
-        out.append(f"{tf.label}: система пока не отличается от монетки ({sys['rate'] * 100:.1f}% на {sys['n']})")
+        out.append(tr("{label}: the system is still a coin flip ({pct:.1f}% on {n})",
+                      label=label, pct=sys["rate"] * 100, n=sys["n"]))
     elif sys.get("significant") and sys.get("rate") and sys["rate"] > 0.5:
-        out.append(f"{tf.label}: система статистически лучше монетки ({sys['rate'] * 100:.1f}% на {sys['n']})")
+        out.append(tr("{label}: the system is statistically better than a coin flip ({pct:.1f}% on {n})",
+                      label=label, pct=sys["rate"] * 100, n=sys["n"]))
     edge = (sys.get("edge") or {}).get("per_share")
     if edge is not None and (sys.get("edge") or {}).get("n", 0) >= 10:
         if edge <= 0:
-            out.append(f"{tf.label}: покупка по цене рынка в среднем убыточна ({edge * 100:+.1f} ¢ на акцию)")
+            out.append(tr("{label}: buying at the market price loses on average ({cents:+.1f}¢ per share)",
+                          label=label, cents=edge * 100))
         else:
-            out.append(f"{tf.label}: есть преимущество над ценой ставки ({edge * 100:+.1f} ¢ на акцию)")
+            out.append(tr("{label}: there is an edge over the bet price ({cents:+.1f}¢ per share)",
+                          label=label, cents=edge * 100))
     for pair in strat.get("trend_tests") or []:
-        out.append(f"{tf.label}: фильтр «{pair['mode_label']}» у «{pair['base_label']}» на проверке лучше той же связки "
-                   f"без фильтра (ROI {pair['filter_roi'] * 100:+.1f}% против {pair['base_roi'] * 100:+.1f}% "
-                   f"на {pair['n']} ставках)")
+        out.append(tr(
+            "{label}: filter “{mode}” on “{base}” beats the same pair without a filter on the test "
+            "(ROI {filt:+.1f}% vs {base_roi:+.1f}% on {n} bets)",
+            label=label, mode=pair["mode_label"], base=pair["base_label"],
+            filt=pair["filter_roi"] * 100, base_roi=pair["base_roi"] * 100, n=pair["n"],
+        ))
     book = strat.get("ensemble") or {}
     if book.get("status") == "no_edge":
-        out.append(f"{tf.label}: в общем учёте веса нулевые — на подборе ни одна стратегия с {MIN_BETS}+ ставками не имеет нижней границы ROI выше нуля")
+        out.append(tr(
+            "{label}: the blended book has zero weights — on the fit no strategy with {min_bets}+ bets has a lower ROI bound above zero",
+            label=label, min_bets=MIN_BETS,
+        ))
     elif book.get("status") == "weighted":
         test = book.get("test") or {}
         if test.get("n", 0) >= MIN_BETS and (test.get("roi_lo") or 0) > 0:
-            out.append(f"{tf.label}: взвешенный счёт на проверке держит нижнюю границу ROI выше нуля "
-                       f"({test['roi'] * 100:+.1f}% на {test['n']} окнах)")
+            out.append(tr("{label}: the weighted book keeps a lower ROI bound above zero on the test ({roi:+.1f}% on {n} windows)",
+                          label=label, roi=test["roi"] * 100, n=test["n"]))
         elif test.get("n"):
-            out.append(f"{tf.label}: веса заданы по подбору ({book['n_strategies']} стратегий), "
-                       f"на проверке общий ROI {test['roi'] * 100:+.1f}% и нижняя граница ещё не выше нуля")
+            out.append(tr(
+                "{label}: weights come from the fit ({n_strategies} strategies), test ROI is {roi:+.1f}% and the lower bound is not above zero yet",
+                label=label, n_strategies=book["n_strategies"], roi=test["roi"] * 100,
+            ))
     best = strat.get("best")
     if best and best.get("verified"):
         te = best["test"]
-        out.append(f"{tf.label}: лидер подбора «{best['label']}» на проверке держит нижнюю границу ROI выше нуля "
-                   f"({te['roi'] * 100:+.1f}% на {te['n']} ставках)")
+        out.append(tr("{label}: fit leader “{name}” keeps a lower ROI bound above zero on the test ({roi:+.1f}% on {n} bets)",
+                      label=label, name=best["label"], roi=te["roi"] * 100, n=te["n"]))
     elif best and best["train"].get("n", 0) >= MIN_BETS:
         te = best["test"]
         if te.get("n"):
-            out.append(f"{tf.label}: лидер подбора «{best['label']}» на проверке ещё не подтверждён "
-                       f"(ROI {te['roi'] * 100:+.1f}% на {te['n']} ставках)")
+            out.append(tr("{label}: fit leader “{name}” is not confirmed on the test yet (ROI {roi:+.1f}% on {n} bets)",
+                          label=label, name=best["label"], roi=te["roi"] * 100, n=te["n"]))
         else:
-            out.append(f"{tf.label}: лидер подбора «{best['label']}», на проверке ставок пока нет")
+            out.append(tr("{label}: fit leader “{name}”, no test bets yet", label=label, name=best["label"]))
     return out
 
 
@@ -346,7 +366,7 @@ def for_timeframe(conn: sqlite3.Connection, tf: Timeframe) -> dict:
     best = strat.get("best")
     train_n = (best or {}).get("train", {}).get("n", 0)
     summary = {
-        "tf": tf.key, "label": tf.label, "window": tf.window,
+        "tf": tf.key, "label": market_label(tf), "window": tf.window,
         "forecasts": len(forecasts),
         "calls": len(calls),
         "windows": windows,
@@ -380,7 +400,7 @@ def report(conns: dict[str, sqlite3.Connection]) -> dict:
         summaries.append(block["summary"])
         vectors.extend(block["vectors"])
     if not any(s["enough_data"] for s in summaries):
-        vectors.insert(0, "Пока ни у одного режима нет стратегии с 30+ ставками на разных окнах — выводы предварительные")
+        vectors.insert(0, tr("No market has a strategy with 30+ bets on different windows yet — conclusions are early"))
     return {
         "generated_at": int(time.time()),
         "min_bets": MIN_BETS,

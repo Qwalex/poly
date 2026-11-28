@@ -107,3 +107,64 @@ def backfill(conn: sqlite3.Connection, shared: sqlite3.Connection, tf: Timeframe
                 {"at": int(time.time()), "n": written, "rows": len(rows), "settled": settled})
     log.info("журнал %s: записано %d ставок из signal_ticks, закрыто %d", tf.key, written, settled)
     return written
+
+
+def record_new(conn: sqlite3.Connection, shared: sqlite3.Connection, tf: Timeframe = TF_5M) -> int:
+    """Дописать входы по тикам, которые живой сборщик уже сохранил.
+
+    Сотни комбинаций не пишутся внутри тика: обслуживание разбирает короткую пачку.
+    Повторный тик не затирает строку (INSERT OR IGNORE).
+    """
+    since = db.get_meta(conn, "journal_live_ts")
+    floor = int(since) - 2 if isinstance(since, int) else int(time.time()) - 2 * tf.window
+    entries = tf.entries
+    rows = [dict(r) for r in conn.execute(
+        """SELECT start_ts, ts, offset, up, down, up_ask, down_ask,
+                  p_history, p_model, p_system, p_fair
+           FROM signal_ticks
+           WHERE ts >= ? AND offset BETWEEN ? AND ?
+           ORDER BY ts
+           LIMIT 40""",
+        (floor, min(entries), max(entries) + ENTRY_TOLERANCE),
+    ).fetchall()]
+    if not rows:
+        db.set_meta(conn, "journal_live_ts", int(time.time()))
+        return 0
+    starts = sorted({r["start_ts"] for r in rows})
+    closes = db.klines_closes(shared, starts[0] - tf.history_pad(), starts[-1])
+    ctx = strategies.window_context(starts, closes, [], tf)
+    by_entry = strategies._entry_rows(rows, entries)
+    written = 0
+    with db.write(conn):
+        for entry, picks in by_entry.items():
+            for r in picks:
+                start = r["start_ts"]
+                trends = {
+                    name: ctx.get(start, {}).get(strategies.trend_context_key(name))
+                    for name, _ in tf.trend_spans
+                }
+                for method in METHODS:
+                    p = strategies._row_p(r, method)
+                    for rule in RULES:
+                        if method == "market" and rule[0] == "value":
+                            continue
+                        picked = strategies.pick(p, rule, r.get("up_ask"), r.get("down_ask"))
+                        if not picked:
+                            continue
+                        side, ask, p_side = picked
+                        for trend in strategies.trend_filters(tf):
+                            direction = trends.get(trend["tf"]) if trend else None
+                            if not strategies.trend_allows(direction, side, trend):
+                                continue
+                            before = conn.total_changes
+                            db.insert_strategy_call(
+                                conn, start, method, entry, strategies.rule_key(rule),
+                                strategies.trend_key(trend), r["ts"], r["offset"],
+                                side, p_side, ask, trends)
+                            if conn.total_changes > before:
+                                written += 1
+    last = max(r["ts"] for r in rows)
+    db.set_meta(conn, "journal_live_ts", last)
+    if written:
+        log.info("журнал %s: новых ставок %d, до ts %s", tf.key, written, last)
+    return written

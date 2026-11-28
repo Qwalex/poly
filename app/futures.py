@@ -13,6 +13,7 @@ import time
 import httpx
 
 from app import db
+from app.writer import run_write
 
 log = logging.getLogger("futures")
 
@@ -42,7 +43,7 @@ async def _page(http: httpx.AsyncClient, endpoint: str, start: int, end: int,
 
 
 async def backfill_futures(conn: sqlite3.Connection, http: httpx.AsyncClient,
-                           symbol: str = "BTCUSDT") -> int:
+                           symbol: str = "BTCUSDT", commit=None) -> int:
     """Догружает каждый ряд от последней сохранённой точки (не раньше 30 дней назад) до текущего момента."""
     now = int(time.time())
     floor = now - KEEP_DAYS * 86400 + PERIOD
@@ -55,8 +56,11 @@ async def backfill_futures(conn: sqlite3.Connection, http: httpx.AsyncClient,
             if not rows:
                 # Пустая страница не перепрыгивается: иначе дыра остаётся, как только дальше что-то запишется.
                 break
-            with db.write(conn):
-                db.upsert_futures(conn, rows)
+            def save(target, rows=rows):
+                with db.write(target):
+                    db.upsert_futures(target, rows)
+
+            await run_write(commit, conn, save)
             total += len(rows)
             # Следующая страница с последней полученной точки. end + 1 пропускает свечу на границе,
             # если endTime у Binance не включает её.

@@ -18,6 +18,7 @@ from app import db
 from app.binance import MAX_LIMIT, fetch_klines
 from app.polymarket import CRYPTO_PRICE_MAX_AGE, PolymarketClient
 from app.timeframes import TF_5M, TIMEFRAMES, Timeframe
+from app.writer import run_write
 
 log = logging.getLogger("backfill")
 
@@ -28,10 +29,10 @@ KLINES_START_TS = min(tf.series_start for tf in TIMEFRAMES.values()) - 10 * 8640
 
 
 async def backfill_outcomes(conn: sqlite3.Connection, client: PolymarketClient, parallel: int = 6,
-                            tf: Timeframe = TF_5M) -> int:
+                            tf: Timeframe = TF_5M, commit=None) -> int:
     """Проходит все окна от начала серии до последнего завершённого пакетами по 100 slug.
     Окна старого формата (текстовые slug) — выгрузкой по серии."""
-    total = await _backfill_legacy(conn, client, tf) if tf.series_start < tf.new_format_from else 0
+    total = await _backfill_legacy(conn, client, tf, commit) if tf.series_start < tf.new_format_from else 0
     last_ended = tf.prev_start(tf.window_start(time.time()))
     cursor = max(db.get_meta(conn, "outcomes_cursor", tf.new_format_from), tf.new_format_from)
     while cursor <= last_ended:
@@ -48,8 +49,8 @@ async def backfill_outcomes(conn: sqlite3.Connection, client: PolymarketClient, 
             break
         results = await asyncio.gather(*(client.events_by_starts(b, tf) for b in batches))
         rows = [r for res in results for r in res]
-        db.upsert_windows(conn, rows)
-        db.set_meta(conn, "outcomes_cursor", cursor)
+        await run_write(commit, conn, lambda c, rows=rows: db.upsert_windows(c, rows))
+        await run_write(commit, conn, lambda c, cursor=cursor: db.set_meta(c, "outcomes_cursor", cursor))
         total += len(rows)
         log.info("исходы %s: до %s, окон в пакете %d, всего %d", tf.key,
                  time.strftime("%Y-%m-%d %H:%M", time.gmtime(cursor)), len(rows), total)
@@ -60,20 +61,23 @@ async def backfill_outcomes(conn: sqlite3.Connection, client: PolymarketClient, 
     fresh = [s for s in pending if s >= tf.new_format_from]
     legacy = [s for s in pending if s < tf.new_format_from]
     for i in range(0, len(fresh), BATCH):
-        db.upsert_windows(conn, await client.events_by_starts(fresh[i:i + BATCH], tf))
+        fresh_rows = await client.events_by_starts(fresh[i:i + BATCH], tf)
+        await run_write(commit, conn, lambda c, fresh_rows=fresh_rows: db.upsert_windows(c, fresh_rows))
     if legacy:
         rows = await client.series_events(tf, min(legacy), tf.next_start(tf.next_start(max(legacy))))
         wanted = set(legacy)
-        db.upsert_windows(conn, [r for r in rows if r["start_ts"] in wanted])
+        legacy_rows = [r for r in rows if r["start_ts"] in wanted]
+        await run_write(commit, conn, lambda c, legacy_rows=legacy_rows: db.upsert_windows(c, legacy_rows))
     if pending:
         log.info("перепроверено незакрытых окон %s: %d", tf.key, len(pending))
-    voided = db.mark_void(conn, last_ended - VOID_AFTER)
+    voided = await run_write(commit, conn, lambda c, before=last_ended - VOID_AFTER: db.mark_void(c, before))
     if voided:
         log.info("окон %s, которые Polymarket так и не закрыл (void): %d", tf.key, voided)
     return total
 
 
-async def _backfill_legacy(conn: sqlite3.Connection, client: PolymarketClient, tf: Timeframe) -> int:
+async def _backfill_legacy(conn: sqlite3.Connection, client: PolymarketClient, tf: Timeframe,
+                           commit=None) -> int:
     """Окна до перехода серии на slug с unix-временем: выгрузка по серии кусками по 100 окон."""
     cursor = db.get_meta(conn, "legacy_cursor", tf.series_start)
     total = 0
@@ -81,18 +85,18 @@ async def _backfill_legacy(conn: sqlite3.Connection, client: PolymarketClient, t
         chunk_end = min(cursor + BATCH * tf.window, tf.new_format_from)
         rows = await client.series_events(tf, cursor, chunk_end)
         rows = [r for r in rows if tf.series_start <= r["start_ts"] < tf.new_format_from]
-        db.upsert_windows(conn, rows)
+        await run_write(commit, conn, lambda c, rows=rows: db.upsert_windows(c, rows))
         cursor = chunk_end
-        db.set_meta(conn, "legacy_cursor", cursor)
+        await run_write(commit, conn, lambda c, cursor=cursor: db.set_meta(c, "legacy_cursor", cursor))
         total += len(rows)
         log.info("старые окна %s: до %s, всего %d", tf.key, time.strftime("%Y-%m-%d", time.gmtime(cursor)), total)
     return total
 
 
 async def backfill_klines(conn: sqlite3.Connection, http: httpx.AsyncClient,
-                          symbol: str = "BTCUSDT", start_ts: int | None = None) -> int:
+                          symbol: str = "BTCUSDT", start_ts: int | None = None, commit=None) -> int:
     floor = KLINES_START_TS if start_ts is None else start_ts
-    total = await _backfill_klines_head(conn, http, symbol, floor)
+    total = await _backfill_klines_head(conn, http, symbol, floor, commit)
     last = conn.execute("SELECT MAX(ts) FROM klines").fetchone()[0]
     start = (last + 60) if last else floor
     now = int(time.time())
@@ -102,7 +106,7 @@ async def backfill_klines(conn: sqlite3.Connection, http: httpx.AsyncClient,
         rows = [r for r in rows if r[0] + 60 <= now]
         if not rows:
             break
-        db.upsert_klines(conn, rows)
+        await run_write(commit, conn, lambda c, rows=rows: db.upsert_klines(c, rows))
         total += len(rows)
         start = rows[-1][0] + 60
         if total % 50000 < MAX_LIMIT:
@@ -112,7 +116,7 @@ async def backfill_klines(conn: sqlite3.Connection, http: httpx.AsyncClient,
 
 
 async def _backfill_klines_head(conn: sqlite3.Connection, http: httpx.AsyncClient,
-                                symbol: str = "BTCUSDT", floor: int = KLINES_START_TS) -> int:
+                                symbol: str = "BTCUSDT", floor: int = KLINES_START_TS, commit=None) -> int:
     """Свечи раньше уже сохранённых — до начала серии (у BTC старые 1h/1d раньше 5m)."""
     cursor = db.get_meta(conn, "klines_head_cursor", floor)
     total = 0
@@ -123,10 +127,10 @@ async def _backfill_klines_head(conn: sqlite3.Connection, http: httpx.AsyncClien
         rows = [r for r in await fetch_klines(http, cursor, MAX_LIMIT, symbol=symbol) if r[0] < stop]
         if not rows:
             break
-        db.upsert_klines(conn, rows)
+        await run_write(commit, conn, lambda c, rows=rows: db.upsert_klines(c, rows))
         total += len(rows)
         cursor = rows[-1][0] + 60
-        db.set_meta(conn, "klines_head_cursor", cursor)
+        await run_write(commit, conn, lambda c, cursor=cursor: db.set_meta(c, "klines_head_cursor", cursor))
         if total % 50000 < MAX_LIMIT:
             log.info("ранние свечи %s: до %s, всего %d", symbol,
                      time.strftime("%Y-%m-%d", time.gmtime(cursor)), total)
@@ -172,7 +176,8 @@ def fill_btc_from_klines(conn: sqlite3.Connection, max_end: int, shared: sqlite3
 
 
 async def backfill_btc_prices(conn: sqlite3.Connection, client: PolymarketClient, tf: Timeframe = TF_5M,
-                              shared: sqlite3.Connection | None = None) -> int:
+                              shared: sqlite3.Connection | None = None, commit=None,
+                              shared_path: str | None = None) -> int:
     now = int(time.time())
     # Gamma дописывает finalPrice через несколько минут после закрытия; свежие окна оставляем сборщику.
     max_end = now - 15 * 60
@@ -185,27 +190,44 @@ async def backfill_btc_prices(conn: sqlite3.Connection, client: PolymarketClient
     done = 0
     for i in range(0, len(recent), BATCH):
         rows = await client.events_by_starts(recent[i:i + BATCH], tf)
-        db.upsert_windows(conn, rows)
+        await run_write(commit, conn, lambda c, rows=rows: db.upsert_windows(c, rows))
         done += sum(1 for r in rows if r["price_to_beat"] is not None)
     if recent:
         log.info("цены BTC %s из Gamma: обновлено %d из %d окон", tf.key, done, len(recent))
 
-    filled = fill_btc_from_klines(conn, now - 3600, shared)
+    def _fill(target):
+        if shared_path:
+            from app.writer import read_connection
+            klines = read_connection(shared_path)
+        elif shared is None or shared is conn:
+            klines = target
+        else:
+            klines = shared
+        return fill_btc_from_klines(target, now - 3600, klines)
+
+    filled = await run_write(commit, conn, _fill)
     if filled:
         log.info("цены BTC %s из свечей Binance: %d окон", tf.key, filled)
     return done + filled
 
 
 async def backfill_price_history(conn: sqlite3.Connection, client: PolymarketClient,
-                                 min_start: int, max_windows: int | None = None, parallel: int = 4) -> int:
+                                 min_start: int, max_windows: int | None = None, parallel: int = 4,
+                                 commit=None) -> int:
     """Цены ставки Up внутри закрытых окон из CLOB prices-history, от новых к старым."""
     max_end = int(time.time()) - 10 * 60
     processed = 0
 
     async def one(row: sqlite3.Row) -> None:
         points = await client.prices_history(row["up_token"], row["start_ts"], row["end_ts"])
-        db.insert_ticks(conn, row["start_ts"], [(t, p, round(1 - p, 4), "history") for t, p in points])
-        db.refresh_tick_summary(conn, row["start_ts"], history_checked=True)
+        ticks = [(t, p, round(1 - p, 4), "history") for t, p in points]
+        start = row["start_ts"]
+
+        def save(target, start=start, ticks=ticks):
+            db.insert_ticks(target, start, ticks)
+            db.refresh_tick_summary(target, start, history_checked=True)
+
+        await run_write(commit, conn, save)
 
     while max_windows is None or processed < max_windows:
         chunk = 200 if max_windows is None else min(200, max_windows - processed)

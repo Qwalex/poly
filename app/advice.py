@@ -11,6 +11,7 @@ import math
 import time
 
 from app.db import SIGNAL_LEVEL
+from app.i18n import tr
 
 SPREAD = 0.01        # покупка по ask: примерно на цент выше середины
 MIN_VALUE = 0.05     # минимальная ценность на акцию после спреда, чтобы советовать ставку
@@ -64,10 +65,10 @@ def advise(forecast: dict, up_price: float | None, down_price: float | None, rem
     # Пока стратегия не подтверждена и живая модель не точнее рынка — опираемся на цену Up.
     if prefer_market and market is not None and math.isfinite(market):
         p = market
-        basis, basis_method = "рынок", "market"
+        basis, basis_method = tr("market"), "market"
     else:
         p = fair if fair is not None else system
-        basis = "Chainlink" if fair is not None else "система"
+        basis = "Chainlink" if fair is not None else tr("system")
         basis_method = "fair" if fair is not None else "system" if forecast.get("system") is not None else "model"
     votes = {
         "market": _side(forecast.get("market")),
@@ -83,7 +84,8 @@ def advise(forecast: dict, up_price: float | None, down_price: float | None, rem
                  "value_system": None, "agree": sum(v == side for v in votes.values() if v) if side else 0,
                  "total": sum(1 for v in votes.values() if v), "up_bias": up_bias}
     if p is None or up_price is None:
-        out.update(action="skip", pick=None, title="Нет данных", reason="ждём цену рынка и прогноз")
+        out.update(action="skip", pick=None, title=tr("No data"),
+                   reason=tr("waiting for the market price and a forecast"))
         return out
     if down_price is None:
         down_price = 1 - up_price
@@ -100,25 +102,29 @@ def advise(forecast: dict, up_price: float | None, down_price: float | None, rem
 
     if remaining is not None and remaining < LATE_SECONDS:
         lead = "up" if up_price >= 0.5 else "down"
-        out.update(action="late", pick=lead, title="Не ставить: поздно",
-                   reason=f"до конца {remaining} с, цена {_name(lead)} {price[lead]:.2f} — исход почти решён, "
-                          "выгоды в покупке нет")
+        out.update(action="late", pick=lead, title=tr("Do not bet: too late"),
+                   reason=tr("{left}s left, {side} price {price:.2f} — the outcome is almost settled, buying has no edge",
+                             left=remaining, side=_name(lead), price=price[lead]))
     elif bet_side(p, up_price, down_price, remaining):
-        out.update(action="bet", pick=side, title=f"Купить {_name(side)}",
-                   reason=f"{basis}: {_name(side)} {estimate[side] * 100:.1f}% против цены {price[side]:.2f} — "
-                          f"+{out['value'][side] * 100:.1f} ¢ на акцию после спреда")
+        out.update(action="bet", pick=side, title=tr("Buy {side}", side=_name(side)),
+                   reason=tr("{basis}: {side} {pct:.1f}% versus price {price:.2f} — +{cents:.1f}¢ per share after the spread",
+                             basis=basis, side=_name(side), pct=estimate[side] * 100,
+                             price=price[side], cents=out["value"][side] * 100))
     else:
-        underdog = (f"; {_name(best)} дешевле своих шансов ({best_value * 100:+.1f} ¢), но это менее вероятная "
-                    "сторона — на аутсайдера не ставим" if side and best != side and best_value >= MIN_VALUE else "")
+        underdog = (tr("; {side} is cheaper than its chance ({cents:+.1f}¢), but it is the less likely side — no underdog bets",
+                       side=_name(best), cents=best_value * 100)
+                    if side and best != side and best_value >= MIN_VALUE else "")
         if side and out["confidence"] >= level:
-            out.update(action="lean", pick=side, title=f"Не ставить: {_name(side)} вероятнее, но цена это учитывает",
-                       reason=f"{basis}: {out['confidence'] * 100:.1f}% за {_name(side)}, цена {price[side]:.2f} "
-                              f"({out['value'][side] * 100:+.1f} ¢ на акцию) — угадать можно, заработать в среднем нет"
-                              + underdog)
+            out.update(action="lean", pick=side,
+                       title=tr("Do not bet: {side} is more likely, but the price already says so", side=_name(side)),
+                       reason=tr("{basis}: {pct:.1f}% for {side}, price {price:.2f} ({cents:+.1f}¢ per share) — you can guess it, you cannot expect to earn",
+                                 basis=basis, pct=out["confidence"] * 100, side=_name(side),
+                                 price=price[side], cents=out["value"][side] * 100) + underdog)
         else:
-            out.update(action="skip", pick=None, title="Не ставить: около 50/50",
-                       reason=f"{basis} {out['confidence'] * 100:.1f}%"
-                              + (f" за {_name(side)}, цена {price[side]:.2f} ({out['value'][side] * 100:+.1f} ¢ на акцию)"
+            out.update(action="skip", pick=None, title=tr("Do not bet: about 50/50"),
+                       reason=tr("{basis} {pct:.1f}%", basis=basis, pct=out["confidence"] * 100)
+                              + (tr(" for {side}, price {price:.2f} ({cents:+.1f}¢ per share)",
+                                    side=_name(side), price=price[side], cents=out["value"][side] * 100)
                                  if side else "")
                               + underdog)
     return out
@@ -178,11 +184,11 @@ class DecisionKeeper:
             was = f"+{b['value'] * 100:.1f} ¢" if b.get("value") is not None else "—"
             price_txt = f"{b['price']:.2f}" if b.get("price") is not None else "—"
             advice.update(action="bet", pick=b["side"], locked=b,
-                          title=f"Купить {_name(b['side'])} — решение принято в {b['at']}",
-                          reason=f"по цене {price_txt} ценность была {was}; "
-                                 "купленную ставку держать до конца окна"
-                                 + (f"; сейчас ценность {value_now * 100:+.1f} ¢" if value_now is not None else "")
-                                 + (f"; сейчас вероятнее {_name(side)} — ставка может проиграть"
+                          title=tr("Buy {side} — decision locked at {at}", side=_name(b["side"]), at=b["at"]),
+                          reason=tr("at price {price} the edge was {was}; hold the bought share until the window ends",
+                                    price=price_txt, was=was)
+                                 + (tr("; edge now {cents:+.1f}¢", cents=value_now * 100) if value_now is not None else "")
+                                 + (tr("; {side} is more likely now — the bet can lose", side=_name(side))
                                     if side and side != b["side"] else ""))
             return advice
 
@@ -199,16 +205,16 @@ class DecisionKeeper:
                 price = (advice.get("price") or {}).get(pick)
                 value = (advice.get("value") or {}).get(pick)
                 if price is None or value is None:
-                    advice.update(action="skip", pick=None, title="Не ставить: нет цены покупки",
-                                  reason=advice.get("reason") or "цена стороны не пришла")
+                    advice.update(action="skip", pick=None, title=tr("Do not bet: no buy price"),
+                                  reason=advice.get("reason") or tr("the side price did not arrive"))
                     st["pending"], st["streak"] = None, 0
                     return advice
                 st["bet"] = {"side": pick, "price": price, "value": value,
                              "at": time.strftime("%H:%M:%S", time.localtime(now))}
-                advice["reason"] = (advice.get("reason") or "") + "; решение зафиксировано до конца окна"
+                advice["reason"] = (advice.get("reason") or "") + tr("; decision is locked until the window ends")
             else:
-                advice.update(action="wait", title=f"Возможно, купить {_name(pick)} — проверяем",
-                              reason=advice["reason"] + " — ждём подтверждения на следующем тике")
+                advice.update(action="wait", title=tr("Maybe buy {side} — checking", side=_name(pick)),
+                              reason=tr("{reason} — waiting for the next tick to confirm", reason=advice["reason"]))
             return advice
         st["pending"], st["streak"] = None, 0
 
@@ -216,7 +222,9 @@ class DecisionKeeper:
         # и на экране оставался прошлый снимок.
         if (advice["action"] in ("lean", "skip") and side and conf is not None
                 and (raw_side != side or conf < level)):
-            advice.update(action="lean", pick=side, title=f"Не ставить: {_name(side)} вероятнее, но цена это учитывает",
-                          reason=f"{advice['basis']}: сейчас {_name(side)} {advice['side_p'] * 100:.1f}% — "
-                                 f"сторону сменим, только когда другая наберёт {level * 100:.0f}%")
+            advice.update(action="lean", pick=side,
+                          title=tr("Do not bet: {side} is more likely, but the price already says so", side=_name(side)),
+                          reason=tr("{basis}: {side} is {pct:.1f}% now — the side changes only when the other reaches {level:.0f}%",
+                                    basis=advice["basis"], side=_name(side), pct=advice["side_p"] * 100,
+                                    level=level * 100))
         return advice

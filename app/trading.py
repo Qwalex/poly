@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from app import db
+from app.i18n import tr
 from app.timeframes import TIMEFRAMES
 
 log = logging.getLogger("app.autotrade")
@@ -78,17 +79,6 @@ def ladder_state(cfg: dict, settled: list[dict]) -> dict:
     return {"stake": stake, "streak": streak, "added": added, "factor_now": factor_now}
 
 
-def _ru_steps(count: int, one: str, few: str, many: str) -> str:
-    n = abs(int(count))
-    if n % 10 == 1 and n % 100 != 11:
-        word = one
-    elif 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
-        word = few
-    else:
-        word = many
-    return f"{n} {word}"
-
-
 def _raw_stake(cfg: dict, streak: int) -> float:
     base = float(cfg["base_usd"])
     if cfg.get("progression") == "add":
@@ -105,21 +95,20 @@ def plan_note(cfg: dict, state: dict) -> str:
     stake = float(state["stake"])
     capped = (streak > 0 and stake >= float(cfg["max_usd"]) - 0.001
               and _raw_stake(cfg, streak) > stake + 0.001)
-    tail = ", у потолка" if capped else ""
+    tail = tr(", at the cap") if capped else ""
     if kind == "add":
         if streak == 0:
-            return "прибавок 0"
-        return f"{_ru_steps(streak, 'прибавка', 'прибавки', 'прибавок')}, +{state['added']:.2f} ${tail}"
+            return tr("no adds")
+        return tr("{n} adds, +{added:.2f} ${tail}", n=streak, added=state["added"], tail=tail)
     if kind == "multiply":
         if streak == 0:
-            return "множитель ×1"
-        return (f"{_ru_steps(streak, 'умножение', 'умножения', 'умножений')}, "
-                f"×{state['factor_now']:g}{tail}")
-    return "без прогрессии"
+            return tr("multiplier ×1")
+        return tr("{n} multiplies, ×{factor:g}{tail}", n=streak, factor=state["factor_now"], tail=tail)
+    return tr("no progression")
 
 
 def planned(stake: float, note: str) -> str:
-    return f"планировали {stake:.2f} $, {note}"
+    return tr("planned {stake:.2f} $, {note}", stake=stake, note=note)
 
 
 def stake_after(cfg: dict, settled: list[dict]) -> float:
@@ -145,13 +134,13 @@ def _valid_ask(value: Any) -> bool:
 
 def _num(value: Any, name: str) -> float:
     if isinstance(value, bool) or value is None:
-        raise ValueError(f"{name}: нужно число")
+        raise ValueError(tr("{name}: a number is required", name=name))
     try:
         number = float(value)
     except (TypeError, ValueError):
-        raise ValueError(f"{name}: нужно число") from None
+        raise ValueError(tr("{name}: a number is required", name=name)) from None
     if not math.isfinite(number):
-        raise ValueError(f"{name}: нужно число")
+        raise ValueError(tr("{name}: a number is required", name=name))
     return number
 
 
@@ -210,37 +199,37 @@ def clean_tf_patch(current: dict, patch: dict) -> dict:
         out["verified_only"] = bool(patch["verified_only"])
     if "mode" in patch:
         if patch["mode"] not in ("paper", "live"):
-            raise ValueError("режим: бумага или живые")
+            raise ValueError(tr("mode: paper or live"))
         out["mode"] = patch["mode"]
     if "progression" in patch:
         if patch["progression"] not in ("off", "add", "multiply"):
-            raise ValueError("прогрессия: нет, прибавить или умножить")
+            raise ValueError(tr("progression: off, add, or multiply"))
         out["progression"] = patch["progression"]
     for key, title, digits in (
-        ("base_usd", "базовая ставка", 2),
-        ("add_usd", "прибавка", 2),
-        ("max_usd", "потолок", 2),
-        ("daily_loss_usd", "дневной лимит", 2),
-        ("factor", "множитель", 4),
-        ("slippage", "допуск цены", 4),
+        ("base_usd", tr("base stake"), 2),
+        ("add_usd", tr("add amount"), 2),
+        ("max_usd", tr("cap"), 2),
+        ("daily_loss_usd", tr("daily loss limit"), 2),
+        ("factor", tr("multiplier"), 4),
+        ("slippage", tr("price tolerance"), 4),
     ):
         if key in patch:
             out[key] = round(_num(patch[key], title), digits)
     merged = {**current, **out}
     if merged["base_usd"] < 0.01 or merged["base_usd"] > 10000:
-        raise ValueError("базовая ставка от 0.01 до 10000 $")
+        raise ValueError(tr("base stake must be from 0.01 to 10000 $"))
     if merged["max_usd"] < merged["base_usd"]:
-        raise ValueError("потолок не ниже базовой ставки")
+        raise ValueError(tr("cap must be at least the base stake"))
     if merged["add_usd"] <= 0:
-        raise ValueError("прибавка больше нуля")
+        raise ValueError(tr("add amount must be above zero"))
     if not 1 < merged["factor"] <= 10:
-        raise ValueError("множитель от 1.01 до 10")
+        raise ValueError(tr("multiplier must be from 1.01 to 10"))
     if merged["daily_loss_usd"] <= 0:
-        raise ValueError("дневной лимит больше нуля")
+        raise ValueError(tr("daily loss limit must be above zero"))
     if not 0 <= merged["slippage"] <= 0.5:
-        raise ValueError("допуск цены от 0 до 0.50")
+        raise ValueError(tr("price tolerance must be from 0 to 0.50"))
     if merged["progression"] != "off" and merged["max_usd"] < merged["base_usd"]:
-        raise ValueError("при прогрессии нужен потолок не ниже базы")
+        raise ValueError(tr("progression needs a cap at least the base stake"))
     return out
 
 
@@ -294,12 +283,12 @@ class Exchange:
             from py_clob_client_v2 import ApiCreds, ClobClient
         except ImportError:
             self.installed = False
-            self.error = "не установлен py-clob-client-v2"
+            self.error = tr("py-clob-client-v2 is not installed")
             raise RuntimeError(self.error) from None
         self.installed = True
         info = self.keys()
         if not info["ready"]:
-            raise RuntimeError("ключи не заданы")
+            raise RuntimeError(tr("keys are not set"))
         kwargs: dict[str, Any] = {
             "host": CLOB,
             "chain_id": CHAIN_ID,
@@ -330,15 +319,15 @@ class Exchange:
         info = self.keys()
         funder = (os.environ.get("POLYMARKET_FUNDER") or "").strip()
         tail = funder[-4:] if len(funder) >= 4 else ""
-        wallet = f", кошелёк …{tail}" if tail else ""
-        names = {0: "свой ключ", 1: "Magic/email", 2: "Gnosis Safe", 3: "депозитный кошелёк"}
+        wallet = tr(", wallet …{tail}", tail=tail) if tail else ""
+        names = {0: tr("own key"), 1: tr("Magic/email"), 2: tr("Gnosis Safe"), 3: tr("deposit wallet")}
         kind = names.get(info["signature_type"], str(info["signature_type"]))
         if not info["ready"]:
             with self._lock:
                 self.client = None
-                self.error = "ключи не заданы"
+                self.error = tr("keys are not set")
             return {"ok": False, "balance": None, "allowance": None,
-                    "message": "В .env нет приватного ключа или адреса кошелька. Ставка не отправлялась."}
+                    "message": tr("The .env file has no private key or wallet address. No bet was sent.")}
         problem = _key_problem()
         if problem:
             with self._lock:
@@ -355,21 +344,25 @@ class Exchange:
                 self.error = _safe(str(exc))[:300]
                 log.info("проверка ключей не прошла: %s", self.error)
                 return {"ok": False, "balance": None, "allowance": None,
-                        "message": f"Ключи не подошли ({kind}{wallet}): {self.error}. Ставка не отправлялась."}
+                        "message": tr("Keys were rejected ({kind}{wallet}): {error}. No bet was sent.",
+                                     kind=kind, wallet=wallet, error=self.error)}
             self.balance = balance
             self.balance_at = time.time()
             self.error = None
         log.info("проверка ключей прошла, баланс %.2f", balance)
         return {"ok": True, "balance": round(balance, 2), "allowance": round(min(allowance, 1_000_000), 2),
-                "message": (f"Ключи подходят, тип подписи {info['signature_type']} ({kind}){wallet}. "
-                            f"Баланс {balance:.2f} $.{_allowance_note(allowance)} Ставка не отправлялась.")}
+                "message": tr(
+                    "Keys work, signature type {sig} ({kind}){wallet}. Balance {balance:.2f} $.{allowance} No bet was sent.",
+                    sig=info["signature_type"], kind=kind, wallet=wallet, balance=balance,
+                    allowance=_allowance_note(allowance),
+                )}
 
     def balance_now(self) -> dict:
         """Читает коллатерал pUSD. Ордер не отправляет и клиент не сбрасывает."""
         info = self.keys()
         if not info["ready"]:
             return {"ok": False, "balance": None, "allowance": None,
-                    "message": "В .env нет приватного ключа или адреса кошелька. Ордер не ставился."}
+                    "message": tr("The .env file has no private key or wallet address. No order was placed.")}
         problem = _key_problem()
         if problem:
             return {"ok": False, "balance": None, "allowance": None, "message": problem}
@@ -380,15 +373,15 @@ class Exchange:
                 self.error = _safe(str(exc))[:300]
                 log.info("баланс автоставок не прочитан: %s", self.error)
                 return {"ok": False, "balance": None, "allowance": None,
-                        "message": f"Баланс не прочитан: {self.error}. Ордер не ставился."}
+                        "message": tr("Balance was not read: {error}. No order was placed.", error=self.error)}
             self.balance = balance
             self.balance_at = time.time()
             self.error = None
         log.info("баланс Polymarket %.2f", balance)
         return {"ok": True, "balance": round(balance, 2),
                 "allowance": round(min(allowance, 1_000_000), 2),
-                "message": (f"Баланс Polymarket {balance:.2f} $."
-                            f"{_allowance_note(allowance)} Ордер не ставился.")}
+                "message": (tr("Polymarket balance {balance:.2f} $.", balance=balance)
+                            + _allowance_note(allowance) + tr(" No order was placed."))}
 
     def refresh_balance(self) -> float | None:
         with self._lock:
@@ -473,10 +466,11 @@ class Exchange:
             client.cancel_order(OrderPayload(orderID=parsed["order_id"]))
         except Exception as exc:
             parsed["status"] = "unconfirmed"
-            parsed["reason"] = "ордер остался на бирже, повтор не отправлялся: " + _safe(str(exc))[:160]
+            parsed["reason"] = tr("the order stayed on the book, it was not sent again: {error}",
+                                  error=_safe(str(exc))[:160])
             return parsed
         parsed["status"] = "rejected"
-        parsed["reason"] = "ордер не исполнился сразу и отменён"
+        parsed["reason"] = tr("the order did not fill immediately and was cancelled")
         return parsed
 
 
@@ -495,21 +489,18 @@ def _key_problem() -> str | None:
     key = os.environ.get("POLYMARKET_PRIVATE_KEY") or ""
     funder = os.environ.get("POLYMARKET_FUNDER") or ""
     if not _is_hex(key, 64):
-        return ("POLYMARKET_PRIVATE_KEY должен быть приватным ключом кошелька: "
-                "64 шестнадцатеричных символа, в начале можно 0x. "
-                "Адрес кошелька и API-ключ сюда не подходят. Ставка не отправлялась.")
+        return tr("POLYMARKET_PRIVATE_KEY must be a wallet private key: 64 hex characters, optional 0x prefix. A wallet address or an API key does not belong here. No bet was sent.")
     if not funder.strip().lower().startswith("0x") or not _is_hex(funder, 40):
-        return ("POLYMARKET_FUNDER должен быть адресом кошелька: 0x и 40 шестнадцатеричных символов. "
-                "Ставка не отправлялась.")
+        return tr("POLYMARKET_FUNDER must be a wallet address: 0x and 40 hex characters. No bet was sent.")
     return None
 
 
 def _allowance_note(allowance: float) -> str:
     if allowance <= 0:
-        return " Разрешения на списание нет, живая ставка пока не пройдёт."
+        return tr(" No spending allowance, a live bet will not go through yet.")
     if allowance > 1_000_000:
-        return " Разрешение на списание есть."
-    return f" Разрешено списать {allowance:.2f} $."
+        return tr(" Spending is allowed.")
+    return tr(" Spending allowance {allowance:.2f} $.", allowance=allowance)
 
 
 def _allowance_raw(raw: Any) -> int:
@@ -527,9 +518,9 @@ def _fok_killed(exc: Exception) -> dict | None:
     """Биржа ответила отказом, а не тишиной: ордер снят, деньги не списаны."""
     text = str(exc)
     if "no orders found to match" in text or "killed if no match" in text:
-        reason = "по лимиту не было продавцов, заявка снята"
+        reason = tr("no sellers at the limit, the order was pulled")
     elif "couldn't be fully filled" in text or "fully filled or killed" in text:
-        reason = "по лимиту не набралось акций на всю сумму, заявка снята"
+        reason = tr("not enough shares at the limit for the whole amount, the order was pulled")
     else:
         return None
     return {
@@ -566,8 +557,13 @@ def book_retry_deadline(alert: dict, now: float | None = None) -> float:
     return min(cap, float(frame.next_start(start) - _BOOK_TAIL_S))
 
 
+def _starts(skip: str | None, *prefixes: str) -> bool:
+    text = "" if skip is None else str(skip)
+    return any(text.startswith(prefix) for prefix in prefixes)
+
+
 def _balance_short(skip: str | None) -> bool:
-    return bool(skip) and str(skip).startswith("на балансе ")
+    return _starts(skip, "на балансе ", "balance ")
 
 
 def _book_can_retry(skip: str | None) -> bool:
@@ -575,9 +571,8 @@ def _book_can_retry(skip: str | None) -> bool:
     if not skip:
         return False
     return (
-        skip.startswith("книга ")
-        or skip.startswith("в стакане до лимита")
-        or skip == "в стакане нет продажи"
+        _starts(skip, "книга ", "в стакане до лимита", "book ", "depth up to the limit ")
+        or skip in ("в стакане нет продажи", "no ask in the book")
     )
 
 
@@ -634,21 +629,21 @@ def _read_book(book: Any) -> dict:
 
 def _preview_skip(best, limit, depth, stake, balance, allowance) -> str | None:
     if limit <= 0 or limit >= 1:
-        return f"лимит {limit:.2f} вне (0, 1)"
+        return tr("limit {limit:.2f} is outside (0, 1)", limit=limit)
     if best is None:
-        return "в стакане нет продажи"
+        return tr("no ask in the book")
     if best > limit + 1e-9:
-        return f"книга {best:.2f} хуже лимита {limit:.2f}"
+        return tr("book {best:.2f} is worse than limit {limit:.2f}", best=best, limit=limit)
     if depth + 1e-6 < stake:
-        return f"в стакане до лимита {depth:.2f} $, нужно {stake:.2f} $"
+        return tr("depth up to the limit is {depth:.2f} $, need {stake:.2f} $", depth=depth, stake=stake)
     # Рыночная покупка задаётся суммой в долларах. Сайт принимает от 1 $.
     # Пять акций в стакане — порог заявки, которая остаётся в книге, не этой покупки.
     if stake + 1e-9 < 1:
-        return f"ставка {stake:.2f} $ ниже минимума рынка 1 $"
+        return tr("stake {stake:.2f} $ is below the 1 $ market minimum", stake=stake)
     if balance + 1e-9 < stake:
-        return f"на балансе {balance:.2f} $, нужно {stake:.2f} $"
+        return tr("balance {balance:.2f} $, need {stake:.2f} $", balance=balance, stake=stake)
     if allowance + 1e-9 < stake:
-        return "нет разрешения на списание"
+        return tr("no spending allowance")
     return None
 
 
@@ -662,7 +657,7 @@ def _parse_order(data: dict, stake: float, limit: float) -> dict:
     empty = not status and making is None and taking is None and "success" not in data
     if empty:
         return {"status": "unconfirmed", "resting": False, "order_id": order_id,
-                "reason": "ответ биржи не разобран, повтор не отправлялся",
+                "reason": tr("the exchange reply could not be read, it was not sent again"),
                 "filled_usd": 0, "shares": None, "fill_price": None}
     resting = status in ("live", "delayed")
     filled = success is not False and not resting and (
@@ -676,13 +671,13 @@ def _parse_order(data: dict, stake: float, limit: float) -> dict:
     # «matched» без суммы нельзя считать отказом: деньги могли списаться, повтор не шлём.
     if status in ("matched", "filled"):
         return {"status": "unconfirmed", "resting": False, "order_id": order_id,
-                "reason": "биржа сообщила исполнение без суммы, повтор не отправлялся",
+                "reason": tr("the exchange reported a fill without an amount, it was not sent again"),
                 "filled_usd": 0, "shares": None, "fill_price": None}
     if resting:
         return {"status": "rejected", "resting": True, "order_id": order_id,
-                "reason": err or "не исполнился сразу", "filled_usd": 0, "shares": None, "fill_price": None}
+                "reason": err or tr("did not fill immediately"), "filled_usd": 0, "shares": None, "fill_price": None}
     return {"status": "rejected", "resting": False, "order_id": order_id,
-            "reason": err or "биржа не исполнила", "filled_usd": 0, "shares": None, "fill_price": None}
+            "reason": err or tr("the exchange did not fill"), "filled_usd": 0, "shares": None, "fill_price": None}
 
 
 class AutoTrader:
@@ -722,16 +717,16 @@ class AutoTrader:
         try:
             if "running" in body and body["running"] is not None:
                 if not isinstance(body["running"], bool):
-                    raise ValueError("запуск: да или нет")
+                    raise ValueError(tr("running: yes or no"))
                 db.set_auto_running(conn, body["running"])
-                text = "общий запуск" if body["running"] else "общий стоп"
+                text = tr("master start") if body["running"] else tr("master stop")
                 db.insert_auto_event(conn, "master", "master", text)
                 log.info("автоставки: %s", text)
             if body.get("tf") is None:
                 return
             tf = body["tf"]
             if tf not in self.tfs:
-                raise ValueError("неизвестный режим")
+                raise ValueError(tr("unknown mode"))
             current = db.auto_config_map(conn)[tf]
             patch = clean_tf_patch(current, body)
             if not patch:
@@ -744,15 +739,15 @@ class AutoTrader:
     def reset_daily(self, tf: str) -> None:
         """Обнуляет накопленный дневной результат. Сумма лимита и выключатель не меняются."""
         if tf not in self.tfs:
-            raise ValueError("неизвестный режим")
+            raise ValueError(tr("unknown mode"))
         conn = self._settings()
         try:
             cfg = db.auto_config_map(conn)[tf]
             now = int(time.time())
             before = db.today_auto_pnl(conn, tf, cfg["mode"], day_pnl_start(cfg, now))
             db.set_auto_tf(conn, tf, {"pnl_since": now})
-            message = (f"{tf}: дневной счёт сброшен, было {before:.2f} $, "
-                       f"лимит −{float(cfg['daily_loss_usd']):.2f} $")
+            message = tr("{tf}: daily score reset, was {before:.2f} $, limit −{limit:.2f} $",
+                         tf=tf, before=before, limit=float(cfg["daily_loss_usd"]))
             db.insert_auto_event(conn, tf, "reset", message)
             log.info("автоставки %s", message)
         finally:
@@ -822,9 +817,9 @@ class AutoTrader:
             text = _safe(str(exc))[:200]
             if status["status"] == "sending":
                 self._finish(bet_id, "unconfirmed",
-                             f"ответ не получен, повтор не отправлялся: {text}", status="unconfirmed")
+                             tr("no reply, it was not sent again: {text}", text=text), status="unconfirmed")
             elif status["status"] == "reserved":
-                self._finish(bet_id, "skipped", f"сбой до отправки: {text}", status="skipped")
+                self._finish(bet_id, "skipped", tr("failed before send: {text}", text=text), status="skipped")
 
     def _prepare(self, alert: dict) -> tuple | None:
         tf = alert.get("tf")
@@ -850,9 +845,10 @@ class AutoTrader:
             self.conn, tf, row_cfg["mode"], day_pnl_start(row_cfg)))
         if skip == "daily":
             self._pause(tf, row_cfg)
-            skip = f"дневной лимит, {planned(stake, note)}"
+            skip = tr("daily limit, {plan}", plan=planned(stake, note))
         if skip:
-            self._finish(bet_id, "skipped", f"{tf}: ставка не сделана: {skip}", status="skipped")
+            self._finish(bet_id, "skipped", tr("{tf}: bet not placed: {why}", tf=tf, why=skip),
+                         status="skipped")
             return bet_id
         if row_cfg["mode"] == "paper":
             self._fill_paper(bet_id, alert, stake, note)
@@ -875,7 +871,7 @@ class AutoTrader:
         while True:
             book_try += 1
             if book_try > 400:
-                self._give_up_book(bet_id, tf, stake, note, preview, result, sent, "слишком много повторов")
+                self._give_up_book(bet_id, tf, stake, note, preview, result, sent, tr("too many retries"))
                 return
             late = time.time() >= deadline
             try:
@@ -887,7 +883,7 @@ class AutoTrader:
                     return
                 self._note_retry(
                     bet_id, tf, False, preview,
-                    f"стакан не ответил, повтор {book_try + 1}")
+                    tr("the book did not answer, retry {n}", n=book_try + 1))
                 await asyncio.sleep(_BOOK_PAUSE_S)
                 continue
             skip = preview.get("skip")
@@ -904,21 +900,23 @@ class AutoTrader:
                     return
                 self._note_retry(
                     bet_id, tf, False, preview,
-                    f"{skip}, повтор {book_try + 1}, допуск {slippage:.2f}")
+                    tr("{skip}, retry {n}, tolerance {slip:.2f}", skip=skip, n=book_try + 1, slip=slippage))
                 await asyncio.sleep(_BOOK_PAUSE_S)
                 continue
             order_try += 1
-            which = "" if order_try == 1 else f", повтор ордера {order_try} из {_FILL_ATTEMPTS}"
+            which = "" if order_try == 1 else tr(", order retry {n} of {total}", n=order_try, total=_FILL_ATTEMPTS)
             self._finish(
                 bet_id, "sent" if order_try == 1 else "retry",
-                f"{tf}: ставка отправлена, {planned(stake, note)}, лимит {preview['limit']:.2f}{which}",
+                tr("{tf}: bet sent, {plan}, limit {limit:.2f}{which}",
+                   tf=tf, plan=planned(stake, note), limit=preview["limit"], which=which),
                 status="sending", limit_price=preview["limit"], detail={**preview, "attempt": order_try})
             try:
                 result = await asyncio.to_thread(self.exchange.post, preview)
             except Exception as exc:
                 self._finish(
                     bet_id, "unconfirmed",
-                    f"{tf}: ответ не получен, повтор не отправлялся, {planned(stake, note)}: {_safe(str(exc))[:160]}",
+                    tr("{tf}: no reply, it was not sent again, {plan}: {error}",
+                       tf=tf, plan=planned(stake, note), error=_safe(str(exc))[:160]),
                     status="unconfirmed", limit_price=preview["limit"])
                 return
             sent = True
@@ -927,7 +925,8 @@ class AutoTrader:
                 return
             self._note_retry(
                 bet_id, tf, True, preview,
-                f"{result.get('reason')}, повтор ордера {order_try + 1} из {_FILL_ATTEMPTS}, допуск {slippage:.2f}")
+                tr("{reason}, order retry {n} of {total}, tolerance {slip:.2f}",
+                   reason=result.get("reason"), n=order_try + 1, total=_FILL_ATTEMPTS, slip=slippage))
             await asyncio.sleep(_FILL_PAUSE_S)
 
     def _note_retry(self, bet_id: int, tf: str, sent: bool, preview: dict | None, message: str) -> None:
@@ -940,9 +939,9 @@ class AutoTrader:
     def _halt_for_balance(self, tf: str, stake: float, have: float) -> None:
         """Общий стоп. Окно на дашборде и в телеграме показывает событие broke."""
         db.set_auto_running(self.conn, False)
-        message = (
-            "Баланса не достаточно для продолжения торговли. "
-            f"На счёте {have:.2f} $, для ставки нужно {stake:.2f} $. Автоставки остановлены."
+        message = tr(
+            "Not enough balance to keep trading. Account has {have:.2f} $, the bet needs {stake:.2f} $. Auto-bets are stopped.",
+            have=have, stake=stake,
         )
         db.insert_auto_event(self.conn, "master", "broke", message)
         log.warning("автоставки остановлены: %s", message)
@@ -952,14 +951,15 @@ class AutoTrader:
         sent: bool, why: str,
     ) -> None:
         if sent and result is not None:
-            result = {**result, "reason": f"{result.get('reason')}; повтор не отправлен: {why}"}
+            result = {**result, "reason": tr("{reason}; retry was not sent: {why}",
+                                             reason=result.get("reason"), why=why)}
             self._apply_live(bet_id, tf, stake, note, preview or {"limit": None}, result)
             return
         limit = None if preview is None else preview.get("limit")
-        prefix = "стакан недоступен: " if preview is None else ""
+        prefix = tr("book unavailable: ") if preview is None else ""
         self._finish(
             bet_id, "skipped",
-            f"{tf}: ставка не сделана: {prefix}{why}, {planned(stake, note)}",
+            tr("{tf}: bet not placed: {why}, {plan}", tf=tf, why=f"{prefix}{why}", plan=planned(stake, note)),
             status="skipped", limit_price=limit, detail=preview)
 
     def _fill_paper(self, bet_id: int, alert: dict, stake: float, note: str) -> None:
@@ -967,7 +967,8 @@ class AutoTrader:
         shares = round(stake / ask, 4)
         self._finish(
             bet_id, "filled",
-            f"{alert['tf']}: исполнена на {stake:.2f} $ по {ask:.2f}, {shares:.4f} акций, бумага, {note}",
+            tr("{tf}: filled for {stake:.2f} $ at {ask:.2f}, {shares:.4f} shares, paper, {note}",
+               tf=alert["tf"], stake=stake, ask=ask, shares=shares, note=note),
             status="filled", stake_usd=stake, filled_usd=stake, shares=shares,
             limit_price=ask, fill_price=ask,
             detail={"paper": True, "alert_at": alert.get("at"), "label": alert.get("label"), "prog_note": note})
@@ -979,17 +980,17 @@ class AutoTrader:
             price = result["fill_price"]
             self._finish(
                 bet_id, "filled",
-                f"{tf}: исполнена на {filled:.2f} $, поставлено {stake:.2f} $, "
-                f"{result['shares']} акций по {price}, {note}",
+                tr("{tf}: filled for {filled:.2f} $, planned {stake:.2f} $, {shares} shares at {price}, {note}",
+                   tf=tf, filled=filled, stake=stake, shares=result["shares"], price=price, note=note),
                 status="filled", filled_usd=filled, shares=result["shares"], fill_price=price,
                 order_id=None if order_id is None else str(order_id), limit_price=preview["limit"],
                 detail={"order_id": order_id, "planned": stake})
             return
-        reason = result.get("reason") or "биржа не исполнила"
+        reason = result.get("reason") or tr("the exchange did not fill")
         event = "unconfirmed" if result["status"] == "unconfirmed" else "rejected"
         self._finish(
             bet_id, event,
-            f"{tf}: не исполнена, {planned(stake, note)}: {reason}",
+            tr("{tf}: not filled, {plan}: {reason}", tf=tf, plan=planned(stake, note), reason=reason),
             status=result["status"], order_id=None if order_id is None else str(order_id),
             limit_price=preview["limit"], filled_usd=0, detail={"order_id": order_id, "reason": reason})
 
@@ -1012,10 +1013,11 @@ class AutoTrader:
         shares = float(shares or 0)
         pnl = money(shares - filled) if won else money(-filled)
         sign = f"+{pnl:.2f}" if pnl > 0 else f"−{abs(pnl):.2f}"
-        word = "выиграла" if won else "проиграла"
+        word = tr("won") if won else tr("lost")
         self._finish(
             bet["id"], "won" if won else "lost",
-            f"{bet['tf']} {word}: {sign} $, поставлено {filled:.2f} $, исход {outcome}",
+            tr("{tf} {word}: {sign} $, staked {filled:.2f} $, outcome {outcome}",
+               tf=bet["tf"], word=word, sign=sign, filled=filled, outcome=outcome),
             outcome=outcome, won=int(won), pnl=pnl,
             detail={"filled_usd": filled, "shares": shares, "stake_usd": bet.get("stake_usd")})
         self._pause_if_needed(bet["tf"], bet["mode"])
@@ -1035,8 +1037,8 @@ class AutoTrader:
         if not cfg["enabled"]:
             return
         db.set_auto_tf(self.conn, tf, {"enabled": False})
-        message = (f"{tf} выключен: дневной результат {pnl:.2f} $, "
-                   f"лимит −{float(cfg['daily_loss_usd']):.2f} $")
+        message = tr("{tf} turned off: daily result {pnl:.2f} $, limit −{limit:.2f} $",
+                     tf=tf, pnl=pnl, limit=float(cfg["daily_loss_usd"]))
         db.insert_auto_event(self.conn, tf, "paused", message)
         log.warning("автоставка %s", message)
 
@@ -1071,15 +1073,17 @@ def _claim_row(alert: dict, cfg: dict, stake: float, note: str) -> dict:
 
 def _received(alert: dict) -> str:
     side = "Up" if alert.get("side") == "up" else "Down" if alert.get("side") == "down" else alert.get("side")
-    check = "подтверждена" if alert.get("verified") else "на проверке"
+    check = tr("confirmed one") if alert.get("verified") else tr("on test")
     ask = float(alert["ask"]) if _valid_ask(alert.get("ask")) else 0
     try:
         prob = float(alert.get("p") or 0) * 100
     except (TypeError, ValueError):
         prob = 0
-    label = alert.get("label") or "без подписи"
-    return (f"получено уведомление {alert.get('tf')}: {side} по {ask:.2f}, "
-            f"вероятность {prob:.0f}%, «{label}», {check}")
+    label = alert.get("label") or tr("unsigned")
+    return tr(
+        "alert received {tf}: {side} at {ask:.2f}, probability {prob:.0f}%, “{label}”, {check}",
+        tf=alert.get("tf"), side=side, ask=ask, prob=prob, label=label, check=check,
+    )
 
 
 def _alert_detail(alert: dict) -> dict:
@@ -1094,25 +1098,26 @@ def _gate(alert: dict, master: dict, cfg: dict, stake: float, note: str, today: 
     """Причина не ставить или None. «daily» — отдельно выключить режим."""
     plan = planned(stake, note)
     if not _valid_ask(alert.get("ask")):
-        return f"цена уведомления вне (0, 1), {plan}"
+        return tr("alert price is outside (0, 1), {plan}", plan=plan)
     if alert.get("side") not in ("up", "down"):
-        return f"сторона уведомления не Up и не Down, {plan}"
+        return tr("alert side is not Up or Down, {plan}", plan=plan)
     if not master["running"]:
-        return f"общий стоп, {plan}"
+        return tr("master stop, {plan}", plan=plan)
     if not cfg["enabled"]:
-        return f"режим выключен, {plan}"
+        return tr("mode is off, {plan}", plan=plan)
     if cfg["verified_only"] and not alert.get("verified"):
-        return f"стратегия на проверке, включено «только подтверждённые», {plan}"
+        return tr("strategy is on test and only confirmed bets are on, {plan}", plan=plan)
     if today <= -float(cfg["daily_loss_usd"]):
         return "daily"
     if stake + 1e-9 < 0.01:
-        return f"ставка {stake:.2f} $ меньше 0.01, {note}"
+        return tr("stake {stake:.2f} $ is under 0.01, {note}", stake=stake, note=note)
     if stake > float(cfg["max_usd"]) + 1e-9:
-        return f"ставка {stake:.2f} $ выше потолка {float(cfg['max_usd']):.2f} $, {note}"
+        return tr("stake {stake:.2f} $ is above the cap {cap:.2f} $, {note}",
+                  stake=stake, cap=float(cfg["max_usd"]), note=note)
     if cfg["mode"] == "live" and not (os.environ.get("POLYMARKET_PRIVATE_KEY") and os.environ.get("POLYMARKET_FUNDER")):
-        return f"ключи не заданы, {plan}"
+        return tr("keys are not set, {plan}", plan=plan)
     if cfg["mode"] == "live" and not alert.get("token_id"):
-        return f"нет токена стороны, {plan}"
+        return tr("no token for the side, {plan}", plan=plan)
     return None
 
 
@@ -1123,31 +1128,35 @@ def _ladder_text(cfg: dict, state: dict) -> str:
     if cfg["progression"] == "add":
         step = float(cfg["add_usd"])
         if streak == 0:
-            return (f"прибавка 0, следующая {stake:.2f} $. "
-                    f"Каждый проигрыш +{step:.2f} $, победа обнуляет прибавку")
-        return (f"прибавка +{state['added']:.2f} после {streak} проигрышей подряд, "
-                f"следующая {stake:.2f} $, потолок {cap:.2f} $. Победа обнуляет прибавку")
+            return tr("add 0, next {stake:.2f} $. Each loss +{step:.2f} $, a win clears the add",
+                      stake=stake, step=step)
+        return tr(
+            "add +{added:.2f} after {streak} losses in a row, next {stake:.2f} $, cap {cap:.2f} $. A win clears the add",
+            added=state["added"], streak=streak, stake=stake, cap=cap,
+        )
     if cfg["progression"] == "multiply":
         step = float(cfg["factor"])
         if streak == 0:
-            return (f"множитель ×1, следующая {stake:.2f} $. "
-                    f"Каждый проигрыш ×{step:g}, победа возвращает ×1")
-        return (f"множитель ×{state['factor_now']:g} после {streak} проигрышей подряд, "
-                f"следующая {stake:.2f} $, потолок {cap:.2f} $. Победа возвращает ×1")
-    return f"без прогрессии, следующая {stake:.2f} $"
+            return tr("multiplier ×1, next {stake:.2f} $. Each loss ×{step:g}, a win returns ×1",
+                      stake=stake, step=step)
+        return tr(
+            "multiplier ×{factor:g} after {streak} losses in a row, next {stake:.2f} $, cap {cap:.2f} $. A win returns ×1",
+            factor=state["factor_now"], streak=streak, stake=stake, cap=cap,
+        )
+    return tr("no progression, next {stake:.2f} $", stake=stake)
 
 
 def _status_text(cfg: dict, master: dict, keys: dict) -> str:
     if not master["running"]:
-        return "стоп"
+        return tr("stopped")
     if not cfg["enabled"]:
-        return "выключен"
+        return tr("off")
     if cfg["mode"] == "live" and not keys["ready"]:
-        return "ключи не заданы"
+        return tr("keys are not set")
     if cfg["mode"] == "live" and keys["client"] == "not_installed":
-        return "клиент биржи не установлен"
+        return tr("exchange client is not installed")
     if cfg["mode"] == "live" and keys["client"] == "error":
-        return "биржа недоступна"
+        return tr("exchange is unavailable")
     if cfg["mode"] == "paper":
-        return "бумага"
-    return "живые"
+        return tr("paper")
+    return tr("live")

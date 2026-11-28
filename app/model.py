@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from app import db
+from app.i18n import tr
 from app.timeframes import TF_5M, Timeframe
 
 log = logging.getLogger(__name__)
@@ -506,18 +507,23 @@ def predicted_side(p: float | None) -> str | None:
     return "up" if p > 0.5 else "down"
 
 
-def hit_rate(pairs: list[tuple[float | None, str]]) -> dict:
-    """pairs: (вероятность Up, исход). Доля угаданных, 95% интервал Уилсона и отличие от монетки."""
-    scored = [(predicted_side(p), outcome) for p, outcome in pairs]
-    scored = [(side, outcome) for side, outcome in scored if side and outcome in ("up", "down")]
-    n = len(scored)
-    hits = sum(side == outcome for side, outcome in scored)
+def counts_hit_rate(n: int, hits: int) -> dict:
+    """Доля угаданных по уже посчитанным n и попаданиям. Та же формула, что у hit_rate."""
+    n, hits = int(n or 0), int(hits or 0)
     if not n:
         return {"n": 0, "hits": 0, "rate": None, "lo": None, "hi": None, "z": None, "significant": False}
     lo, hi = wilson(hits, n)
     z = (hits - n / 2) / math.sqrt(n / 4)
     return {"n": n, "hits": hits, "rate": hits / n, "lo": lo, "hi": hi, "z": z,
             "significant": lo > 0.5 or hi < 0.5}
+
+
+def hit_rate(pairs: list[tuple[float | None, str]]) -> dict:
+    """pairs: (вероятность Up, исход). Доля угаданных, 95% интервал Уилсона и отличие от монетки."""
+    scored = [(predicted_side(p), outcome) for p, outcome in pairs]
+    scored = [(side, outcome) for side, outcome in scored if side and outcome in ("up", "down")]
+    hits = sum(side == outcome for side, outcome in scored)
+    return counts_hit_rate(len(scored), hits)
 
 
 def _rate(ups: float, n: float) -> dict:
@@ -553,11 +559,11 @@ def history_estimate(tables: dict, start_ts: int, streak: int) -> dict:
     streak = max(-STREAK_CAP, min(STREAK_CAP, streak))
     hs = tables["hour_streak"].get((hour, streak))
     if hs and hs["signal"]:
-        main, basis = hs, "час + серия"
+        main, basis = hs, tr("hour + streak")
     elif tables["streak"].get(streak, {}).get("signal"):
-        main, basis = tables["streak"][streak], "серия"
+        main, basis = tables["streak"][streak], tr("streak")
     else:
-        main, basis = tables["overall"], "все окна"
+        main, basis = tables["overall"], tr("all windows")
     return {
         "p": main["p"], "n": main["n"], "lo": main["lo"], "hi": main["hi"], "signal": main["signal"],
         "basis": basis, "hour": int(hour), "dow": int(dow), "streak": int(streak),
@@ -568,7 +574,8 @@ def history_estimate(tables: dict, start_ts: int, streak: int) -> dict:
 
 # --- обучение и проверка -----------------------------------------------------
 
-def train(conn: sqlite3.Connection, tf: Timeframe = TF_5M, shared: sqlite3.Connection | None = None) -> dict | None:
+def train(conn: sqlite3.Connection, tf: Timeframe = TF_5M, shared: sqlite3.Connection | None = None,
+          persist=None) -> dict | None:
     """conn — база режима, shared — основная база со свечами (для 5m это одна и та же база)."""
     t0 = time.time()
     starts, y, up_first = load_outcomes(conn)
@@ -667,15 +674,17 @@ def train(conn: sqlite3.Connection, tf: Timeframe = TF_5M, shared: sqlite3.Conne
     system = _train_system(conn, ind, starts, y, streak, model_p, test_from, tf)
     start_p = system.pop("start_p") if system else {}
     result["system"] = system
-    db.set_meta(conn, "model", result)
-    # Прогнозы на старте окна для проверочных дней: модель этих окон не видела.
-    # Прогноз системы — с ценой рынка, если она есть в первые секунды окна, иначе модель.
-    db.replace_backtest(conn, [
+    backtest_rows = [
         (int(starts[i]), model_p0.get(int(i)), hist_by_idx.get(int(i)),
          None if not np.isfinite(up_first[i]) else float(up_first[i]),
          start_p.get(int(starts[i]), model_p0.get(int(i))), "up" if y[i] == 1 else "down")
         for i in test_idx
-    ])
+    ]
+    if persist is None:
+        db.set_meta(conn, "model", result)
+        db.replace_backtest(conn, backtest_rows)
+    else:
+        persist(result, backtest_rows)
     if system:
         ev = system["evaluation"]["all"]
         log.info("система (модель + рынок) на проверке: %d точек, Brier %.4f (рынок %.4f, модель %.4f)",

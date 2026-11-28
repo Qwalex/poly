@@ -92,7 +92,8 @@ class Timeframe:
         return f"{self.slug_prefix}{start}"
 
     def info(self) -> dict:
-        return {"key": self.key, "label": self.label, "window": self.window, "test_days": self.test_days}
+        from app.i18n import market_label
+        return {"key": self.key, "label": market_label(self), "window": self.window, "test_days": self.test_days}
 
     @property
     def indicator_seconds(self) -> int:

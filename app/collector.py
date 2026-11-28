@@ -10,6 +10,9 @@ import asyncio
 import logging
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
 
 import httpx
 
@@ -20,17 +23,32 @@ try:
 except ImportError:
     winsound = None
 
-from app import context, db, fair, journal, strategies
+from app import context, db, fair, strategies
 from app.advice import DecisionKeeper, advise, threshold
 from app.binance import SYMBOL, fetch_klines
 from app.chainlink import ChainlinkFeed
-from app.model import RSI_EMA_FIELDS, Predictor, model_history_bars, resample, streak_from_recent
+from app.model import RSI_EMA_FIELDS, RSI_EMA_SHORT_SPECS, Predictor, model_history_bars, resample, rsi_ema_snapshot, streak_from_recent
 from app.polymarket import PolymarketClient
 from app.timeframes import TF_5M, Timeframe
+from app.writer import read_connection, writer_for
 
 log = logging.getLogger("collector")
+# Свой пул: тики не занимают потоки, в которых FastAPI отвечает на страницу.
+_DB_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="collector-db")
+
+
+def _connection_path(conn: sqlite3.Connection) -> str:
+    return conn.execute("PRAGMA database_list").fetchone()[2]
+
+
+def _thread_connection(path: str) -> sqlite3.Connection:
+    """Своё соединение на поток. Одно соединение из двух потоков даёт «another row available» и стопорит тик."""
+    return read_connection(path)
 
 TICK_SECONDS = 3
+# Один запрос CLOB (срок клиента 3 с) и короткий сбор пакета. Вторую очередь не ждём:
+# нет ответа к этому сроку — на экране прошлая цена.
+PRICE_WAIT = 4
 RESOLVE_EVERY = 15
 PRICE_TO_BEAT_RETRY = 10
 PROVISIONAL_DELAY = 5
@@ -106,14 +124,22 @@ class Collector:
     def __init__(self, tf: Timeframe, conn: sqlite3.Connection, shared: sqlite3.Connection,
                  client: PolymarketClient, http: httpx.AsyncClient, predictor: Predictor,
                  feed: ChainlinkFeed, resolve_client: PolymarketClient, bars_cache: BarsCache,
-                 trader=None, writes_shared: bool | None = None):
+                 trader=None, writes_shared: bool | None = None, window_client: PolymarketClient | None = None):
         self.tf = tf
         # None — прежняя проверка «это пятиминутный BTC». Явный флаг пишет свечи только своего актива.
         self._writes_shared = writes_shared
         self.conn = conn
         self.shared = shared
+        self._conn_path = _connection_path(conn)
+        self._shared_path = _connection_path(shared)
+        # Один поток на сборщик: подмена соединения не пересекается сама с собой.
+        self._db_lock = asyncio.Lock()
         self.client = client
         self.resolve_client = resolve_client
+        # Окна Gamma не стоят в очереди цен: у цен свой клиент, у нового окна — фоновый.
+        self.window_client = window_client or resolve_client
+        self.writer = writer_for(self._conn_path)
+        self.shared_writer = writer_for(self._shared_path)
         self.http = http
         self.predictor = predictor
         self.feed = feed
@@ -140,6 +166,12 @@ class Collector:
         self._model_bar_cache = None    # (from_ts, built_at, (ts, open, close)) — старший RSI не пересчитывать каждый тик
         self._rsi_cache = None          # (минута, снимок) для часа и дня
         self._windows: dict[int, dict] = {}
+        self._window_fetches: set[int] = set()
+        self._window_miss_at: dict[int, float] = {}
+        self._recent: list[dict] = []
+        self._context_cache = None
+        self._context_refreshing = False
+        self._bars_refreshing = False
         self._ptb_tried: dict[int, float] = {}
         self._summarized: set[int] = set()
         self._watch_offset: dict[int, int] = {}  # последний offset по окну — для ловли пропуска −10 с
@@ -149,6 +181,30 @@ class Collector:
         # Прогноз и котировки последнего тика: сигнал не ждёт, пока текущий тик дойдёт до CLOB.
         self._alert_cache: dict[int, tuple[float, dict, dict]] = {}
 
+    def _bind(self, saved_conn, saved_shared, args):
+        conn = _thread_connection(self._conn_path)
+        shared = conn if self._shared_path == self._conn_path else _thread_connection(self._shared_path)
+        self.conn, self.shared = conn, shared
+        return tuple(conn if a is saved_conn else shared if a is saved_shared else a for a in args)
+
+    def _on_thread(self, fn, args):
+        saved = (self.conn, self.shared)
+        try:
+            return fn(*self._bind(saved[0], saved[1], args))
+        finally:
+            self.conn, self.shared = saved
+
+    async def _db_call(self, fn, *args):
+        """Вызов базы не на цикле событий и не в пуле HTTP: ожидание SQLite не останавливает страницу."""
+        async with self._db_lock:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(_DB_POOL, partial(self._on_thread, fn, args))
+
+    async def _pool_call(self, fn, *args):
+        """Чтение сборщика не в пуле страницы: тяжёлый HTTP не задерживает тик."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_DB_POOL, partial(fn, *args))
+
     @property
     def is_shared_writer(self) -> bool:
         if self._writes_shared is not None:
@@ -156,12 +212,27 @@ class Collector:
         return self.tf is TF_5M
 
     async def run(self) -> None:
+        # Иначе после старта все 22 тика встают в одну очередь и экран несколько минут видит простой.
+        await asyncio.sleep(sum(ord(ch) for ch in self.tf.key) % 12)
+        try:
+            await self._pool_call(self._load_recent)
+        except Exception:
+            log.exception("серия исходов %s не прочитана", self.tf.key)
+        self._spawn(self._prime_context())
         while True:
             started = time.time()
-            try:
-                await self.tick()
-            except Exception:
-                log.exception("ошибка тика сборщика %s", self.tf.key)
+            task = asyncio.create_task(self.tick())
+            while not task.done():
+                now = time.time()
+                st = self.tf.window_start(now)
+                self._publish_clock(now, st, self.tf.next_start(st))
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), 2)
+                except asyncio.TimeoutError:
+                    continue
+            exc = task.exception()
+            if exc:
+                log.exception("ошибка тика сборщика %s", self.tf.key, exc_info=exc)
             took = time.time() - started
             if took > 10:
                 log.info("тик сборщика %s занял %.0f с", self.tf.key, took)
@@ -177,7 +248,10 @@ class Collector:
                 log.exception("быстрый сигнал %s", self.tf.key)
 
     async def run_resolver(self) -> None:
-        """Отдельная задача со своим клиентом: медленные Gamma и CLOB не должны задерживать тики."""
+        """Отдельная задача со своим клиентом: медленные Gamma и CLOB не должны задерживать тики.
+
+        Режимы разъезжаются по первым 15 секундам, иначе 22 фиксации открывают соединения разом."""
+        await asyncio.sleep(sum(ord(ch) for ch in self.tf.key) % RESOLVE_EVERY)
         while True:
             started = time.time()
             try:
@@ -190,24 +264,74 @@ class Collector:
             await asyncio.sleep(max(1.0, RESOLVE_EVERY - took))
 
     async def window(self, start_ts: int) -> dict | None:
+        """Токены окна из памяти. В Gamma за новым окном ходит фоновый клиент, не очередь цен."""
         w = self._windows.get(start_ts)
         if w and w.get("up_token"):
             return w
-        w = db.get_window(self.conn, start_ts)
-        if not w or not w.get("up_token"):
-            try:
-                fetched = await self.client.event(start_ts, self.tf)
-            except Exception as exc:
-                log.info("окно %s %s недоступно: %s", self.tf.key, start_ts, exc)
-                fetched = None
-            if fetched:
-                db.upsert_windows(self.conn, [fetched])
-                w = db.get_window(self.conn, start_ts)
-        if w:
-            self._windows[start_ts] = w
-            for old in [k for k in self._windows if k < start_ts - 2 * self.tf.window]:
-                self._windows.pop(old, None)
-        return w
+        w = await self._pool_call(self._read_window, start_ts)
+        if w and w.get("up_token"):
+            self._remember_window(start_ts, w)
+            return w
+        if start_ts not in self._window_fetches:
+            self._window_fetches.add(start_ts)
+            self._spawn(self._fetch_window(start_ts))
+        return None
+
+    def _read_window(self, start_ts: int) -> dict | None:
+        return db.get_window(_thread_connection(self._conn_path), start_ts)
+
+    def _remember_window(self, start_ts: int, w: dict) -> None:
+        self._windows[start_ts] = w
+        for old in [k for k in self._windows if k < start_ts - 2 * self.tf.window]:
+            self._windows.pop(old, None)
+
+    async def _fetch_window(self, start_ts: int) -> None:
+        try:
+            fetched = await self.window_client.event(start_ts, self.tf)
+            if not fetched or not fetched.get("up_token"):
+                logged = self._window_miss_at.get(start_ts, 0)
+                if time.time() - logged >= 60:
+                    self._window_miss_at[start_ts] = time.time()
+                    log.info("окно %s %s не получено", self.tf.key, start_ts)
+                return
+            self._remember_window(start_ts, fetched)
+            row = fetched
+            self.writer.submit(lambda conn, row=row: db.upsert_windows(conn, [row]))
+        except Exception as exc:
+            log.info("окно %s %s недоступно: %s", self.tf.key, start_ts, exc)
+        finally:
+            self._window_fetches.discard(start_ts)
+
+    def _load_recent(self) -> None:
+        """Серия для прогноза. Это не recent_windows: без трёх JOIN, один раз на старте."""
+        limit = max(32, int(round(self.tf.windows_per_day)) + 2)
+        rows = _thread_connection(self._conn_path).execute(
+            """SELECT start_ts, outcome, provisional FROM windows
+               WHERE outcome IN ('up', 'down')
+                  OR (outcome = 'pending' AND provisional IN ('up', 'down'))
+               ORDER BY start_ts DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        self._recent = [
+            {"start_ts": r[0], "outcome": r[1],
+             "result": r[1] if r[1] in ("up", "down") else r[2]}
+            for r in rows
+        ]
+
+    def _remember_outcome(self, start_ts: int, outcome: str, provisional: str | None = None) -> None:
+        result = outcome if outcome in ("up", "down") else provisional
+        if result not in ("up", "down"):
+            return
+        self._recent = [w for w in self._recent if w["start_ts"] != start_ts]
+        self._recent.append({"start_ts": start_ts, "outcome": outcome, "result": result})
+        self._recent.sort(key=lambda w: w["start_ts"], reverse=True)
+        cap = max(32, int(round(self.tf.windows_per_day)) + 2)
+        del self._recent[cap:]
+
+    async def _prime_context(self) -> None:
+        now = time.time()
+        start = self.tf.window_start(now)
+        await self._pool_call(self._refresh_context, start, streak_from_recent(self._recent, start, self.tf), now)
 
     def _end(self, w: dict | None, start: int) -> int:
         return w["end_ts"] if w and w.get("end_ts") else self.tf.next_start(start)
@@ -224,9 +348,15 @@ class Collector:
         prev = (self.live.get("current") or {}) if self.live.get("tf") == self.tf.key else {}
         current = dict(prev) if prev.get("start_ts") == st else {"up": None, "down": None}
         current.update(start_ts=st, end_ts=end, elapsed=int(now - st), remaining=max(0, end - int(now)))
+        price_at = current.get("price_at") or 0
+        if current.get("up") is not None and int(now) - int(price_at) > 2 * TICK_SECONDS:
+            current["price_previous"] = True
         nxt_prev = (self.live.get("next") or {}) if self.live.get("tf") == self.tf.key else {}
         nxt = dict(nxt_prev) if nxt_prev.get("start_ts") == nxt_start else {"up": None}
         nxt.update(start_ts=nxt_start, end_ts=self.tf.next_start(nxt_start))
+        nxt_at = nxt.get("price_at") or 0
+        if nxt.get("up") is not None and int(now) - int(nxt_at) > 2 * TICK_SECONDS:
+            nxt["price_previous"] = True
         self.live = {
             **self.live,
             "updated_at": int(now),
@@ -259,16 +389,28 @@ class Collector:
             self.bars_cache.get(self.http),
             self._quotes(tokens),
         )
-        if self.is_shared_writer:
-            self._save_chainlink(now)
+        fetch_ptb = self._publish_market(
+            now, st, nxt_start, prev, elapsed, cur, nxt, prev_w,
+            end, remaining, watch_prev, mids, bars, book)
+        if fetch_ptb:
+            self._spawn(self._fetch_price_to_beat(fetch_ptb))
+        cached = []
+        for start in (st, nxt_start):
+            item = self._alert_cache.get(start)
+            if item:
+                cached.append((start, item[1], item[2]))
+        await self._watch_signal(int(now), cached)
+        self._kick_memory(now, st)
 
+    def _publish_market(self, now, st, nxt_start, prev, elapsed, cur, nxt, prev_w, end, remaining,
+                        watch_prev, mids, bars, book) -> dict | None:
+        """Прогноз по свечам и таблицам в памяти. Цена публикуется до записи в базу."""
         if bars:
             self.bars = bars
         sigma_1m = self._sigma_1m(now)
         fair_cur = fair_next = None
-        stream_ptb = self.feed.at("twap", st) or db.chainlink_twap_at(self.shared, st)
+        stream_ptb = self.feed.at("twap", st) if self.feed else None
         if cur and stream_ptb and cur.get("btc_price_source") not in ("gamma", "rtds"):
-            db.set_stream_price_to_beat(self.conn, st, stream_ptb)
             cur.update(price_to_beat=stream_ptb, btc_price_source="rtds")
         if self.feed.alive:
             source = cur.get("btc_price_source") if cur else None
@@ -276,61 +418,55 @@ class Collector:
             fair_cur = fair.current(self.feed, st, sigma_1m, known_ptb, source, end, self.tf)
             fair_next = fair.upcoming(self.feed, nxt_start, sigma_1m)
 
-        up = down = None
-        if cur and cur["up_token"] in mids:
-            up = mids[cur["up_token"]]
-            down = mids.get(cur["down_token"], round(1 - up, 4))
-            db.insert_ticks(self.conn, st, [(int(now), up, down, "live", fair_cur["p"] if fair_cur else None)])
+        shown = (self.live.get("current") or {}) if self.live.get("tf") == self.tf.key else {}
+        fresh_up = mids.get(cur["up_token"]) if cur and cur.get("up_token") else None
+        if fresh_up is None and shown.get("start_ts") == st:
+            up, down = shown.get("up"), shown.get("down")
+            price_at = shown.get("price_at")
+            price_previous = up is not None
+        else:
+            up = fresh_up
+            down = mids.get(cur["down_token"], round(1 - up, 4)) if cur and up is not None else None
+            price_at = int(now) if up is not None else None
+            price_previous = False
 
-        if watch_prev and prev_w["up_token"] in mids:
+        verdict = None
+        fresh_verdict = None
+        if watch_prev and prev_w.get("up_token") in mids:
             prev_up = mids[prev_w["up_token"]]
             verdict = "up" if prev_up >= PROVISIONAL_THRESHOLD else "down" if prev_up <= 1 - PROVISIONAL_THRESHOLD else None
             if verdict and verdict != prev_w.get("provisional"):
-                db.set_provisional(self.conn, prev, verdict)
+                fresh_verdict = verdict
                 prev_w["provisional"] = verdict
+                self._remember_outcome(prev, "pending", verdict)
                 log.info("предварительный исход %s %s: %s (цена Up %.3f)",
                          self.tf.key, time.strftime("%H:%M", time.gmtime(prev)), verdict, prev_up)
 
-        if self.is_shared_writer and bars:
-            closed = [b for b in bars[-5:] if b[0] + 60 <= now]
-            if closed:
-                db.upsert_klines(self.shared, closed)
         spot = self.bars[-1][4] if self.bars else None
         spot_open = next((b[1] for b in self.bars if b[0] == st), None)
-        if spot_open is None:
-            spot_open = db.kline_open(self.shared, st)
-
-        if cur and cur.get("btc_price_source") != "gamma" and now - self._ptb_tried.get(st, 0) >= PRICE_TO_BEAT_RETRY:
-            self._ptb_tried = {k: v for k, v in self._ptb_tried.items() if k >= st - self.tf.window}
-            self._ptb_tried[st] = now
-            self._spawn(self._fetch_price_to_beat(cur))
-
-        if prev not in self._summarized:
-            db.refresh_tick_summary(self.conn, prev)
-            self._summarized.add(prev)
-            self._summarized = {s for s in self._summarized if s >= prev - 12 * self.tf.window}
-
-        recent = db.recent_windows(self.conn, 12)
+        recent = list(self._recent)
         forecast_cur = self.forecast(st, elapsed, spot, up, recent)
         forecast_cur["fair"] = fair_cur["p"] if fair_cur else None
         forecast_cur["fair_info"] = fair_cur
         snap = self._rsi_ema(int(now))
         forecast_cur["rsi_ema"] = snap
-        if cur and elapsed < FORECAST_MAX_ELAPSED and forecast_cur["market"] is not None:
-            db.save_forecast(self.conn, st, elapsed, forecast_cur["market"],
-                             (forecast_cur["history"] or {}).get("p"), forecast_cur["model"],
-                             forecast_cur["system"], forecast_cur["fair"], snap)
 
-        next_up = mids.get(nxt["up_token"]) if nxt else None
-        next_down = mids.get(nxt["down_token"]) if nxt else None
+        shown_next = (self.live.get("next") or {}) if self.live.get("tf") == self.tf.key else {}
+        fresh_next = mids.get(nxt["up_token"]) if nxt and nxt.get("up_token") else None
+        if fresh_next is None and shown_next.get("start_ts") == nxt_start:
+            next_up = shown_next.get("up")
+            next_down = shown_next.get("down")
+            next_price_at = shown_next.get("price_at")
+            next_previous = next_up is not None
+        else:
+            next_up = fresh_next
+            next_down = mids.get(nxt["down_token"]) if nxt and fresh_next is not None else None
+            next_price_at = int(now) if next_up is not None else None
+            next_previous = False
         forecast_next = self.forecast(nxt_start, 0, spot, next_up, recent)
         forecast_next["fair"] = fair_next["p"] if fair_next else None
         forecast_next["fair_info"] = fair_next
         forecast_next["rsi_ema"] = snap
-        if nxt and remaining <= PRESTART_SECONDS and forecast_next["market"] is not None:
-            db.save_forecast(self.conn, nxt_start, elapsed - (nxt_start - st), forecast_next["market"],
-                             (forecast_next["history"] or {}).get("p"), forecast_next["model"],
-                             forecast_next["system"], forecast_next["fair"], snap)
 
         def quotes(w: dict | None) -> dict:
             return {side: book.get(w[f"{side}_token"]) or {} for side in ("up", "down")} if w else {}
@@ -347,16 +483,6 @@ class Collector:
 
         self._remember_alert_inputs(st, forecast_cur, q_cur)
         self._remember_alert_inputs(nxt_start, forecast_next, q_next)
-        await self._watch_signal(ts, [(st, forecast_cur, q_cur), (nxt_start, forecast_next, q_next)])
-
-        model_at = (self.predictor.model or {}).get("trained_at")
-        if cur and up is not None:
-            db.insert_signal_tick(self.conn, st, ts, up, down, q_cur, forecast_cur, model_at)
-            journal.record_window_entry(self.conn, st, ts - st, forecast_cur, q_cur, self.tf.entries, self.tf)
-        if nxt and next_up is not None:
-            db.insert_signal_tick(self.conn, nxt_start, ts, next_up, next_down, q_next, forecast_next, model_at)
-            journal.record_window_entry(
-                self.conn, nxt_start, ts - nxt_start, forecast_next, q_next, self.tf.entries, self.tf)
 
         self.live = {
             "updated_at": int(now),
@@ -367,10 +493,13 @@ class Collector:
                 "start_ts": st,
                 "end_ts": end,
                 "slug": cur["slug"] if cur else None,
+                "market_missing": not (cur and cur.get("up_token")),
                 "elapsed": elapsed,
                 "remaining": remaining,
                 "up": up,
                 "down": down,
+                "price_at": price_at,
+                "price_previous": price_previous,
                 **self._price_to_beat(cur, fair_cur),
                 "chainlink": {"spot": fair_cur["spot"], "twap": fair_cur["twap"]} if fair_cur else None,
                 "spot": spot,
@@ -384,18 +513,145 @@ class Collector:
                 "end_ts": self._end(nxt, nxt_start),
                 "slug": nxt["slug"] if nxt else None,
                 "up": next_up,
+                "down": next_down,
+                "price_at": next_price_at,
+                "price_previous": next_previous,
                 "forecast": forecast_next,
             },
             "alert": self.alert,
             "watch": strategies.watch_summary(self.watch),
         }
+        self._enqueue_tick(
+            now, st, nxt_start, prev, elapsed, cur, nxt, stream_ptb, bars,
+            fresh_up, down if fresh_up is not None else None, fair_cur, fresh_next,
+            next_down if fresh_next is not None else None, fair_next, forecast_cur, forecast_next,
+            q_cur, q_next, snap, fresh_verdict, remaining)
+        fetch_ptb = None
+        if cur and cur.get("btc_price_source") != "gamma" and now - self._ptb_tried.get(st, 0) >= PRICE_TO_BEAT_RETRY:
+            self._ptb_tried = {k: v for k, v in self._ptb_tried.items() if k >= st - self.tf.window}
+            self._ptb_tried[st] = now
+            fetch_ptb = cur
+        return fetch_ptb
+
+    def _enqueue_tick(self, now, st, nxt_start, prev, elapsed, cur, nxt, stream_ptb, bars,
+                      up, down, fair_cur, next_up, next_down, fair_next, forecast_cur, forecast_next,
+                      q_cur, q_next, snap, verdict, remaining) -> None:
+        """Короткая запись тика и прогноза. Журнал стратегий сюда не входит."""
+        shared_ops = []
+        if self.is_shared_writer:
+            series = self.feed.series
+            since = max(self._chainlink_saved - 5, int(now) - 120)
+            secs = sorted({t for kind in ("spot", "twap") for t in list(series[kind]) if t > since})
+            if secs:
+                rows = [(t, series["spot"].get(t), series["twap"].get(t)) for t in secs]
+                shared_ops.append(lambda conn, rows=rows: db.insert_chainlink(conn, rows))
+                self._chainlink_saved = secs[-1]
+            if bars:
+                closed = [b for b in bars[-5:] if b[0] + 60 <= now]
+                if closed:
+                    shared_ops.append(lambda conn, closed=closed: db.upsert_klines(conn, closed))
+
+        ops = []
+        if cur and stream_ptb and cur.get("btc_price_source") == "rtds":
+            ops.append(lambda conn, start=st, px=stream_ptb: db.set_stream_price_to_beat(conn, start, px))
+        if cur and up is not None:
+            fair_p = fair_cur["p"] if fair_cur else None
+            tick = (int(now), up, down, "live", fair_p)
+            ops.append(lambda conn, start=st, tick=tick: db.insert_ticks(conn, start, [tick]))
+        if verdict:
+            ops.append(lambda conn, start=prev, verdict=verdict: db.set_provisional(conn, start, verdict))
+        if prev not in self._summarized:
+            self._summarized.add(prev)
+            self._summarized = {s for s in self._summarized if s >= prev - 12 * self.tf.window}
+            ops.append(lambda conn, start=prev: db.refresh_tick_summary(conn, start))
+        if cur and elapsed < FORECAST_MAX_ELAPSED and forecast_cur["market"] is not None:
+            ops.append(lambda conn, start=st, elapsed=elapsed, forecast=forecast_cur, snap=snap:
+                       db.save_forecast(conn, start, elapsed, forecast["market"],
+                                        (forecast["history"] or {}).get("p"), forecast["model"],
+                                        forecast["system"], forecast["fair"], snap))
+        if nxt and remaining <= PRESTART_SECONDS and forecast_next["market"] is not None:
+            pre = elapsed - (nxt_start - st)
+            ops.append(lambda conn, start=nxt_start, pre=pre, forecast=forecast_next, snap=snap:
+                       db.save_forecast(conn, start, pre, forecast["market"],
+                                        (forecast["history"] or {}).get("p"), forecast["model"],
+                                        forecast["system"], forecast["fair"], snap))
+        model_at = (self.predictor.model or {}).get("trained_at")
+        ts = int(now)
+        if cur and up is not None:
+            ops.append(lambda conn, start=st, ts=ts, up=up, down=down, quotes=q_cur, forecast=forecast_cur, at=model_at:
+                       db.insert_signal_tick(conn, start, ts, up, down, quotes, forecast, at))
+        if nxt and next_up is not None:
+            ops.append(lambda conn, start=nxt_start, ts=ts, up=next_up, down=next_down, quotes=q_next,
+                       forecast=forecast_next, at=model_at:
+                       db.insert_signal_tick(conn, start, ts, up, down, quotes, forecast, at))
+        self._submit(shared_ops, ops)
+
+    def _submit(self, shared_ops: list, ops: list) -> None:
+        def run(conn, fns):
+            for fn in fns:
+                try:
+                    fn(conn)
+                except Exception:
+                    log.exception("короткая запись %s", self.tf.key)
+
+        if self.shared_writer is self.writer:
+            both = shared_ops + ops
+            if both:
+                self.writer.submit(lambda conn, both=both: run(conn, both))
+            return
+        if shared_ops:
+            self.shared_writer.submit(lambda conn, fns=shared_ops: run(conn, fns))
+        if ops:
+            self.writer.submit(lambda conn, fns=ops: run(conn, fns))
+
+    def _kick_memory(self, now: float, start: int) -> None:
+        cached = self._model_bar_cache
+        if self.tf.bar != 60 and not self._bars_refreshing and (not cached or now - cached[1] >= 30):
+            self._bars_refreshing = True
+            def refresh(now=now):
+                try:
+                    self._model_bars(now, allow_db=True)
+                finally:
+                    self._bars_refreshing = False
+            _DB_POOL.submit(refresh)
+        ctx = self._context_cache
+        if not self._context_refreshing and (not ctx or now - ctx[0] >= 30):
+            self._context_refreshing = True
+            streak = streak_from_recent(self._recent, start, self.tf)
+            def refresh_ctx(start=start, streak=streak, now=now):
+                try:
+                    self._refresh_context(start, streak, now)
+                finally:
+                    self._context_refreshing = False
+            _DB_POOL.submit(refresh_ctx)
+
+    def _refresh_context(self, start: int, streak: int, now: float) -> None:
+        conn = _thread_connection(self._conn_path)
+        shared = conn if self._shared_path == self._conn_path else _thread_connection(self._shared_path)
+        try:
+            ctx = context.current(conn, shared, self.context_tables, start, streak, now, self.tf)
+        except Exception:
+            log.exception("контекст %s", self.tf.key)
+            return
+        self._context_cache = (time.time(), ctx)
+
+    def _context_now(self, start_ts: int, streak: int) -> dict:
+        cached = self._context_cache
+        if cached:
+            ctx = dict(cached[1])
+            ctx["streak"] = streak
+            return ctx
+        return {"streak": streak, "trends": [], "facts": [], "day": {}}
 
     async def _mids(self, tokens: list[str]) -> dict[str, float]:
         """Цены ставок. Сбой CLOB не должен оставлять на экране уже закончившееся окно."""
         if not tokens:
             return {}
         try:
-            return await self.client.midpoints(tokens)
+            return await asyncio.wait_for(self.client.midpoints(tokens), PRICE_WAIT)
+        except asyncio.TimeoutError:
+            log.info("цены ставок %s не успели к сроку", self.tf.key)
+            return {}
         except Exception as exc:
             log.info("цены ставок недоступны: %s", exc)
             return {}
@@ -405,7 +661,10 @@ class Collector:
         if not tokens:
             return {}
         try:
-            return await self.client.quotes(tokens)
+            return await asyncio.wait_for(self.client.quotes(tokens), PRICE_WAIT)
+        except asyncio.TimeoutError:
+            log.info("котировки %s не успели к сроку", self.tf.key)
+            return {}
         except Exception as exc:
             log.info("котировки недоступны: %s", exc)
             return {}
@@ -459,7 +718,7 @@ class Collector:
                 prev_offset=prev, catch_up=strategies.ALERT_CATCH_UP)
             if not sig:
                 continue
-            played = strategies.played_move(self._move_samples(ts), sig["side"])
+            played = strategies.played_move(await self._pool_call(self._move_samples, ts), sig["side"])
             if played:
                 self._alerted.add(start)
                 self.alert_skip = {"at": ts, "start_ts": start, "side": sig["side"], "reason": played}
@@ -474,9 +733,12 @@ class Collector:
             fresh = self._rsi_ema(ts)
             if fresh.get("rsi_1m") is not None:
                 indicators.update(fresh)
-            db.insert_alert(self.conn, start, ts, sig["side"], sig["ask"], sig["p"],
-                            w["verified"], w["label"], w.get("method"), w.get("entry"),
-                            indicators)
+            side, ask, p = sig["side"], sig["ask"], sig["p"]
+            verified, label = w["verified"], w["label"]
+            method, entry = w.get("method"), w.get("entry")
+            self.writer.submit(lambda conn, start=start, ts=ts, side=side, ask=ask, p=p, verified=verified,
+                               label=label, method=method, entry=entry, indicators=indicators: db.insert_alert(
+                                   conn, start, ts, side, ask, p, verified, label, method, entry, indicators))
             log.info("сигнал стратегии %s «%s»: %s по %.2f (%s)", self.tf.key, w["label"], sig["side"], sig["ask"],
                      "подтверждена" if w["verified"] else "на проверке")
             self._spawn(self._dispatch_alert(start, ts, sig, w))
@@ -508,28 +770,20 @@ class Collector:
     def _move_samples(self, now: int) -> list[tuple[int, float]]:
         """Chainlink за 30 минут; если потока не хватает — минутные закрытия Binance."""
         since = now - strategies.PLAYED_LOOKBACK
-        rows = self.shared.execute(
+        shared = _thread_connection(self._shared_path)
+        rows = shared.execute(
             """SELECT ts, spot FROM chainlink_ticks
                WHERE ts >= ? AND ts <= ? AND spot > 0 ORDER BY ts""",
             (since, now),
         ).fetchall()
         if len(rows) >= 30 and rows[-1][0] - rows[0][0] >= strategies.PLAYED_MIN_SPAN:
             return [(r[0], r[1]) for r in rows]
-        bars = self.shared.execute(
+        bars = shared.execute(
             """SELECT ts, close FROM klines
                WHERE ts >= ? AND ts < ? AND close > 0 ORDER BY ts""",
             (since, now),
         ).fetchall()
         return [(r[0], r[1]) for r in bars]
-
-    def _save_chainlink(self, now: float) -> None:
-        """Дописывает в базу секунды потока Chainlink, пришедшие с прошлого тика (с запасом на опоздавшие)."""
-        series = self.feed.series
-        since = max(self._chainlink_saved - 5, int(now) - 120)
-        secs = sorted({t for kind in ("spot", "twap") for t in series[kind] if t > since})
-        if secs:
-            db.insert_chainlink(self.shared, [(t, series["spot"].get(t), series["twap"].get(t)) for t in secs])
-            self._chainlink_saved = secs[-1]
 
     def _safe_advice(self, start: int, forecast: dict, up: float | None, down: float | None,
                      up_ask: float | None, down_ask: float | None, remaining: int | None,
@@ -539,7 +793,9 @@ class Collector:
             return self._advice(start, forecast, up, down, up_ask, down_ask, remaining, offset, bias, now)
         except Exception:
             log.exception("совет %s не посчитан", self.tf.key)
-            return {"action": "skip", "title": "Нет совета", "reason": "расчёт совета не удался", "votes": {}}
+            from app.i18n import tr
+            return {"action": "skip", "title": tr("No advice"),
+                    "reason": tr("the advice calculation failed"), "votes": {}}
 
     def _advice(self, start: int, forecast: dict, up: float | None, down: float | None, up_ask: float | None,
                 down_ask: float | None, remaining: int | None, offset: int, bias: dict | None, now: float) -> dict:
@@ -557,8 +813,11 @@ class Collector:
         advice = self.keeper.apply(start, advice, now)
         advice["threshold"] = threshold(
             advice, {"up": up_ask, "down": down_ask}, self.calibration, self.calibration_prestart)
-        if (advice.get("threshold") or {}).get("thin_edge") and "запаса в цене нет" not in (advice.get("reason") or ""):
-            advice["reason"] = (advice.get("reason") or "").rstrip() + " — запаса в цене нет"
+        from app.i18n import tr
+        cushion = tr("no price cushion")
+        reason = advice.get("reason") or ""
+        if (advice.get("threshold") or {}).get("thin_edge") and cushion not in reason and "запаса в цене нет" not in reason:
+            advice["reason"] = reason.rstrip() + " — " + cushion
         return advice
 
     def _sigma_1m(self, now: float) -> float | None:
@@ -587,39 +846,44 @@ class Collector:
         try:
             fetched = await self.resolve_client.event(start, self.tf)
             if fetched and fetched["price_to_beat"] is not None:
-                db.upsert_windows(self.conn, [fetched])
+                row = fetched
+                self.writer.submit(lambda conn, row=row: db.upsert_windows(conn, [row]))
                 window["price_to_beat"] = fetched["price_to_beat"]
                 window["btc_price_source"] = fetched.get("btc_price_source") or "gamma"
                 return
             if window.get("price_to_beat") is None:
                 price = await self.resolve_client.crypto_price(start, self.tf)
                 if price and price["open"] is not None:
-                    db.set_btc_prices(self.conn, start, price["open"], None, "chainlink")
-                    window["price_to_beat"] = price["open"]
+                    open_px = price["open"]
+                    self.writer.submit(lambda conn, start=start, open_px=open_px:
+                                       db.set_btc_prices(conn, start, open_px, None, "chainlink"))
+                    window["price_to_beat"] = open_px
                     window["btc_price_source"] = "chainlink"
         except Exception as exc:
             log.info("цена на старте %s пока недоступна: %s", window["slug"], exc)
 
     def _rsi_ema(self, as_of: int) -> dict:
-        """RSI и зазор до EMA по уже закрытым свечам. Сбой чтения не роняет тик.
-
-        На часе и дне к минутным полям добавляются час, 4 часа и сутки. Этот ряд
-        пересчитывается раз в минуту: 120 дней свечей на каждом тике не читаем.
-        """
-        long = self.tf.indicator_seconds > self.tf.bar
+        """RSI по свечам, которые уже лежат в памяти. Длинный ряд из базы тик не читает."""
         bucket = int(as_of) // 60
-        if long and self._rsi_cache and self._rsi_cache[0] == bucket:
-            return self._rsi_cache[1]
+        cached = self._rsi_cache
+        if cached and cached[0] == bucket:
+            return cached[1]
+        bars = [b for b in self.bars if b[0] + 60 <= as_of]
         try:
-            snap = db.rsi_ema_at(self.shared, as_of, self.bars, long=long)
+            snap = rsi_ema_snapshot([b[0] for b in bars], [b[4] for b in bars], as_of, RSI_EMA_SHORT_SPECS)
         except Exception:
             log.exception("RSI/EMA %s", self.tf.key)
             return {}
-        if long:
-            self._rsi_cache = (bucket, snap)
+        if cached and cached[1]:
+            merged = dict(cached[1])
+            for key, value in snap.items():
+                if value is not None:
+                    merged[key] = value
+            snap = merged
+        self._rsi_cache = (bucket, snap)
         return snap
 
-    def _model_bars(self, now: float) -> tuple[list, list, list] | None:
+    def _model_bars(self, now: float, allow_db: bool = False) -> tuple[list, list, list] | None:
         """Бары режима для признаков: из основной базы + живой хвост; для 5m — только живые минутки.
 
         На часе и дне ряд длиннее: старший RSI и MACD должны успеть прогреться.
@@ -636,7 +900,9 @@ class Collector:
         cached = self._model_bar_cache
         if cached and cached[0] <= from_ts and now - cached[1] < 30:
             return cached[2]
-        rows = db.klines_range(self.shared, from_ts, int(now))
+        if not allow_db:
+            return cached[2] if cached else None
+        rows = db.klines_range(_thread_connection(self._shared_path), from_ts, int(now))
         if self.bars:
             last = rows[-1][0] if rows else 0
             rows = list(rows) + [b for b in self.bars if b[0] > last]
@@ -666,8 +932,7 @@ class Collector:
             log.exception("ошибка системы %s", self.tf.key)
             system_p = model_p
         try:
-            ctx = context.current(self.conn, self.shared, self.context_tables, start_ts, streak,
-                                  time.time(), self.tf)
+            ctx = self._context_now(start_ts, streak)
         except Exception:
             log.exception("ошибка контекста %s", self.tf.key)
             ctx = {}
@@ -684,28 +949,80 @@ class Collector:
             log.info("Gamma для исходов %s недоступна: %s", self.tf.key, exc)
             return []
 
-    async def resolve_pending(self) -> None:
-        now = int(time.time())
-        pending = db.pending_windows(self.conn, now)
+    def _windows_needing_price(self, now: int) -> list[int]:
         price_lookback = max(6 * 3600, 2 * self.tf.window)
-        # Закрытые окна, у которых ещё нет TWAP-цен из Gamma.
-        need_price = [r[0] for r in self.conn.execute(
+        conn = _thread_connection(self._conn_path)
+        return [r[0] for r in conn.execute(
             """SELECT start_ts FROM windows WHERE outcome IN ('up', 'down')
                AND (final_price IS NULL OR btc_price_source NOT IN ('gamma', 'binance'))
                AND end_ts <= ? AND end_ts >= ? ORDER BY start_ts DESC LIMIT 20""",
             (now, now - price_lookback),
         ).fetchall()]
+
+    def _store_resolved(self, rows: list[dict]) -> dict[int, str]:
+        found = {r["start_ts"]: r["outcome"] for r in rows if r["outcome"] != "pending"}
+        self.writer.submit(lambda conn, rows=rows: db.upsert_windows(conn, rows))
+        return found
+
+    def _settle_resolved_window(self, start: int, outcome: str) -> None:
+        def job(conn, start=start, outcome=outcome):
+            db.set_outcome(conn, start, outcome)
+            db.refresh_tick_summary(conn, start)
+            db.settle_strategy_calls(conn, start)
+            db.settle_alerts(conn, start)
+        self.writer.submit(job)
+
+    def _settle_books(self) -> None:
+        """Короткие записи в очередь писателя. Тик цены эту работу не ждёт."""
+        def step(fn):
+            self.writer.submit(fn)
+
+        step(db.settle_forecasts)
+        step(db.settle_strategy_calls)
+        step(db.settle_alerts)
+
+        def snaps(conn):
+            shared = conn if self._shared_path == self._conn_path else _thread_connection(self._shared_path)
+            db.backfill_alert_snapshots(conn, shared)
+
+        def rsi(conn):
+            shared = conn if self._shared_path == self._conn_path else _thread_connection(self._shared_path)
+            db.backfill_rsi_ema(conn, shared)
+
+        step(snaps)
+        step(rsi)
+        if self.trader:
+            def settle_trader(conn):
+                try:
+                    self.trader.settle_resolved(self.tf.key, conn)
+                except Exception:
+                    log.exception("закрытие автоставок %s", self.tf.key)
+            step(settle_trader)
+
+    def _pending(self, now: int):
+        return db.pending_windows(_thread_connection(self._conn_path), now)
+
+    def _one_window(self, start: int):
+        return db.get_window(_thread_connection(self._conn_path), start)
+
+    async def resolve_pending(self) -> None:
+        now = int(time.time())
+        pending = await self._pool_call(self._pending, now)
+        need_price = await self._pool_call(self._windows_needing_price, now)
         resolved: dict[int, str] = {}
         if pending:
             rows = await self._gamma_events(pending[-100:])
-            db.upsert_windows(self.conn, rows)
-            resolved.update({r["start_ts"]: r["outcome"] for r in rows if r["outcome"] != "pending"})
+            resolved.update(self._store_resolved(rows))
 
             # Gamma закрывает окно с задержкой; флаг winner в CLOB бывает раньше.
             # Смотрим по end_ts, а не по start_ts — иначе длинные окна выпадают из проверки.
             still = [s for s in pending if s not in resolved][-CLOB_CHECK_WINDOWS:]
+            # Дольше шести секунд этот проход сеть не держит: остаток закроет следующий.
+            deadline = time.monotonic() + 6
             for s in still:
-                w = db.get_window(self.conn, s)
+                if time.monotonic() >= deadline:
+                    break
+                w = await self._pool_call(self._one_window, s)
                 if not w or not w.get("condition_id") or w["end_ts"] < now - 2 * 3600:
                     continue
                 try:
@@ -714,13 +1031,10 @@ class Collector:
                     log.info("CLOB для %s недоступен: %s", w["slug"], exc)
                     continue
                 if winner:
-                    db.set_outcome(self.conn, s, winner)
+                    self._settle_resolved_window(s, winner)
                     resolved[s] = winner
-
-            for s in resolved:
-                db.refresh_tick_summary(self.conn, s)
-                db.settle_strategy_calls(self.conn, s)
-                db.settle_alerts(self.conn, s)
+            for start, outcome in resolved.items():
+                self._remember_outcome(start, outcome)
             if resolved:
                 log.info("исходы %s зафиксированы: %s", self.tf.key, ", ".join(
                     f"{time.strftime('%H:%M', time.gmtime(s))}={o}" for s, o in sorted(resolved.items())))
@@ -728,19 +1042,11 @@ class Collector:
         # TWAP-цены (priceToBeat, finalPrice) Gamma дописывает позже исхода — дозапрашиваем.
         need_price = [s for s in need_price if s not in resolved]
         if need_price:
-            db.upsert_windows(self.conn, await self._gamma_events(need_price))
-        db.settle_forecasts(self.conn)
-        db.settle_strategy_calls(self.conn)
-        db.settle_alerts(self.conn)
-        db.backfill_alert_snapshots(self.conn, self.shared)
-        db.backfill_rsi_ema(self.conn, self.shared)
-        if self.trader:
-            try:
-                self.trader.settle_resolved(self.tf.key, self.conn)
-            except Exception:
-                log.exception("закрытие автоставок %s", self.tf.key)
+            price_rows = await self._gamma_events(need_price)
+            self.writer.submit(lambda conn, price_rows=price_rows: db.upsert_windows(conn, price_rows))
+        self._settle_books()
         if now - self.predictor.tables_at >= TABLES_REFRESH:
-            await asyncio.to_thread(self._refresh_tables)
+            await self._pool_call(self._refresh_tables)
 
     def _refresh_tables(self) -> None:
         conn = db.connect(self.tf.db_path, shared=False)

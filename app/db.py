@@ -1094,12 +1094,61 @@ def up_price_bias(conn: sqlite3.Connection, since: int) -> dict | None:
     return {"n": row["n"], "price": row["price"], "win": row["win"], "bias": row["price"] - row["win"]}
 
 
+def accuracy_counts(conn: sqlite3.Connection, table: str, since: int = 0) -> dict:
+    """Счётчики точности одним проходом. Страница не читает каждую строку прогноза.
+
+    Попадание — как hit_rate: вероятность не пустая и не ровно 0.5, сторона p > 0.5
+    совпала с исходом. Brier считает и ровно 0.5. Край — только уверенный сигнал системы
+    с ценой рынка внутри (0, 1).
+    """
+    assert table in ("forecasts", "backtest_predictions")
+    level = SIGNAL_LEVEL
+    confident = "(CASE WHEN p_system >= 0.5 THEN p_system ELSE 1.0 - p_system END) >= ?"
+    scored = "p_{key} IS NOT NULL AND p_{key} != 0.5"
+    hit = f"({scored}) AND ((p_{{key}} > 0.5) = (outcome = 'up'))"
+    parts = ["COUNT(*) AS rows_n"]
+    params: list = []
+    for key in ("system", "fair", "model", "market", "history"):
+        parts.append(f"SUM({scored.format(key=key)}) AS {key}_n")
+        parts.append(f"SUM({hit.format(key=key)}) AS {key}_hits")
+    for key in ("model", "market"):
+        parts.append(
+            f"SUM(CASE WHEN p_{key} IS NOT NULL "
+            f"THEN (p_{key} - (outcome = 'up')) * (p_{key} - (outcome = 'up')) END) AS {key}_brier_sum")
+        parts.append(f"SUM(p_{key} IS NOT NULL) AS {key}_brier_n")
+    parts.append(f"SUM(p_system IS NOT NULL AND {confident}) AS signal_n")
+    params.append(level)
+    parts.append(
+        f"SUM(p_system IS NOT NULL AND {confident} AND (p_system > 0.5) = (outcome = 'up')) AS signal_hits")
+    params.append(level)
+    edge_when = (
+        f"p_system IS NOT NULL AND {confident} AND p_market > 0 AND p_market < 1")
+    parts.append(
+        "SUM(CASE WHEN " + edge_when + " THEN "
+        "(CASE WHEN (p_system > 0.5) = (outcome = 'up') THEN 1.0 ELSE 0.0 END) "
+        "- (CASE WHEN p_system > 0.5 THEN p_market ELSE 1.0 - p_market END) END) AS edge_sum")
+    params.append(level)
+    parts.append(f"SUM({edge_when}) AS edge_n")
+    params.append(level)
+    row = conn.execute(
+        f"""SELECT {", ".join(parts)}
+            FROM {table}
+            WHERE outcome IN ('up', 'down') AND start_ts >= ?""",
+        (*params, since),
+    ).fetchone()
+    return dict(row)
+
+
 def forecast_rows(conn: sqlite3.Connection, table: str, since: int = 0) -> list[dict]:
-    """Прогнозы с подтверждённым исходом: живые (forecasts) или проверочные (backtest_predictions)."""
+    """Прогнозы с подтверждённым исходом: живые (forecasts) или проверочные (backtest_predictions).
+
+    p_system — записанный прогноз системы. Пустое значение не подменяется моделью:
+    иначе точность системы на странице режима не совпадает со сводкой.
+    """
     assert table in ("forecasts", "backtest_predictions")
     extra = ", " + ", ".join(_rsi_ema_fields()) if table == "forecasts" else ""
     rows = conn.execute(
-        f"""SELECT start_ts, p_model, p_history, p_market, COALESCE(p_system, p_model) AS p_system, p_fair, outcome
+        f"""SELECT start_ts, p_model, p_history, p_market, p_system, p_fair, outcome
                    {extra}
             FROM {table}
             WHERE outcome IN ('up', 'down') AND start_ts >= ? ORDER BY start_ts""",
@@ -1297,7 +1346,8 @@ def selection_last(conn: sqlite3.Connection, tf: str) -> dict | None:
 
 def selection_rows(conn: sqlite3.Connection, tf: str, limit: int = 40) -> list[dict]:
     rows = conn.execute(
-        """SELECT id, at, split_at, windows, label, verified, message
+        """SELECT id, at, split_at, windows, method, entry, rule_key, trend_key, label, verified,
+                  train_n, train_roi, train_lo, test_n, test_roi, test_lo, message
            FROM selection_log WHERE tf = ? ORDER BY id DESC LIMIT ?""",
         (tf, limit),
     ).fetchall()

@@ -13,7 +13,7 @@ if (typeof Chart !== "undefined") {
 const charts = {};
 const windowsBySlug = {};
 const SIGNAL_LEVEL = 0.55;
-const TF_LABELS = { "5m": "5 минут", "15m": "15 минут", "1h": "1 час", "4h": "4 часа", "1d": "1 день" };
+const TF_LABELS = { "5m": tr("5 minutes"), "15m": tr("15 minutes"), "1h": tr("1 hour"), "4h": tr("4 hours"), "1d": tr("1 day") };
 let bucket = "day";
 let selectedSlug = null;
 let liveState = null;
@@ -22,7 +22,7 @@ const ASSETS = {
   eth: { name: "ETH", frames: ["5m", "15m", "1h", "4h", "1d"] },
   sol: { name: "SOL", frames: ["5m", "15m", "1h", "4h", "1d"] },
   xrp: { name: "XRP", frames: ["5m", "15m", "1h", "4h", "1d"] },
-  xau: { name: "золото", frames: ["15m", "1h"] },
+  xau: { name: tr("gold"), frames: ["15m", "1h"] },
 };
 function frameOf(tf) {
   const i = String(tf || "").lastIndexOf("-");
@@ -50,7 +50,10 @@ function apiUrl(url) {
   return apiOrigin() + url;
 }
 function pageName() {
-  return `${ASSETS[currentAsset].name} Up/Down ${TF_LABELS[frameOf(currentTf)] || frameOf(currentTf)}`;
+  return tr("{name} Up/Down {frame}", {
+    name: ASSETS[currentAsset].name,
+    frame: TF_LABELS[frameOf(currentTf)] || frameOf(currentTf),
+  });
 }
 let windowSec = 300;
 // Живой край сигналов системы (¢ на акцию) из /api/accuracy; ниже 2 ¢ — предупреждение в «Что делать».
@@ -73,10 +76,10 @@ let alertUnverified = localStorage.getItem("alertUnverified") !== "0";
 
 const $ = (id) => document.getElementById(id);
 const pct = (p, digits = 1) => (p == null ? "—" : `${(p * 100).toFixed(digits)}%`);
-const num = (v, digits = 2) => (v == null ? "—" : Number(v).toLocaleString("ru-RU", { maximumFractionDigits: digits, minimumFractionDigits: digits }));
+const num = (v, digits = 2) => (v == null ? "—" : Number(v).toLocaleString(LOCALE, { maximumFractionDigits: digits, minimumFractionDigits: digits }));
 const usd = (v) => (v == null ? "—" : `$${num(v, 2)}`);
-const hm = (ts) => new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-const dt = (ts) => new Date(ts * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+const hm = (ts) => new Date(ts * 1000).toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" });
+const dt = (ts) => new Date(ts * 1000).toLocaleString(LOCALE, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 
 function withTf(url) {
   const full = apiUrl(url);
@@ -86,7 +89,7 @@ function withTf(url) {
 }
 
 function slowFetchText(e) {
-  if (e && (e.name === "TimeoutError" || e.name === "AbortError")) return "сервер не успел ответить";
+  if (e && (e.name === "TimeoutError" || e.name === "AbortError")) return tr("the server did not answer in time");
   return (e && e.message) || String(e);
 }
 
@@ -108,9 +111,9 @@ function formatLeft(sec) {
 }
 
 function axisUnit(seconds) {
-  if (seconds >= 6 * 3600) return { div: 3600, label: "часы от начала окна" };
-  if (seconds >= 1800) return { div: 60, label: "минуты от начала окна" };
-  return { div: 1, label: "секунды от начала окна" };
+  if (seconds >= 6 * 3600) return { div: 3600, label: tr("hours from the window start") };
+  if (seconds >= 1800) return { div: 60, label: tr("minutes from the window start") };
+  return { div: 1, label: tr("seconds from the window start") };
 }
 
 function resetViews() {
@@ -124,7 +127,7 @@ function resetViews() {
 function applyScreen() {
   const title = pageName();
   $("page-title").textContent = title;
-  document.title = `${title} — предсказатель`;
+  document.title = `${title} — ${tr("predictor")}`;
   const spot = $("spot-label");
   if (spot) spot.textContent = ASSETS[currentAsset].name;
   renderAssetTabs();
@@ -194,11 +197,14 @@ function renderTfTabs() {
     el.appendChild(b);
   });
   $("page-title").textContent = pageName();
-  document.title = `${pageName()} — предсказатель`;
+  document.title = `${pageName()} — ${tr("predictor")}`;
 }
 
 function chart(id, config) {
   if (typeof Chart === "undefined") return null;
+  Chart.defaults.color = MUTED;
+  Chart.defaults.borderColor = GRID;
+  Chart.defaults.font.family = "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
   if (charts[id]) {
     charts[id].data = config.data;
     if (config.options) charts[id].options = config.options;
@@ -213,7 +219,7 @@ function chart(id, config) {
 
 function probRow(name, p, note) {
   const u = p == null ? 0 : p * 100;
-  const val = p == null ? "нет данных" : `<span class="up">${pct(p)}</span> / <span class="down">${pct(1 - p)}</span>`;
+  const val = p == null ? tr("no data yet") : `<span class="up">${pct(p)}</span> / <span class="down">${pct(1 - p)}</span>`;
   return `
     <div class="prob-row">
       <div class="prob-name">${name}</div>
@@ -232,66 +238,80 @@ function renderAdvice(a) {
   if (!a) return "";
   const big = (side) => (side === "up" ? '<span class="up">UP</span>' : side === "down" ? '<span class="down">DOWN</span>' : "50/50");
   const outcome = a.side ? `${big(a.side)} <small>${pct(a.side_p)}</small>` : big(null);
-  const todo = a.action === "bet" ? `КУПИТЬ ${big(a.pick)}`
-    : a.action === "wait" ? `<small>проверяем</small> ${big(a.pick)}`
-    : a.action === "wait_entry" ? "ЖДАТЬ ВХОДА"
-    : "НЕ СТАВИТЬ";
+  const todo = a.action === "bet" ? tr("BUY {side}", {side: big(a.pick)})
+    : a.action === "wait" ? `<small>${tr("checking")}</small> ${big(a.pick)}`
+    : a.action === "wait_entry" ? tr("WAIT FOR ENTRY")
+    : tr("DO NOT BET");
   const st = a.strategy || {};
   const chance = st.success && st.success.p_profitable != null
-    ? `; прибыльна с вероятностью ${pct(st.success.p_profitable, 0)}, ставка выигрывает в ${pct(st.success.win_rate, 0)}`
+    ? tr("; profitable with probability {p}, a bet wins {win}", {
+        p: pct(st.success.p_profitable, 0), win: pct(st.success.win_rate, 0),
+      })
     : "";
   const strategy = {
-    verified: `<span class="up">${st.label}</span> — подтверждена, совет следует ей${chance}`,
-    testing: `лучшая пока «${st.label}», на проверке ${st.test && st.test.n ? `${st.test.n} ставок, ROI ${roi(st.test.roi)}` : "ставок нет"}${chance} — советы не меняет`,
-    collecting: `идёт сбор данных: окон с исходом ${st.windows || 0}`,
+    verified: `<span class="up">${st.label}</span> — ${tr("confirmed")}${chance}`,
+    testing: tr("best so far is “{label}”, on test", {label: st.label}) +
+      (st.test && st.test.n ? ` ${st.test.n}, ROI ${roi(st.test.roi)}` : ` ${tr("no bets")}`) + chance,
+    collecting: tr("collecting: {n} windows with an outcome", {n: st.windows || 0}),
   }[st.status] || "—";
   const v = a.votes || {};
-  const votes = [["Chainlink", v.fair], ["рынок", v.market], ["модель", v.model], ["история", v.history], ["система", v.system]]
+  const votes = [["Chainlink", v.fair], [tr("market"), v.market], [tr("model"), v.model], [tr("history"), v.history], [tr("system"), v.system]]
     .map(([n, s]) => `${n} ${arrow(s)}`).join(" · ");
   const value = a.value ? `Up ${cents(a.value.up)} · Down ${cents(a.value.down)}` : "—";
   const valueSystem = a.value_system ? `Up ${cents(a.value_system.up)} · Down ${cents(a.value_system.down)}` : "—";
   const t = a.threshold;
   const gap = t ? t.p - t.need : null;
   const calib = t && t.calib
-    ? ` · ${t.calib_prestart ? "до старта " : ""}когда ${a.basis} давал ${pct(t.calib.lo, 0)}–${pct(Math.min(t.calib.hi, 1), 0)}, его сторона выигрывала в ` +
-      `<b>${pct(t.calib.win, 0)}</b> окон (n = ${t.calib.n}${t.calib.n < 30 ? ", мало данных" : `, 95%: ${pct(t.calib.win_lo, 0)}–${pct(t.calib.win_hi, 0)}`})` +
-      (t.thin_edge ? ` <span class="down">запаса в цене нет</span>` : "")
-    : t ? " · как часто выигрывает сторона при такой уверенности — пока нет данных" : "";
+    ? tr(" · {prefix}when {basis} gave {lo}–{hi}, that side won ", {
+        prefix: t.calib_prestart ? tr("before the start ") : "",
+        basis: a.basis, lo: pct(t.calib.lo, 0), hi: pct(Math.min(t.calib.hi, 1), 0),
+      }) +
+      `<b>${pct(t.calib.win, 0)}</b> ` + tr("windows (n = {n}{extra})", {
+        n: t.calib.n,
+        extra: t.calib.n < 30 ? tr(", thin sample") : `, 95%: ${pct(t.calib.win_lo, 0)}–${pct(t.calib.win_hi, 0)}`,
+      }) +
+      (t.thin_edge ? ` <span class="down">${tr("no price cushion")}</span>` : "")
+    : t ? tr(" · how often that side wins at this confidence is not known yet") : "";
   const thresholdText = t
-    ? `${arrow(t.side)}: окупается, если вероятность выше <b>${pct(t.need, 0)}</b> (цена покупки ${t.need.toFixed(2)}), ` +
-      (t.advise < 1 ? `совет «купить» — от ${pct(t.advise, 0)}` : "по такой цене совет «купить» невозможен") +
-      `; сейчас ${pct(t.p)} — ` +
-      `<span class="${gap >= 0 ? "up" : "down"}">${gap >= 0 ? "выше" : "ниже"} порога на ${(Math.abs(gap) * 100).toFixed(1)} п.</span>${calib}`
-    : a.side ? "нет цены покупки" : "прогноз 50/50 — ставить не на что";
+    ? `${arrow(t.side)}: ` + tr("it pays if the probability is above {need} (buy price {price})", {
+        need: pct(t.need, 0), price: t.need.toFixed(2),
+      }) + ", " +
+      (t.advise < 1 ? tr("the buy advice starts at {level}", {level: pct(t.advise, 0)}) : tr("a buy advice is impossible at this price")) +
+      tr("; now {p} — ", {p: pct(t.p)}) +
+      `<span class="${gap >= 0 ? "up" : "down"}">${tr(gap >= 0 ? "above the threshold by {pts} pp" : "below the threshold by {pts} pp", {pts: (Math.abs(gap) * 100).toFixed(1)})}</span>${calib}`
+    : a.side ? tr("no buy price") : tr("the forecast is 50/50 — nothing to bet");
   const b = a.up_bias;
   const bias = b
-    ? `цена Up ${b.price.toFixed(3)}, Up выиграл ${pct(b.win)} → Up ${b.bias >= 0 ? "переоценён" : "недооценён"} на ${(Math.abs(b.bias) * 100).toFixed(1)} п. (n = ${b.n})`
-    : "нет данных";
+    ? tr("Up price {price}, Up won {rate} → Up is {bias} by {pts} pp (n = {n})", {
+        price: b.price.toFixed(3), rate: pct(b.win),
+        bias: tr(b.bias >= 0 ? "overpriced" : "underpriced"),
+        pts: (Math.abs(b.bias) * 100).toFixed(1), n: b.n,
+      })
+    : tr("no data yet");
   const edge = liveSignalEdge;
   const edgeWarn = edge && edge.n >= 30 && edge.per_share != null && edge.per_share < EDGE_WARN;
   const edgeLine = edge && edge.n
     ? (edgeWarn
-      ? `<span class="down">не ставить из‑за цены: край сигналов системы около ${cents(edge.per_share)}` +
-        ` (n = ${edge.n}) — угадывание есть, запаса в цене почти нет</span>`
-      : `край сигналов системы ${cents(edge.per_share)} на акцию (n = ${edge.n})`)
-    : "живых сигналов с ценой пока мало";
+      ? `<span class="down">${tr("do not bet on price: the system signal edge is about {cents} (n = {n}) — it can guess, but there is almost no room in the price", {cents: cents(edge.per_share), n: edge.n})}</span>`
+      : tr("system signal edge {cents} per share (n = {n})", {cents: cents(edge.per_share), n: edge.n}))
+    : tr("too few live signals with a price");
   return `
     <div class="advice advice-${a.action} pick-${a.action === "bet" ? a.pick : "none"}">
       <div class="advice-head">
-        <span class="advice-label">Что делать</span><span class="advice-verdict">${todo}</span>
-        <span class="advice-label">вероятнее</span><span class="advice-outcome">${outcome}</span>
+        <span class="advice-label">${tr("What to do")}</span><span class="advice-verdict">${todo}</span>
+        <span class="advice-label">${tr("more likely")}</span><span class="advice-outcome">${outcome}</span>
       </div>
       <div class="advice-title">${a.title}</div>
       <div class="advice-reason">${a.reason}</div>
       <dl class="advice-metrics">
-        <dt>Голоса</dt><dd>${votes} <span class="muted">(${a.agree} из ${a.total} за сторону итога)</span></dd>
-        <dt>Уверенность</dt><dd>${pct(a.confidence)} за ${arrow(a.raw_side)} <span class="muted">по ${a.basis} сейчас; исход меняет сторону, когда другая наберёт ${pct(a.signal_level || SIGNAL_LEVEL, 0)}</span></dd>
-        <dt>Порог входа</dt><dd>${thresholdText}</dd>
-        <dt>Ценность по ${a.basis}</dt><dd>${value} <span class="muted">на акцию после спреда 1 ¢; ставка — от +5 ¢ и по цене от 0.20</span></dd>
-        <dt>Ценность по системе</dt><dd>${valueSystem} <span class="muted">система ≈ рынок, поэтому около −1 ¢</span></dd>
-        <dt>Край по цене</dt><dd>${edgeLine}</dd>
-        <dt>Перекос рынка, 7 дней</dt><dd>${bias}</dd>
-        <dt>Стратегия</dt><dd>${strategy}</dd>
+        <dt>${tr("Votes")}</dt><dd>${votes} <span class="muted">(${a.agree} / ${a.total})</span></dd>
+        <dt>${tr("Confidence")}</dt><dd>${pct(a.confidence)} ${arrow(a.raw_side)} <span class="muted">${a.basis}</span></dd>
+        <dt>${tr("Entry threshold")}</dt><dd>${thresholdText}</dd>
+        <dt>${a.basis}</dt><dd>${value}</dd>
+        <dt>${tr("System")}</dt><dd>${valueSystem}</dd>
+        <dt>${tr("Edge vs price")}</dt><dd>${edgeLine}</dd>
+        <dt>7d</dt><dd>${bias}</dd>
+        <dt>${tr("Strategy")}</dt><dd>${strategy}</dd>
       </dl>
     </div>`;
 }
@@ -300,11 +320,11 @@ function renderContext(ctx, a) {
   if (!ctx) return "";
   const signed = (v) => `${v >= 0 ? "+" : ""}${(v * 100).toFixed(2)}%`;
   const trends = ctx.trends.length
-    ? ctx.trends.map((t) => `${t.name} <span class="${t.change >= 0 ? "up" : "down"}">${t.change >= 0 ? "▲" : "▼"} ${signed(t.change)}</span>`).join(" · ")
-    : "нет свечей";
+    ? ctx.trends.map((t) => `${spanLabel(t.name)} <span class="${t.change >= 0 ? "up" : "down"}">${t.change >= 0 ? "▲" : "▼"} ${signed(t.change)}</span>`).join(" · ")
+    : tr("no candles");
   const s = ctx.streak;
-  const streak = s ? `${Math.abs(s)} ${s > 0 ? '<span class="up">Up</span>' : '<span class="down">Down</span>'} подряд` : "нет";
-  const day = ctx.day.n ? `<span class="up">Up ${ctx.day.ups}</span> · <span class="down">Down ${ctx.day.n - ctx.day.ups}</span> из ${ctx.day.n}` : "—";
+  const streak = s ? `${Math.abs(s)} ${s > 0 ? '<span class="up">Up</span>' : '<span class="down">Down</span>'} ${tr("in a row")}` : tr("none yet");
+  const day = ctx.day.n ? `<span class="up">Up ${ctx.day.ups}</span> · <span class="down">Down ${ctx.day.n - ctx.day.ups}</span> ${tr("of {n}", {n: ctx.day.n})}` : "—";
   const longest = ctx.day && ctx.day.longest
     ? `<span class="up">Up — ${ctx.day.longest.up || 0}</span> · <span class="down">Down — ${ctx.day.longest.down || 0}</span>`
     : "—";
@@ -319,31 +339,30 @@ function renderContext(ctx, a) {
     if (!r) return "—";
     const strong = Math.abs(r.z) >= 2;
     const cls = strong ? (r.p > 0.5 ? "up" : "down") : "";
-    return `<span class="${cls}">${pct(r.p)}</span> <span class="muted">n = ${r.n.toLocaleString("ru-RU")}${strong ? ", заметно" : ""}</span>`;
+    return `<span class="${cls}">${pct(r.p)}</span> <span class="muted">n = ${r.n.toLocaleString(LOCALE)}${strong ? tr(", notable") : ""}</span>`;
   };
   const rows = ctx.facts.map((f) => `<tr><td>${f.label}</td><td>${rate(f.recent)}</td><td>${rate(f.all)}</td></tr>`).join("");
   const h = ctx.hint;
-  let hint = "устойчивого перекоса нет: ни в одном условии за 30 дней доля Up не отличается от 50% заметно, " +
-    "либо за всё время перекос в другую сторону";
+  let hint = tr("no steady tilt: in the last 30 days no condition moves the Up share away from 50% by a notable amount, or the all-time tilt points the other way");
   if (h) {
     const price = a && a.price && a.price[h.side] != null ? a.price[h.side] + 0.01 : null;
-    const edge = price == null ? "" : ` · цена покупки ≈ ${price.toFixed(2)}, разница ` +
-      `<span class="${h.p >= price ? "up" : "down"}">${((h.p - price) * 100).toFixed(1)} п.</span>`;
-    hint = `${arrow(h.side)} чаще: ${h.label} — ${pct(h.p)} за ${ctx.recent_days} дней (n = ${h.n})${edge}`;
+    const edge = price == null ? "" : tr(" · buy price ≈ {price}, gap ", {price: price.toFixed(2)}) +
+      `<span class="${h.p >= price ? "up" : "down"}">${((h.p - price) * 100).toFixed(1)} ${tr("pp")}</span>`;
+    hint = `${arrow(h.side)} ${tr("more often:")} ${h.label} — ${pct(h.p)} ${tr("over {days} days (n = {n})", {days: ctx.recent_days, n: h.n})}${edge}`;
   }
   return `
     <div class="context">
-      <div class="advice-label">Тренд и серия</div>
+      <div class="advice-label">${tr("Trend and streak")}</div>
       <dl class="advice-metrics">
-        <dt>Тренд BTC</dt><dd>${trends}</dd>
-        <dt>Серия перед окном</dt><dd>${streak}</dd>
-        <dt>Исходы за 24 ч</dt><dd>${day}</dd>
-        <dt>Длиннейшие серии за сутки</dt><dd>${longest}</dd>
-        <dt>Средняя длина серии за сутки</dt><dd>${average}</dd>
-        <dt>Подсказка</dt><dd>${hint}</dd>
+        <dt>${tr("BTC trend")}</dt><dd>${trends}</dd>
+        <dt>${tr("Streak before the window")}</dt><dd>${streak}</dd>
+        <dt>${tr("Outcomes in 24h")}</dt><dd>${day}</dd>
+        <dt>${tr("Longest streaks in a day")}</dt><dd>${longest}</dd>
+        <dt>${tr("Average streak length in a day")}</dt><dd>${average}</dd>
+        <dt>${tr("Hint")}</dt><dd>${hint}</dd>
       </dl>
       <table class="context-table">
-        <thead><tr><th>В похожих окнах</th><th>Up, ${ctx.recent_days} дней</th><th>Up, всё время</th></tr></thead>
+        <thead><tr><th>${tr("In similar windows")}</th><th>Up, ${ctx.recent_days}d</th><th>${tr("Up, all time")}</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
       <div class="muted small">${contextNote()}</div>
@@ -353,67 +372,58 @@ function renderContext(ctx, a) {
 function fairNote(fi) {
   if (!fi) {
     return liveState && liveState.chainlink_feed && liveState.chainlink_feed.alive
-      ? "цена старта этого окна неизвестна: сервер запущен после старта, а Gamma публикует её только после закрытия — оценка появится со следующего окна"
-      : "поток Chainlink недоступен";
+      ? tr("this window's start price is unknown: the server started after the open, and Gamma publishes it only after the close — the estimate appears from the next window")
+      : tr("Chainlink feed is down");
   }
   const lead = fi.lead == null ? "" : `${fi.lead >= 0 ? "+" : ""}${num(fi.lead, 2)} $`;
   if (fi.until_start != null) {
     return fi.until_start > 60
-      ? "без рынка: цена старта начнёт складываться за минуту до окна, пока 50/50"
-      : `без рынка: цена старта складывается, спот Chainlink ${usd(fi.spot)} относительно неё ${lead}`;
+      ? tr("without the market: the start price begins to form one minute before the window, still 50/50")
+      : tr("without the market: the start price is forming, Chainlink spot {spot} versus it {lead}", {spot: usd(fi.spot), lead});
   }
-  return `без рынка: ожидаемый итоговый TWAP минус цена старта ${lead}, разброс ±${num(fi.sd, 2)} $ · ` +
-    `Chainlink ${usd(fi.spot)}, TWAP ${usd(fi.twap)}`;
+  return tr("without the market: expected final TWAP minus the start price {lead}, spread ±{sd} $ · Chainlink {spot}, TWAP {twap}", {
+    lead, sd: num(fi.sd, 2), spot: usd(fi.spot), twap: usd(fi.twap),
+  });
 }
 
 function renderForecast(el, f) {
-  if (!f) { el.innerHTML = '<div class="muted">ожидание данных…</div>'; return; }
+  if (!f) { el.innerHTML = `<div class="muted">${tr("waiting for data…")}</div>`; return; }
   const h = f.history;
   const histNote = h
-    ? `по признаку «${h.basis}»: n = ${h.n.toLocaleString("ru-RU")}, 95% интервал ${pct(h.lo)}–${pct(h.hi)}`
-      + (h.signal ? "" : " — выборка мала, не сигнал")
-      + `; серия перед окном: ${h.streak > 0 ? "+" : ""}${h.streak}`
+    ? tr("by “{basis}”: n = {n}, 95% interval {lo}–{hi}", {
+        basis: h.basis, n: h.n.toLocaleString(LOCALE), lo: pct(h.lo), hi: pct(h.hi),
+      })
+      + (h.signal ? "" : tr(" — the sample is small, not a signal"))
+      + tr("; streak before the window: {streak}", {streak: `${h.streak > 0 ? "+" : ""}${h.streak}`})
     : "";
   el.innerHTML =
     renderAdvice(f.advice) +
     renderContext(f.context, f.advice) +
     probRow("Chainlink", f.fair, fairNote(f.fair_info)) +
-    probRow("Рынок", f.market, "цена токена Up на Polymarket") +
-    probRow("История", h ? h.p : null, histNote) +
-    probRow("Модель", f.model, modelNote()) +
-    probRow("Система", f.system, f.system != null && Math.max(f.system, 1 - f.system) >= SIGNAL_LEVEL
-      ? `<b>сигнал: ${f.system > 0.5 ? "Up" : "Down"}</b> · модель + рынок`
-      : "модель + рынок; уверенность ниже 55% — не сигнал") +
+    probRow(tr("Market"), f.market, tr("Up token price on Polymarket")) +
+    probRow(tr("History"), h ? h.p : null, histNote) +
+    probRow(tr("Model"), f.model, modelNote()) +
+    probRow(tr("System"), f.system, f.system != null && Math.max(f.system, 1 - f.system) >= SIGNAL_LEVEL
+      ? `<b>${tr("signal:")} ${f.system > 0.5 ? "Up" : "Down"}</b> · ${tr("model + market")}`
+      : tr("model + market; confidence under 55% is not a signal")) +
     rsiEmaBlock(f.rsi_ema, frameOf(currentTf));
 }
 
 function contextNote() {
-  const tail = " «Заметно» — отличие от 50% больше двух стандартных ошибок. В совет это не входит.";
+  const tail = " " + tr("“Notable” means the gap from 50% is more than two standard errors. It is not part of the advice.");
   const scale = frameOf(currentTf);
-  if (scale === "1d") {
-    return "Для дня смотрим дневные RSI и EMA и тренд за сутки, 3 и 7 дней. Ход внутри дня в модель не подставляется." + tail;
-  }
-  if (scale === "1h") {
-    return "Для часа смотрим RSI и EMA по часовым, 4-часовым и дневным свечам, тренд — за 4 часа, сутки и 3 дня." + tail;
-  }
-  if (scale === "4h") {
-    return "Для 4 часов смотрим RSI и EMA по 4-часовым и дневным свечам, тренд — за сутки и 3 дня." + tail;
-  }
-  return "На всей истории после сильного роста за 1–4 ч чаще был откат, после падения — отскок, а не продолжение; с октября 2026 перекос пропал. В модели тренд ухудшал прогноз на проверке, поэтому на 5 и 15 минутах её не меняли." + tail;
+  if (scale === "1d") return tr("For the day we use daily RSI and EMA and the trend over 1, 3 and 7 days. The move inside the day is not fed to the model.") + tail;
+  if (scale === "1h") return tr("For the hour we use RSI and EMA on hourly, 4-hour and daily candles, and the trend over 4 hours, 1 day and 3 days.") + tail;
+  if (scale === "4h") return tr("For 4 hours we use RSI and EMA on 4-hour and daily candles, and the trend over 1 day and 3 days.") + tail;
+  return tr("Across the whole history a strong rise over 1–4h was more often followed by a pullback, and a drop by a bounce, not a continuation; since October 2026 that tilt is gone. Trend made the model worse on the test, so the 5m and 15m models were left unchanged.") + tail;
 }
 
 function modelNote() {
   const scale = frameOf(currentTf);
-  if (scale === "1d") {
-    return "логистическая регрессия: ход BTC от цены старта, RSI, Боллинджер и MACD по дневным свечам, серия, час";
-  }
-  if (scale === "1h") {
-    return "логистическая регрессия: ход BTC от цены старта, RSI, Боллинджер и MACD по часовым свечам, серия, час";
-  }
-  if (scale === "4h") {
-    return "логистическая регрессия: ход BTC от цены старта, RSI, Боллинджер и MACD по 4-часовым свечам, серия, час";
-  }
-  return "логистическая регрессия: ход BTC от цены старта, RSI, Боллинджер, MACD, серия, час";
+  if (scale === "1d") return tr("logistic regression: BTC move from the start price, RSI, Bollinger and MACD on daily candles, streak, hour");
+  if (scale === "1h") return tr("logistic regression: BTC move from the start price, RSI, Bollinger and MACD on hourly candles, streak, hour");
+  if (scale === "4h") return tr("logistic regression: BTC move from the start price, RSI, Bollinger and MACD on 4-hour candles, streak, hour");
+  return tr("logistic regression: BTC move from the start price, RSI, Bollinger, MACD, streak, hour");
 }
 
 const RSI_SCALES = {
@@ -445,9 +455,9 @@ function rsiEmaBlock(src, tf) {
     const cls = v > 0 ? "up" : v < 0 ? "down" : "";
     return `${name} <span class="${cls}">${v > 0 ? "+" : ""}${(v * 100).toFixed(3)}%</span>`;
   };
-  const rsis = scales.map(([name, key]) => rsi(name, bag[key])).join(" · ");
-  const gaps = scales.map(([name, , key]) => gap(name, bag[key])).join(" · ");
-  return `<div class="muted small">RSI ${rsis}<br>к EMA ${gaps}</div>`;
+  const rsis = scales.map(([name, key]) => rsi(spanLabel(name), bag[key])).join(" · ");
+  const gaps = scales.map(([name, , key]) => gap(spanLabel(name), bag[key])).join(" · ");
+  return `<div class="muted small">RSI ${rsis}<br>${tr("vs EMA")} ${gaps}</div>`;
 }
 
 function renderLive(data) {
@@ -461,8 +471,10 @@ function renderLive(data) {
 
   if (s.total) {
     $("summary").textContent =
-      `${s.total.toLocaleString("ru-RU")} окон с ${dt(s.first_ts)} · Up ${pct(s.ups / (s.ups + s.downs))}` +
-      ` · обновлено ${hm(data.updated_at || Date.now() / 1000)}`;
+      tr("{n} windows since {from} · Up {rate}", {
+        n: s.total.toLocaleString(LOCALE), from: dt(s.first_ts), rate: pct(s.ups / (s.ups + s.downs)),
+      }) +
+      tr(" · updated {time}", {time: hm(data.updated_at || Date.now() / 1000)});
   }
   const staleEl = $("stale-banner");
   if (staleEl) {
@@ -470,8 +482,8 @@ function renderLive(data) {
       const mins = data.stale_for == null ? null : Math.max(1, Math.round(data.stale_for / 60));
       staleEl.hidden = false;
       staleEl.textContent = mins == null
-        ? "Сборщик ещё не записал окно. Это не статус стратегии: сигналы «за 10 с» могут не записаться."
-        : `Сборщик не обновляется уже ${mins} мин. Это не статус стратегии: сигналы «за 10 с» могут пропускаться.`;
+        ? tr("The collector has not written a window yet. This is not a strategy status: “10s before” signals may not be saved.")
+        : tr("The collector has not updated for {mins} min. This is not a strategy status: “10s before” signals may be skipped.", {mins});
     } else {
       staleEl.hidden = true;
       staleEl.textContent = "";
@@ -485,15 +497,18 @@ function renderLive(data) {
   updateCountdown();
   $("price-up").textContent = c.up == null ? "—" : c.up.toFixed(3);
   $("price-down").textContent = c.down == null ? "—" : c.down.toFixed(3);
-  $("leader").innerHTML = c.leader
-    ? `впереди: <span class="${c.leader}">${c.leader === "up" ? "Up" : "Down"}</span>` : "";
-  const ptbLabel = c.price_to_beat_source === "gamma" ? "Цена на старте (TWAP, Polymarket)"
-    : c.price_to_beat_source === "rtds" ? "Цена на старте (TWAP Chainlink, поток)"
-    : c.price_to_beat_source === "chainlink" ? "Цена на старте (спот Chainlink, ориентир до TWAP)" : "Цена на старте";
+  const ahead = c.leader
+    ? `${tr("ahead:")} <span class="${c.leader}">${c.leader === "up" ? "Up" : "Down"}</span>` : "";
+  const prevNote = c.price_previous ? tr("previous price") : "";
+  const missing = c.market_missing ? tr("market not received") : "";
+  $("leader").innerHTML = [ahead, prevNote, missing].filter(Boolean).join(" · ");
+  const ptbLabel = c.price_to_beat_source === "gamma" ? tr("Start price (TWAP, Polymarket)")
+    : c.price_to_beat_source === "rtds" ? tr("Start price (TWAP Chainlink, stream)")
+    : c.price_to_beat_source === "chainlink" ? tr("Start price (Chainlink spot, a guide until TWAP)") : tr("Start price");
   $("btc-ptb").textContent = `${ptbLabel}: ${usd(c.price_to_beat)}`;
   const ch = c.spot_change;
   $("btc-spot").innerHTML = `Binance: ${usd(c.spot)}` +
-    (ch == null ? "" : ` (<span class="${ch >= 0 ? "up" : "down"}">${ch >= 0 ? "+" : ""}${num(ch, 2)}</span> с начала окна)`);
+    (ch == null ? "" : ` (<span class="${ch >= 0 ? "up" : "down"}">${ch >= 0 ? "+" : ""}${num(ch, 2)}</span> ${tr("since the window start")})`);
 
   renderForecast($("forecast-current"), c.forecast);
   renderForecast($("forecast-next"), n.forecast);
@@ -523,18 +538,20 @@ async function refreshLive() {
 // --- лента исходов и график внутри окна --------------------------------------
 
 function forecastText(w) {
-  let system = "прогноза системы нет";
+  let system = tr("no system forecast");
   if (w.forecast_p != null) {
-    const src = w.forecast_source === "live" ? "живой" : "проверочный";
+    const src = w.forecast_source === "live" ? tr("live forecast") : tr("backtest forecast");
     const side = w.forecast_side === "up" ? "Up" : w.forecast_side === "down" ? "Down" : "50/50";
     const guessed = w.forecast_side && w.result ? w.forecast_side === w.result : null;
-    const verdict = guessed == null ? "" : guessed ? " · угадано ✓" : " · не угадано ✗";
-    system = `прогноз системы (${src}): ${side}, Up ${pct(w.forecast_p)}${w.signal ? ", сигнал" : ""}${verdict}`;
+    const verdict = guessed == null ? "" : guessed ? tr(" · {mark}", {mark: tr("guessed ✓")}) : tr(" · {mark}", {mark: tr("missed ✗")});
+    system = tr("system forecast ({src}): {side}, Up {p}{extra}", {
+      src, side, p: pct(w.forecast_p), extra: (w.signal ? tr(", signal") : "") + verdict,
+    });
   }
   if (w.alert_side === "up" || w.alert_side === "down") {
     const side = w.alert_side === "up" ? "Up" : "Down";
-    const verdict = w.hit == null ? "" : w.hit ? " · угадано ✓" : " · не угадано ✗";
-    return `уведомление: ${side}${verdict}\n${system}`;
+    const verdict = w.hit == null ? "" : w.hit ? tr(" · {mark}", {mark: tr("guessed ✓")}) : tr(" · {mark}", {mark: tr("missed ✗")});
+    return tr("alert: {side}{verdict}", {side, verdict}) + "\n" + system;
   }
   return system;
 }
@@ -552,7 +569,7 @@ async function refreshRibbon() {
     if (w.signal) b.dataset.signal = "1";
     b.textContent = w.result === "up" ? "▲" : "▼";
     b.title = `${dt(w.start_ts)} — ${w.result === "up" ? "Up" : "Down"}` +
-      (w.confirmed ? "" : " (предварительно, по цене ставки; ждём закрытия рынка)") +
+      (w.confirmed ? "" : tr(" (provisional, from the bet price; waiting for the market to close)")) +
       `\n${forecastText(w)}`;
     b.setAttribute("aria-label", b.title);
     b.onclick = () => selectWindow(w.slug);
@@ -564,9 +581,9 @@ async function refreshRibbon() {
     return part.length ? part.filter((w) => w.result === "up").length / part.length : null;
   };
   if (windowSec >= 86400) {
-    $("rolling").textContent = `доля Up: последние ${Math.min(rows.length, 7)} окон ${pct(rate(7 * 24), 0)}`;
+    $("rolling").textContent = tr("Up share: last {n} windows {rate}", {n: Math.min(rows.length, 7), rate: pct(rate(7 * 24), 0)});
   } else {
-    $("rolling").textContent = `доля Up: 1 час ${pct(rate(1), 0)} · 4 часа ${pct(rate(4), 0)} · 8 часов ${pct(rate(8), 0)}`;
+    $("rolling").textContent = tr("Up share: 1 hour {a} · 4 hours {b} · 8 hours {c}", {a: pct(rate(1), 0), b: pct(rate(4), 0), c: pct(rate(8), 0)});
   }
   if (!selectedSlug) {
     const liveSlug = liveState && liveState.current && liveState.current.slug;
@@ -587,14 +604,14 @@ async function selectWindow(slug) {
     .filter((t) => t.ts >= w.start_ts - pad && t.ts <= w.end_ts + pad)
     .map((t) => ({ x: (t.ts - w.start_ts) / axis.div, y: t.up }));
   const outcome = w.outcome === "up" ? "Up" : w.outcome === "down" ? "Down"
-    : w.provisional ? `${w.provisional === "up" ? "Up" : "Down"} (предварительно)` : "ещё идёт";
+    : w.provisional ? `${w.provisional === "up" ? "Up" : "Down"} (${tr("provisional")})` : tr("still running");
   const inWindow = data.ticks.filter((t) => t.ts >= w.start_ts && t.ts < w.end_ts);
   const ups = inWindow.map((t) => t.up);
   const sources = new Set(inWindow.map((t) => t.source));
-  const src = sources.has("live") ? "живой сбор" : sources.has("history") ? "история CLOB" : "нет данных";
+  const src = sources.has("live") ? tr("live tape") : sources.has("history") ? tr("CLOB history") : tr("no tape");
   $("ticks-title").textContent =
-    `${dt(w.start_ts)} · итог: ${outcome} · min ${ups.length ? num(Math.min(...ups), 3) : "—"}` +
-    ` · max ${ups.length ? num(Math.max(...ups), 3) : "—"} · ${points.length} точек (${src})` +
+    `${dt(w.start_ts)} · ${tr("result:")} ${outcome} · min ${ups.length ? num(Math.min(...ups), 3) : "—"}` +
+    ` · max ${ups.length ? num(Math.max(...ups), 3) : "—"} · ${points.length} ${tr("points")} (${src})` +
     (w.price_to_beat ? ` · BTC ${usd(w.price_to_beat)} → ${usd(w.final_price)}` : "") +
     (windowsBySlug[slug] ? ` · ${forecastText(windowsBySlug[slug])}` : "");
   const color = w.outcome === "down" ? DOWN : UP;
@@ -606,8 +623,8 @@ async function selectWindow(slug) {
     type: "line",
     data: {
       datasets: [
-        { label: "Цена ставки Up", data: points, borderColor: color, backgroundColor: color, pointRadius: points.length > 40 ? 0 : 3, tension: 0, stepped: false },
-        { label: "Chainlink без рынка", data: fairPoints, borderColor: ACCENT, backgroundColor: ACCENT, borderWidth: 1.5, pointRadius: 0, tension: 0 },
+        { label: tr("Up bet price"), data: points, borderColor: color, backgroundColor: color, pointRadius: points.length > 40 ? 0 : 3, tension: 0, stepped: false },
+        { label: tr("Chainlink, no market"), data: fairPoints, borderColor: ACCENT, backgroundColor: ACCENT, borderWidth: 1.5, pointRadius: 0, tension: 0 },
         { label: "50%", data: [{ x: 0, y: 0.5 }, { x: span / axis.div, y: 0.5 }], borderColor: MUTED, borderDash: [4, 4], pointRadius: 0 },
       ],
     },
@@ -615,7 +632,7 @@ async function selectWindow(slug) {
       animation: false, maintainAspectRatio: false, parsing: false,
       scales: {
         x: { type: "linear", min: -pad / axis.div, max: xMax, title: { display: true, text: axis.label } },
-        y: { min: 0, max: 1, title: { display: true, text: "цена Up" } },
+        y: { min: 0, max: 1, title: { display: true, text: tr("Up price axis") } },
       },
       plugins: { legend: { display: fairPoints.length > 0, labels: { filter: (item) => item.text !== "50%" } } },
     },
@@ -631,9 +648,9 @@ async function refreshAggregates() {
     data: {
       labels: rows.map((r) => r.bucket),
       datasets: [
-        { type: "line", label: "Доля Up", data: rows.map((r) => r.up_rate), borderColor: ACCENT, backgroundColor: ACCENT, yAxisID: "y", pointRadius: 2, tension: 0 },
+        { type: "line", label: tr("Up share line"), data: rows.map((r) => r.up_rate), borderColor: ACCENT, backgroundColor: ACCENT, yAxisID: "y", pointRadius: 2, tension: 0 },
         { type: "line", label: "50%", data: rows.map(() => 0.5), borderColor: MUTED, borderDash: [4, 4], pointRadius: 0, yAxisID: "y" },
-        { type: "bar", label: "Число окон", data: rows.map((r) => r.n), backgroundColor: "rgba(139,147,163,0.25)", yAxisID: "y2" },
+        { type: "bar", label: tr("Window count bar"), data: rows.map((r) => r.n), backgroundColor: "rgba(139,147,163,0.25)", yAxisID: "y2" },
       ],
     },
     options: {
@@ -645,7 +662,7 @@ async function refreshAggregates() {
       plugins: { tooltip: { callbacks: { label: (ctx) => ctx.dataset.yAxisID === "y" ? `${ctx.dataset.label}: ${pct(ctx.raw)}` : `${ctx.dataset.label}: ${ctx.raw}` } } },
     },
   });
-  const head = "<tr><th>Период</th><th>Окон</th><th>Up</th><th>Доля Up</th><th>Средний ход BTC</th><th>Объём, $</th><th>Мин. цена победителя</th></tr>";
+  const head = `<tr><th>${tr("Period")}</th><th>${tr("Windows col")}</th><th>Up</th><th>${tr("Up share line")}</th><th>${tr("Average BTC move")}</th><th>${tr("Volume, $")}</th><th>${tr("Winner min price col")}</th></tr>`;
   const body = rows.slice().reverse().map((r) => `
     <tr><td>${r.bucket}</td><td>${r.n}</td><td>${r.ups}</td><td>${pct(r.up_rate)}</td>
     <td>${usd(r.avg_abs_move)}</td><td>${num(r.total_volume, 0)}</td>
@@ -687,29 +704,29 @@ async function refreshWinnerMin() {
     data: { labels: rows.map((r) => `${r.from.toFixed(1)}–${r.to.toFixed(1)}`), datasets: [{ data: rows.map((r) => r.n), backgroundColor: ACCENT }] },
     options: {
       animation: false, maintainAspectRatio: false,
-      scales: { x: { title: { display: true, text: "минимальная цена ставки стороны-победителя" } }, y: { beginAtZero: true, title: { display: true, text: "окон" } } },
+      scales: { x: { title: { display: true, text: tr("winner min price axis") } }, y: { beginAtZero: true, title: { display: true, text: tr("windows axis") } } },
       plugins: { legend: { display: false } },
     },
   });
 }
 
 function rateCell(r) {
-  if (!r || !r.n) return '<span class="muted">нет данных</span>';
+  if (!r || !r.n) return `<span class="muted">${tr("no data cell")}</span>`;
   return `${pct(r.rate)} <span class="muted">(${r.hits}/${r.n}, ${pct(r.lo, 0)}–${pct(r.hi, 0)})</span>`;
 }
 
 function verdictText(r) {
-  if (!r || !r.n) return "данных пока нет";
-  if (r.significant && r.rate > 0.5) return '<span class="up">статистически лучше монетки</span>';
-  if (r.significant) return '<span class="down">статистически хуже монетки</span>';
-  return "пока не отличается от монетки: интервал включает 50%";
+  if (!r || !r.n) return tr("not enough data yet");
+  if (r.significant && r.rate > 0.5) return `<span class="up">${tr("statistically better than a coin flip")}</span>`;
+  if (r.significant) return `<span class="down">${tr("statistically worse than a coin flip")}</span>`;
+  return tr("still a coin flip: the interval includes 50%");
 }
 
 function headline(label, r, basis) {
   return `<div class="headline">
       <div class="label">${label}</div>
       <div class="big">${pct(r.rate)}</div>
-      <div class="muted">95% интервал: ${r.n ? `${pct(r.lo)}–${pct(r.hi)}` : "—"} · ${basis}</div>
+      <div class="muted">${tr("95% interval:")} ${r.n ? `${pct(r.lo)}–${pct(r.hi)}` : "—"} · ${basis}</div>
       <div class="verdict">${verdictText(r)}</div>
     </div>`;
 }
@@ -724,7 +741,7 @@ async function refreshAccuracy() {
     a = await getJSON("/api/accuracy", 30000);
   } catch (e) {
     const el = $("accuracy");
-    if (el && !el.dataset.ready) el.innerHTML = `<p class="muted">Не удалось загрузить: ${slowFetchText(e)}</p>`;
+    if (el && !el.dataset.ready) el.innerHTML = `<p class="muted">${tr("could not load: {error}", {error: slowFetchText(e)})}</p>`;
     return;
   } finally {
     accuracyFlight = null;
@@ -737,22 +754,18 @@ async function refreshAccuracy() {
     if (liveState.current && liveState.current.forecast) renderForecast($("forecast-current"), liveState.current.forecast);
     if (liveState.next && liveState.next.forecast) renderForecast($("forecast-next"), liveState.next.forecast);
   }
-  const useLive = a.live.system.n >= 30;
-  const src = useLive ? a.live : a.backtest;
   const testDays = a.test_days || 7;
-  const basis = useLive
-    ? `по ${a.live.system.n} живым прогнозам`
-    : `по проверке на последних ${testDays} днях (живых прогнозов пока ${a.live.system.n}, нужно от 30)`;
-  const sig = src.signals;
-  const sigBasis = `сигналов ${sig.n} — ${pct(sig.share, 0)} окон`;
+  const basis = tr("from {n} live forecasts — the same figure as Accuracy on the summary", {n: a.live.system.n});
+  const sig = a.live.signals;
+  const sigBasis = tr("{n} signals — {share} of windows", {n: sig.n, share: pct(sig.share, 0)});
   const e = a.live.edge;
   const edgeText = e.n
     ? `${e.per_share >= 0 ? "+" : ""}${(e.per_share * 100).toFixed(1)} ¢ на акцию за ${e.n} живых сигналов` +
       (e.per_share < EDGE_WARN ? " — ниже 2 ¢, ставить по сигналу системы невыгодно" : "")
     : "живых сигналов с ценой рынка пока нет";
   const names = {
-    system: "Система (модель + рынок)", signals: `Система, только сигналы ≥${pct(a.signal_level, 0)}`,
-    fair: "Chainlink (без рынка)", model: "Модель", market: "Рынок", history: "История",
+    system: tr("System (model + market)"), signals: tr("System, only signals ≥{level}", {level: pct(a.signal_level, 0)}),
+    fair: tr("Chainlink (without the market)"), model: tr("Model"), market: tr("Market"), history: tr("History"),
   };
   const ab = a.advice_bets;
   const betsText = ab.n
@@ -777,7 +790,7 @@ async function refreshAccuracy() {
     <tr><td>${names[k]}</td><td>${rateCell(a.live[k])}</td><td>${rateCell(a.live_24h[k])}</td><td>${rateCell(a.backtest[k])}</td></tr>`).join("");
   $("accuracy").innerHTML = `
     <div class="headlines">
-      ${headline("Вероятность, что система угадает исход", src.system, basis)}
+      ${headline("Вероятность, что система угадает исход", a.live.system, basis)}
       ${headline(`Когда система даёт сигнал (уверенность ≥${pct(a.signal_level, 0)})`, sig, sigBasis)}
       <div class="headline">
         <div class="label">Преимущество над ценой ставки</div>
@@ -795,7 +808,8 @@ async function refreshAccuracy() {
       <tr><th>Метод</th><th>Живые, всё время</th><th>Живые, 24 часа</th><th>Проверка, ${testDays} дн.</th></tr>
       ${rows}
     </table>
-    <p class="muted small">Живой прогноз фиксируется до старта окна — последний из блока «Следующее окно»
+    <p class="muted small">${tr("The headline and the System cell in Live, all time are Accuracy on the summary. The test column is a different sample.")}
+      Живой прогноз фиксируется до старта окна — последний из блока «Следующее окно»
       за 30 с до старта; если сборщик его пропустил — в первые секунды окна. В проверке цена рынка в первые 10 секунд
       есть у немногих окон, поэтому там система почти везде равна модели. Рынок в проверке — первая точка истории
       (10–60 с после старта), то есть с форой.</p></div>`;
@@ -868,7 +882,7 @@ async function refreshStrategies() {
       <td>${c.test.n || 0}</td><td>${roi(c.test.roi)}</td><td>${roi(c.test.roi_lo)}</td>
       <td>${money(c.all.flat_pnl)}</td><td>${c.all.kelly_bank ? `$${c.all.kelly_bank.toFixed(0)}` : "—"}</td></tr>`).join("");
   const entries = [...new Set((r.reliability || []).map((x) => x.entry))];
-  const methods = { market: "Рынок", history: "История", model: "Модель", system: "Система", fair: "Chainlink" };
+  const methods = { market: tr("Market"), history: tr("History"), model: tr("Model"), system: tr("System"), fair: "Chainlink" };
   const rel = Object.entries(methods).map(([m, name]) => `<tr><td>${name}</td>${entries.map((e) => {
     const x = (r.reliability || []).find((y) => y.method === m && y.entry === e) || {};
     return `<td title="Brier ${x.brier == null ? "—" : x.brier.toFixed(3)}, окон ${x.n || 0}">${pct(x.accuracy, 0)}</td>`;
@@ -926,6 +940,10 @@ async function refreshEffectiveness() {
     $("effectiveness").innerHTML = `<p class="muted">Не удалось загрузить: ${e.message || e}</p>`;
     return;
   }
+  if (r.pending) {
+    $("effectiveness").innerHTML = `<p class="muted">${tr("still computing")}</p>`;
+    return;
+  }
   const minBets = r.min_bets || 30;
   const block = (r.by_tf && r.by_tf[currentTf]) || {};
   const methods = block.methods || {};
@@ -941,7 +959,7 @@ async function refreshEffectiveness() {
       <td>${best ? best.label : "—"}</td><td>${data}</td></tr>`;
   }).join("");
   const methodNames = {
-    system: "Система", fair: "Chainlink", model: "Модель", market: "Рынок", history: "История",
+    system: tr("System"), fair: "Chainlink", model: tr("Model"), market: tr("Market"), history: tr("History"),
   };
   const methodRows = Object.keys(methodNames).map((k) => {
     const m = methods[k] || {};
@@ -1038,7 +1056,7 @@ async function refreshQuality() {
     .map(([e, v]) => `<tr><td>${checkpointLabel(e)}</td><td>${fmt(v.brier)}</td><td>${pct(v.accuracy)}</td><td>${v.n}</td></tr>`).join("");
   const live = q.live || {};
   const liveRows = ["market", "history", "model"].map((k) => {
-    const name = { market: "Рынок", history: "История", model: "Модель" }[k];
+    const name = { market: tr("Market"), history: tr("History"), model: tr("Model") }[k];
     return `<tr><td>${name}</td><td>${fmt(live[k] && live[k].brier)}</td><td></td><td>${live[k] ? live[k].n : 0}</td></tr>`;
   }).join("");
   const testDays = q.test_days || 7;
@@ -1079,7 +1097,7 @@ let audioCtx = null;
 let alertShown = null;
 let titleTimer = null;
 let beepTimer = null;
-const baseTitle = () => `${pageName()} — предсказатель`;
+const baseTitle = () => `${pageName()} — ${tr("predictor")}`;
 let alertVolume = (() => {
   const v = Number(localStorage.getItem("alertVolume"));
   return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.7;
@@ -1128,12 +1146,12 @@ async function enableSound() {
 
 function renderAlertControls() {
   const on = audioCtx && audioCtx.state === "running";
-  $("alert-enable").textContent = on ? "Звук включён" : "Включить звук";
+  $("alert-enable").textContent = on ? tr("Sound on") : tr("Enable sound");
   $("alert-enable").classList.toggle("on", Boolean(on));
   const uv = $("alert-unverified");
   if (uv) {
     uv.classList.toggle("on", alertUnverified);
-    uv.textContent = alertUnverified ? "Показ до подтверждения: да" : "Показ до подтверждения";
+    uv.textContent = alertUnverified ? tr("Show before confirmation: yes") : tr("Show before confirmation");
   }
   const slider = $("alert-volume");
   const label = $("alert-volume-label");
@@ -1182,9 +1200,9 @@ function renderAlertTfToggles() {
     b.classList.toggle("ready", ready);
     b.classList.toggle("waiting", Boolean(w) && !ready);
     const t = (w && w.test) || {};
-    b.title = (alertEnabled(tf) ? "уведомления включены" : "уведомления выключены") +
+    b.title = (alertEnabled(tf) ? tr("notifications on") : tr("notifications off")) +
       ` · ${TF_LABELS[frame]}` +
-      (w ? (ready ? " · сигнал готов" : ` · ждёт подтверждения ${t.n || 0}/${w.min_bets || 30}`) : "");
+      (w ? (ready ? ` · ${tr("signal ready")}` : ` · ${tr("waiting for confirmation")} ${t.n || 0}/${w.min_bets || 30}`) : "");
     b.onclick = () => {
       alertTf[tf] = !alertEnabled(tf);
       saveAlertTf();
@@ -1203,23 +1221,23 @@ function renderWatch(w) {
     .map((frame) => (currentAsset === "btc" ? frame : `${currentAsset}-${frame}`))
     .filter((tf) => alertEnabled(tf));
   if (!enabled.length) {
-    el.textContent = "уведомления выключены для всех режимов — включите 5m / 15m / 1h / 4h / 1d кнопками выше";
+    el.textContent = tr("notifications are off for every market — turn on 5m / 15m / 1h / 4h / 1d with the buttons above");
     return;
   }
   const parts = enabled.map((tf) => {
     const s = watchByTf[tf] || (tf === currentTf ? w : null);
     if (!s) return `${tf}: …`;
     const t = s.test || {};
-    const name = s.label || "модель за 10 с";
-    const spare = s.alert_source === "watch" ? " · лидера нет, запасное правило" : "";
-    if (s.verified) return `<b class="up">${tf}</b> ${name} · готов`;
+    const name = s.label || tr("model at 10s");
+    const spare = s.alert_source === "watch" ? ` · ${tr("fallback rule, no leader")}` : "";
+    if (s.verified) return `<b class="up">${tf}</b> ${name} · ${tr("ready")}`;
     const need = (s.min_bets || 30) - (t.n || 0);
-    const roiPart = t.n ? `, ROI ${roi(t.roi)}${t.roi_lo != null && t.roi_lo <= 0 ? ", низ ROI ≤ 0" : ""}` : "";
+    const roiPart = t.n ? `, ROI ${roi(t.roi)}${t.roi_lo != null && t.roi_lo <= 0 ? tr(", lower ROI bound ≤ 0") : ""}` : "";
     return `${tf}: ${name}${spare} · ${t.n || 0}/${s.min_bets || 30}${need > 0 ? ` (−${need})` : ""}${roiPart}`;
   });
   const mode = alertUnverified
-    ? `<span class="up">баннер до подтверждения включён</span>`
-    : `<span class="muted">баннер только после подтверждения — включите «Показ до подтверждения»</span>`;
+    ? `<span class="up">${tr("banner before confirmation is on")}</span>`
+    : `<span class="muted">${tr("banner only after confirmation — turn on Show before confirmation")}</span>`;
   const last = lastAlertSummary ? ` · последний: ${lastAlertSummary}` : "";
   const skips = enabled.map((tf) => {
     const s = watchByTf[tf] || (tf === currentTf ? w : null);
@@ -1280,23 +1298,23 @@ function renderAlertBanner(test = false) {
   const primary = items[0];
   const side = primary.side === "up" ? "UP" : "DOWN";
   const draft = !test && items.some((a) => !a.verified);
-  const prefix = test ? "ПРОВЕРКА: " : draft ? "НА ПРОВЕРКЕ: " : "";
+  const prefix = test ? tr("CHECK: ") : draft ? tr("ON TEST: ") : "";
   const mixed = items.some((a) => a.side !== primary.side);
   const rows = items.map((a) => {
     const tf = a.tf || currentTf;
     const win = a.window || windowSec;
     const s = a.side === "up" ? '<span class="up">UP</span>' : '<span class="down">DOWN</span>';
     const rule = a.label ? `<div class="alert-rule">${a.label}</div>` : "";
-    return `<div class="alert-row"><b>${tf}</b> ${s} · цена ${a.ask.toFixed(2)} · ${pct(a.p)} ·
-      окно ${hm(a.start_ts)}–${hm(a.start_ts + win)}${rule}</div>`;
+    return `<div class="alert-row"><b>${tf}</b> ${s} · ${tr("price")} ${a.ask.toFixed(2)} · ${pct(a.p)} ·
+      ${tr("window")} ${hm(a.start_ts)}–${hm(a.start_ts + win)}${rule}</div>`;
   }).join("");
   const banner = $("alert-banner");
   banner.className = `alert-banner alert-${mixed ? "mixed" : primary.side}${draft ? " alert-draft" : ""}`;
   banner.innerHTML = `
-    <div class="alert-main">${prefix}${mixed ? "СИГНАЛЫ" : `КУПИТЬ ${side}`}</div>
+    <div class="alert-main">${prefix}${mixed ? tr("SIGNALS") : `${tr("BUY")} ${side}`}</div>
     <div class="alert-sub">${rows}
       <div><span id="alert-left"></span>${draft ? " · стратегия ещё не подтверждена" : ""}</div></div>
-    <button type="button" id="alert-close">Закрыть</button>`;
+    <button type="button" id="alert-close">${tr("Close")}</button>`;
   $("alert-overlay").hidden = false;
   banner.hidden = false;
   document.body.classList.add("alert-active");
@@ -1477,12 +1495,12 @@ function alertIndicators(r, tf) {
     return `${name} <span class="${cls}">${arrowMark}${signed(v)}</span>`;
   };
   const probs = [
-    prob("рынок", r.p_market), prob("история", r.p_history), prob("модель", r.p_model),
-    prob("система", r.p_system), prob("Chainlink", r.p_fair),
+    prob(tr("market"), r.p_market), prob(tr("history"), r.p_history), prob(tr("model"), r.p_model),
+    prob(tr("system"), r.p_system), prob("Chainlink", r.p_fair),
   ].join(" · ");
-  const trends = (TREND_SCALES[frameOf(tf)] || TREND_SCALES["5m"]).map(([name, key]) => trend(name, r[key])).join(" · ");
+  const trends = (TREND_SCALES[frameOf(tf)] || TREND_SCALES["5m"]).map(([name, key]) => trend(spanLabel(name), r[key])).join(" · ");
   const bars = rsiEmaBlock(r, frameOf(tf));
-  return `${probs}<br>тренд ${trends}${bars ? `<br>${bars}` : ""}`;
+  return `${probs}<br>${tr("trend")} ${trends}${bars ? `<br>${bars}` : ""}`;
 }
 
 let historyFlight = null;
@@ -1553,18 +1571,18 @@ async function refreshAlertHistory() {
     const cards = rows.map((r) => {
       const up = r.side === "up";
       const side = up ? '<b class="up">UP</b>' : '<b class="down">DOWN</b>';
-      const mark = r.won == null ? '<span class="muted">ждёт</span>'
-        : r.won ? '<span class="up">угадала</span>' : '<span class="down">не угадала</span>';
-      const outcome = r.outcome == null ? "исход —"
-        : r.outcome === "up" ? 'исход <span class="up">Up</span>' : 'исход <span class="down">Down</span>';
+      const mark = r.won == null ? `<span class="muted">${tr("waiting")}</span>`
+        : r.won ? `<span class="up">${tr("hit the outcome")}</span>` : `<span class="down">${tr("missed the outcome")}</span>`;
+      const outcome = r.outcome == null ? tr("outcome —")
+        : r.outcome === "up" ? `${tr("outcome")} <span class="up">Up</span>` : `${tr("outcome")} <span class="down">Down</span>`;
       const ret = r.ret != null ? roi(r.ret) : r.won == null ? "—" : r.won ? `+${((1 / r.ask - 1) * 100).toFixed(0)}%` : "−100%";
       const retClass = r.won == null ? "muted" : r.won ? "up" : "down";
-      const check = r.verified ? "подтверждена" : "на проверке";
-      const rule = r.label || "стратегия не записана";
+      const check = r.verified ? tr("confirmed") : tr("on test");
+      const rule = r.label || tr("strategy not saved");
       const hitClass = r.won == null ? "" : r.won ? " hit" : " miss";
       return `<article class="alert-card ${up ? "side-up" : "side-down"}${hitClass}" data-alert="${tf}-${r.start_ts}">
-        <div class="alert-card-top">${side}${mark}<span class="muted">${dt(r.at)}</span><span class="muted">окно ${hm(r.start_ts)}</span><span class="${retClass}">${ret}</span></div>
-        <div class="alert-card-meta">цена ${r.ask.toFixed(2)} · вероятность ${pct(r.p)} · ${outcome} · ${check}</div>
+        <div class="alert-card-top">${side}${mark}<span class="muted">${dt(r.at)}</span><span class="muted">${tr("window")} ${hm(r.start_ts)}</span><span class="${retClass}">${ret}</span></div>
+        <div class="alert-card-meta">${tr("price")} ${r.ask.toFixed(2)} · ${tr("probability")} ${pct(r.p)} · ${outcome} · ${check}</div>
         <div class="alert-card-indicators">${alertIndicators(r, tf)}</div>
         <div class="alert-card-rule">${rule}</div>
       </article>`;
@@ -1610,22 +1628,22 @@ async function refreshSelection() {
       const leader = data.leader;
       if (summary) {
         summary.textContent = leader
-          ? (leader.verified ? "подтверждена" : "на проверке")
-          : "лидера нет";
+          ? (leader.verified ? tr("confirmed") : tr("on test"))
+          : tr("no leader");
       }
       if (!leader) {
-        now.innerHTML = `<p class="muted">На подборе ни у одного правила нет 30 ставок.</p>`;
+        now.innerHTML = `<p class="muted">${tr("No rule has 30 bets on the fit.")}</p>`;
       } else {
-        const cut = data.split_at ? `Отсечка ${dt(data.split_at)}` : "Отсечка ещё не посчитана";
-        now.innerHTML = `<p><b>${esc(leader.label)}</b> · ${leader.verified ? "подтверждена" : "на проверке"}</p>
-          <p class="muted small">Подбор ${leader.train_n} ставок, доходность ${selectionPct(leader.train_roi)}, нижняя граница ${selectionPct(leader.train_lo)}.
-          Проверка ${leader.test_n} ставок, доходность ${selectionPct(leader.test_roi)}, нижняя граница ${selectionPct(leader.test_lo)}.
-          ${cut}, окон ${data.windows ?? "—"}.</p>`;
+        const cut = data.split_at ? tr("Split {time}", {time: dt(data.split_at)}) : tr("The split is not calculated yet");
+        now.innerHTML = `<p><b>${esc(leader.label)}</b> · ${leader.verified ? tr("confirmed") : tr("on test")}</p>
+          <p class="muted small">${tr("Fit {n} bets, return {roi}, lower bound {lo}.", {n: leader.train_n, roi: selectionPct(leader.train_roi), lo: selectionPct(leader.train_lo)})}
+          ${tr("Test {n} bets, return {roi}, lower bound {lo}.", {n: leader.test_n, roi: selectionPct(leader.test_roi), lo: selectionPct(leader.test_lo)})}
+          ${cut}, ${tr("windows {n}", {n: data.windows ?? "—"})}.</p>`;
       }
       const rows = data.rows || [];
       log.innerHTML = rows.length
         ? rows.map((row) => `<li><span class="muted">${dt(row.at)}</span> ${esc(row.message)}</li>`).join("")
-        : `<li class="muted">Хронология появится после ближайшего пересчёта.</li>`;
+        : `<li class="muted">${tr("The log appears after the next recalculation.")}</li>`;
     } catch (e) {
       if (tf !== currentTf) return;
       if (summary) summary.textContent = "";
@@ -1647,8 +1665,8 @@ async function refreshSelection() {
 
 const AUTO_TF = ["5m", "15m", "1h", "4h", "1d"];
 const AUTO_STATUS = {
-  filled: "исполнена", skipped: "не сделана", rejected: "не исполнена",
-  unconfirmed: "не подтверждена", reserved: "резерв", sending: "отправлена",
+  filled: tr("filled status"), skipped: tr("not placed"), rejected: tr("not filled"),
+  unconfirmed: tr("unconfirmed"), reserved: tr("reserved"), sending: tr("sent"),
 };
 let autoSnapshot = null;
 let autoSeenEvent = 0;
@@ -1726,15 +1744,15 @@ function renderAutoBar(data) {
   if (!button || !text) return;
   const running = Boolean(data.master.running);
   const row = data.timeframes[currentTf];
-  button.textContent = running ? "Стоп" : "Запуск";
+  button.textContent = running ? tr("Stop") : tr("Start");
   button.classList.toggle("auto-stop", running);
-  const keys = data.keys.ready ? "ключи заданы" : "ключи не заданы";
-  const balance = data.keys.balance != null ? `, баланс ${usd(data.keys.balance)}` : "";
-  const client = data.keys.client === "not_installed" ? ", клиент биржи не установлен" : "";
+  const keys = data.keys.ready ? tr("keys are set") : tr("keys are not set");
+  const balance = data.keys.balance != null ? tr(", balance {amount}", {amount: usd(data.keys.balance)}) : "";
+  const client = data.keys.client === "not_installed" ? tr(", exchange client is not installed") : "";
   const own = !row ? "" : row.enabled
-    ? ` · ${row.mode === "live" ? "живые" : "бумага"} ${usd(row.next_stake)}`
-    : " · выключен";
-  text.textContent = `${TF_LABELS[frameOf(currentTf)] || currentTf} · ${running ? "запуск" : "стоп"} · ${keys}${balance}${client}${own}`;
+    ? ` · ${row.mode === "live" ? tr("live") : tr("paper")} ${usd(row.next_stake)}`
+    : tr(" · off");
+  text.textContent = `${TF_LABELS[frameOf(currentTf)] || currentTf} · ${running ? tr("running") : tr("stopped")} · ${keys}${balance}${client}${own}`;
 }
 
 function renderAutoControls(data) {
@@ -1742,7 +1760,7 @@ function renderAutoControls(data) {
   const summary = $("autotrade-summary");
   if (!root) return;
   const row = data.timeframes[currentTf];
-  const running = data.master.running ? "запуск" : "стоп";
+  const running = data.master.running ? tr("running") : tr("stopped");
   if (summary) summary.textContent = row ? `${TF_LABELS[frameOf(currentTf)]} · ${row.status} · ${running}` : running;
   const sameTab = root.dataset.tf === currentTf;
   if (sameTab && (autoBusy || root.contains(document.activeElement))) return;
@@ -1755,44 +1773,44 @@ function renderAutoControls(data) {
 
 function autoCard(data, tf) {
   const row = data.timeframes[tf];
-  const check = row.strategy_verified ? "подтверждена" : "на проверке";
-  const strat = row.strategy_label ? `«${esc(row.strategy_label)}», ${check}` : "стратегия ещё не посчитана";
+  const check = row.strategy_verified ? tr("confirmed") : tr("on test");
+  const strat = row.strategy_label ? `“${esc(row.strategy_label)}”, ${check}` : tr("strategy not calculated yet");
   const warn = row.enabled && data.master.running && !row.strategy_verified
-    ? `<p class="auto-warn">Стратегия на проверке — это не подтверждённое правило.</p>` : "";
+    ? `<p class="auto-warn">${tr("The strategy is on test — this is not a confirmed rule.")}</p>` : "";
   const open = row.open
-    ? ` · открыта ${usd(row.open.filled_usd)} ${row.open.side === "up" ? "Up" : "Down"}` : "";
+    ? ` · ${tr("open position")} ${usd(row.open.filled_usd)} ${row.open.side === "up" ? "Up" : "Down"}` : "";
   const skip = row.last_skip && row.last_skip.reason
-    ? `<p class="muted small">последний пропуск: ${esc(row.last_skip.reason)}</p>` : "";
+    ? `<p class="muted small">${tr("last skip:")} ${esc(row.last_skip.reason)}</p>` : "";
   return `<article class="auto-tf${row.enabled ? " on" : ""}${row.mode === "live" ? " live" : ""}" data-tf="${tf}">
     <div class="auto-tf-head">
       <label><input type="checkbox" data-field="enabled" ${row.enabled ? "checked" : ""}> ${esc(TF_LABELS[frameOf(tf)] || tf)}</label>
       <b>${esc(row.status)}</b>
     </div>
     ${warn}
-    <p class="muted small">${strat} · ${esc(row.ladder)}${open} · сегодня ${signedUsd(row.today_pnl)}${dayResetNote(row)}</p>
+    <p class="muted small">${strat} · ${esc(row.ladder)}${open} · ${tr("today")} ${signedUsd(row.today_pnl)}${dayResetNote(row)}</p>
     <div class="auto-fields">
-      <label>режим
+      <label>${tr("mode")}
         <select data-field="mode">
-          <option value="paper" ${row.mode === "paper" ? "selected" : ""}>бумага</option>
-          <option value="live" ${row.mode === "live" ? "selected" : ""}>живые</option>
+          <option value="paper" ${row.mode === "paper" ? "selected" : ""}>${tr("paper")}</option>
+          <option value="live" ${row.mode === "live" ? "selected" : ""}>${tr("live")}</option>
         </select>
       </label>
-      <label>база, $ <input data-field="base_usd" type="number" min="0.01" max="10000" step="0.01" value="${row.base_usd}"></label>
-      <label>прогрессия
+      <label>${tr("base, $")} <input data-field="base_usd" type="number" min="0.01" max="10000" step="0.01" value="${row.base_usd}"></label>
+      <label>${tr("progression")}
         <select data-field="progression">
-          <option value="off" ${row.progression === "off" ? "selected" : ""}>нет</option>
-          <option value="add" ${row.progression === "add" ? "selected" : ""}>прибавить</option>
-          <option value="multiply" ${row.progression === "multiply" ? "selected" : ""}>умножить</option>
+          <option value="off" ${row.progression === "off" ? "selected" : ""}>${tr("none option")}</option>
+          <option value="add" ${row.progression === "add" ? "selected" : ""}>${tr("add")}</option>
+          <option value="multiply" ${row.progression === "multiply" ? "selected" : ""}>${tr("multiply")}</option>
         </select>
       </label>
-      <label class="auto-add">прибавка, $ <input data-field="add_usd" type="number" min="0.01" step="0.01" value="${row.add_usd}"></label>
-      <label class="auto-factor">множитель <input data-field="factor" type="number" min="1.01" max="10" step="0.01" value="${row.factor}"></label>
-      <label>потолок, $ <input data-field="max_usd" type="number" min="0.01" step="0.01" value="${row.max_usd}"></label>
-      <label>стоп за день, $ <input data-field="daily_loss_usd" type="number" min="0.01" step="0.01" value="${row.daily_loss_usd}"></label>
-      <button type="button" class="auto-span" data-reset-day="${tf}">Сброс дневного лимита</button>
-      <label>допуск цены <input data-field="slippage" type="number" min="0" max="0.5" step="0.01" value="${row.slippage}"></label>
-      <label class="auto-check"><input type="checkbox" data-field="verified_only" ${row.verified_only ? "checked" : ""}> только подтверждённые</label>
-      <button type="button" data-save="${tf}">Сохранить</button>
+      <label class="auto-add">${tr("add, $")} <input data-field="add_usd" type="number" min="0.01" step="0.01" value="${row.add_usd}"></label>
+      <label class="auto-factor">${tr("multiplier")} <input data-field="factor" type="number" min="1.01" max="10" step="0.01" value="${row.factor}"></label>
+      <label>${tr("cap, $")} <input data-field="max_usd" type="number" min="0.01" step="0.01" value="${row.max_usd}"></label>
+      <label>${tr("daily stop, $")} <input data-field="daily_loss_usd" type="number" min="0.01" step="0.01" value="${row.daily_loss_usd}"></label>
+      <button type="button" class="auto-span" data-reset-day="${tf}">${tr("Reset the daily limit")}</button>
+      <label>${tr("price tolerance")} <input data-field="slippage" type="number" min="0" max="0.5" step="0.01" value="${row.slippage}"></label>
+      <label class="auto-check"><input type="checkbox" data-field="verified_only" ${row.verified_only ? "checked" : ""}> ${tr("confirmed only")}</label>
+      <button type="button" data-save="${tf}">${tr("Save")}</button>
     </div>
     <p class="auto-error down" data-error></p>
     ${skip}
@@ -1802,7 +1820,7 @@ function autoCard(data, tf) {
 function dayResetNote(row) {
   const since = Number(row.pnl_since) || 0;
   const day = Math.floor(Date.now() / 1000 / 86400) * 86400;
-  return since >= day ? `, счёт с ${hm(since)}` : "";
+  return since >= day ? tr(", score since {time}", {time: hm(since)}) : "";
 }
 
 function syncProgression(card) {
@@ -1837,7 +1855,7 @@ async function saveAuto(tf) {
   const body = readAuto(card);
   const prev = autoSnapshot && autoSnapshot.timeframes[tf];
   if (body.mode === "live" && prev && prev.mode !== "live") {
-    if (!window.confirm("Живые ставки списывают деньги с Polymarket. Сохранить этот режим?")) return;
+    if (!window.confirm(tr("Live bets spend money on Polymarket. Save this mode?"))) return;
   }
   error.textContent = "";
   try {
@@ -1854,7 +1872,7 @@ async function resetAutoDay(tf) {
   const now = row ? signedUsd(row.today_pnl) : "—";
   const limit = row ? usd(row.daily_loss_usd) : "—";
   const name = TF_LABELS[frameOf(tf)] || tf;
-  if (!window.confirm(`Сбросить дневной счёт ${name}? Сейчас ${now}, лимит ${limit} останется. Дальше в лимит войдут только новые результаты. Режим сам не включится.`)) return;
+  if (!window.confirm(tr("Reset the daily score for {name}? It is {now} now, the limit {limit} stays. Only new results count after this. The market will not turn itself on.", {name, now, limit}))) return;
   error.textContent = "";
   try {
     const data = await autoJSON("/api/autotrade/day/reset", {
@@ -1889,7 +1907,7 @@ async function toggleAutoMaster() {
       const row = autoSnapshot.timeframes[tf];
       return row && row.enabled && row.mode === "live";
     });
-    if (live.length && !window.confirm(`Запустить автоставки? Живые режимы: ${live.join(", ")}. Они будут покупать на Polymarket.`)) return;
+    if (live.length && !window.confirm(tr("Start auto-bets? Live markets: {list}. They will buy on Polymarket.", {list: live.join(", ")}))) return;
   }
   try {
     await postAuto({running, tf: currentTf});
@@ -1904,7 +1922,7 @@ function renderAutoEvents(data) {
   if (!list) return;
   const rows = [...(data.events || [])].filter((event) => event.tf === currentTf).reverse();
   if (!rows.length) {
-    list.innerHTML = `<li class="muted">Пока пусто. Событие появится, когда придёт уведомление.</li>`;
+    list.innerHTML = `<li class="muted">${tr("Nothing yet. An event appears when an alert arrives.")}</li>`;
     return;
   }
   list.innerHTML = rows.map((event) =>
@@ -1925,7 +1943,7 @@ function announceAutoEvents(data) {
   if (broke.length) showBalanceWindow(broke[broke.length - 1].message);
   const show = fresh.filter((event) => event.tf === currentTf && (
     ["filled", "won", "lost", "rejected", "unconfirmed", "sent", "paused", "reset"].includes(event.event)
-    || (event.event === "skipped" && !/общий стоп|режим выключен/.test(event.message))));
+    || (event.event === "skipped" && !/общий стоп|режим выключен|master stop|mode is off/.test(event.message))));
   if (show.length) showTradeBanner(show[show.length - 1]);
 }
 
@@ -1934,7 +1952,7 @@ function showBalanceWindow(message) {
   const text = $("balance-window-text");
   const overlay = $("balance-overlay");
   if (!box || !text || !overlay) return;
-  text.textContent = message || "Баланса не достаточно для продолжения торговли";
+  text.textContent = message || tr("Not enough balance to keep trading");
   overlay.hidden = false;
   box.hidden = false;
 }
@@ -1961,26 +1979,26 @@ function renderAutoBets(data) {
   if (!table) return;
   const rows = (data.bets || []).filter((row) => row.tf === currentTf);
   if (!rows.length) {
-    table.innerHTML = `<tr><td class="muted">Ставок пока нет.</td></tr>`;
+    table.innerHTML = `<tr><td class="muted">${tr("No bets yet.")}</td></tr>`;
     return;
   }
   const events = data.events || [];
   const head = `<tr><th>Время</th><th>Тип</th><th>Окно</th><th>Уведомление</th><th>План</th><th>Списано</th><th>Цена</th><th>Статус</th><th>Итог</th><th>Результат</th></tr>`;
   const body = rows.map((row) => {
     const side = row.side === "up" ? "UP" : "DOWN";
-    const check = row.verified ? "подтверждена" : "на проверке";
-    const note = `${side} ${Number(row.ask).toFixed(2)} · ${pct(row.p)} · ${esc(row.label || "без подписи")} · ${check}`;
+    const check = row.verified ? tr("confirmed") : tr("on test");
+    const note = `${side} ${Number(row.ask).toFixed(2)} · ${pct(row.p)} · ${esc(row.label || tr("unsigned"))} · ${check}`;
     const result = row.status !== "filled" ? "—"
-      : row.won == null ? "ждёт" : row.won ? "выиграла" : "проиграла";
+      : row.won == null ? tr("waiting") : row.won ? tr("won") : tr("lost");
     const resultClass = row.won == null ? "muted" : row.won ? "up" : "down";
     const price = row.fill_price != null ? Number(row.fill_price).toFixed(2) : "—";
     const own = events.filter((event) => event.bet_id === row.id).map((event) => esc(event.message)).join("<br>");
     const extra = [row.reason ? esc(row.reason) : "", row.order_id ? `order ${esc(row.order_id)}` : "", own].filter(Boolean).join("<br>");
     return `<tr>
       <td>${dt(row.created_at)}</td>
-      <td>${row.mode === "live" ? "живые" : "бумага"}</td>
+      <td>${row.mode === "live" ? tr("live") : tr("paper")}</td>
       <td>${hm(row.start_ts)}</td>
-      <td class="auto-note">${note}<br><button type="button" data-open-alert="${esc(row.tf)}:${row.start_ts}">к уведомлению</button></td>
+      <td class="auto-note">${note}<br><button type="button" data-open-alert="${esc(row.tf)}:${row.start_ts}">${tr("to the alert")}</button></td>
       <td>${usd(row.stake_usd)}${row.prog_note ? `<div class="muted small">${esc(row.prog_note)}</div>` : ""}</td>
       <td>${row.filled_usd != null && row.status === "filled" ? usd(row.filled_usd) : "—"}</td>
       <td>${price}</td>
@@ -2006,9 +2024,9 @@ async function refreshAutotrade() {
     paintAuto(await autoJSON(`/api/autotrade?tf=${encodeURIComponent(currentTf)}`));
   } catch (e) {
     const summary = $("autotrade-summary");
-    if (summary) summary.textContent = "не удалось загрузить";
+    if (summary) summary.textContent = tr("could not load");
     const text = $("autotrade-bar-text");
-    if (text && !autoSnapshot) text.textContent = "не удалось загрузить";
+    if (text && !autoSnapshot) text.textContent = tr("could not load");
   }
 }
 
@@ -2035,20 +2053,20 @@ async function testAutoKeys() {
   if (!button || !result) return;
   button.disabled = true;
   result.className = "muted";
-  result.textContent = "проверяю ключи, ставку не ставлю…";
+  result.textContent = tr("checking keys, not placing a bet…");
   try {
     const data = await autoJSON("/api/autotrade/keys/test", {
       method: "POST",
       signal: typeof AbortSignal !== "undefined" && AbortSignal.timeout
         ? AbortSignal.timeout(30000) : undefined,
     });
-    result.textContent = data.message || (data.ok ? "ключи подходят" : "ключи не подошли");
+    result.textContent = data.message || (data.ok ? tr("keys work") : tr("keys failed"));
     result.className = data.ok ? "up" : "down";
     refreshAutotrade();
   } catch (e) {
     const aborted = e && (e.name === "TimeoutError" || e.name === "AbortError");
     result.textContent = aborted
-      ? "проверка не успела ответить за 30 секунд, ставка не отправлялась"
+      ? tr("the check did not answer in 30 seconds, no bet was sent")
       : (e.message || String(e));
     result.className = "down";
   } finally {

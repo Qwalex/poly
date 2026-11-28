@@ -12,6 +12,7 @@ import sqlite3
 import time
 from functools import partial
 
+from app.i18n import direction_label, span_label, tr
 from app.model import load_outcomes, streaks_before
 from app.timeframes import TF_5M, Timeframe
 
@@ -27,25 +28,32 @@ MIN_Z = 2.0      # отличие от 50/50 меньше 2σ считаем с�
 def _streak_text(s: int) -> str:
     side = "Up" if s > 0 else "Down"
     k = abs(s)
-    return f"после {side}" if k == 1 else f"после {k}{'+' if k >= STREAK_CAP else ''} {side} подряд"
+    if k == 1:
+        return tr("after {side}", side=side)
+    if k >= STREAK_CAP:
+        return tr("after {k}+ {side} in a row", k=k, side=side)
+    return tr("after {k} {side} in a row", k=k, side=side)
 
 
 def _conditions(trends: dict[str, str], streak: int,
                 spans: tuple = TRENDS) -> list[tuple[str, str]]:
     """(ключ, подпись) условий, по которым считается доля Up."""
     s = max(-STREAK_CAP, min(STREAK_CAP, int(streak)))
-    out = [("all", "все окна")]
+    out = [("all", tr("all windows"))]
     if s:
         out.append((f"streak {s}", _streak_text(s)))
     for name, _ in spans:
         if name in trends:
-            out.append((f"trend {name} {trends[name]}", f"BTC за {name}: {trends[name]}"))
+            out.append((f"trend {name} {trends[name]}",
+                        tr("BTC over {span}: {direction}", span=span_label(name),
+                           direction=direction_label(trends[name]))))
     # Самый длинный горизонт режима вместе с серией — как «24 ч + серия» на 5m.
     if s and spans:
         name = spans[-1][0]
         if name in trends:
             out.append((f"trend {name} {trends[name]} streak {s}",
-                        f"BTC за {name}: {trends[name]}, {_streak_text(s)}"))
+                        tr("BTC over {span}: {direction}, {streak}", span=span_label(name),
+                           direction=direction_label(trends[name]), streak=_streak_text(s))))
     return out
 
 

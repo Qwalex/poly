@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from app import db
+from app.i18n import QUIET_SKIP_MARKS, market_label, tr
 from app.timeframes import TIMEFRAMES
 from app.trading import utc_day_start
 
@@ -33,36 +34,36 @@ STALE_OFF = 15
 START_GRACE = 90
 STATE_PATH = db.DATA_DIR / "telegram_state.json"
 
-PROG = {"off": "нет", "add": "прибавить", "multiply": "умножить"}
+PROG = {"off": tr("none"), "add": tr("add stake"), "multiply": tr("multiply stake")}
 PROG_ORDER = ("off", "add", "multiply")
 STATUS = {
-    "filled": "исполнена", "skipped": "не сделана", "rejected": "не исполнена",
-    "unconfirmed": "не подтверждена", "reserved": "резерв", "sending": "отправлена",
+    "filled": tr("filled"), "skipped": tr("not placed"), "rejected": tr("not filled"),
+    "unconfirmed": tr("unconfirmed"), "reserved": tr("reserved"), "sending": tr("sent"),
 }
 FIELDS = {
-    "base": ("base_usd", "База", "от 0.01 до 10000"),
-    "max": ("max_usd", "Потолок", "не ниже базы"),
-    "day": ("daily_loss_usd", "Дневной лимит", "больше нуля, в долларах"),
-    "slip": ("slippage", "Допуск цены", "от 0 до 0.50 сверх цены уведомления"),
-    "add": ("add_usd", "Прибавка", "больше нуля"),
-    "factor": ("factor", "Множитель", "от 1.01 до 10"),
+    "base": ("base_usd", tr("Base"), tr("from 0.01 to 10000")),
+    "max": ("max_usd", tr("Cap"), tr("not below the base")),
+    "day": ("daily_loss_usd", tr("Daily limit"), tr("above zero, in dollars")),
+    "slip": ("slippage", tr("Price tolerance"), tr("from 0 to 0.50 above the alert price")),
+    "add": ("add_usd", tr("Add amount"), tr("above zero")),
+    "factor": ("factor", tr("Multiplier"), tr("from 1.01 to 10")),
 }
 NOTIFY_LABELS = {
-    "signals": "Сигналы",
-    "results": "Ставки и итоги",
-    "skips": "Пропуск хода",
-    "leaders": "Смена стратегии",
-    "stale": "Сборщик застыл",
+    "signals": tr("Signals"),
+    "results": tr("Bets and results"),
+    "skips": tr("Skipped turn"),
+    "leaders": tr("Strategy change"),
+    "stale": tr("Collector stalled"),
 }
 DEFAULT_NOTIFY = {key: True for key in NOTIFY_LABELS}
-_SKIP_NOISE = ("общий стоп", "режим выключен")
+_SKIP_NOISE = QUIET_SKIP_MARKS
 COMMANDS = [
-    {"command": "menu", "description": "Состояние автоставок"},
-    {"command": "balance", "description": "Баланс pUSD на Polymarket"},
-    {"command": "bets", "description": "Последние ставки"},
-    {"command": "alerts", "description": "Сигналы стратегий"},
-    {"command": "help", "description": "Что бот делает и чего не делает"},
-    {"command": "stop", "description": "Общий стоп автоставок"},
+    {"command": "menu", "description": tr("Auto-bet status")},
+    {"command": "balance", "description": tr("pUSD balance on Polymarket")},
+    {"command": "bets", "description": tr("Recent bets")},
+    {"command": "alerts", "description": tr("Strategy signals")},
+    {"command": "help", "description": tr("What the bot does and does not do")},
+    {"command": "stop", "description": tr("Master stop for auto-bets")},
 ]
 
 
@@ -260,30 +261,30 @@ def live_enabled(view: dict) -> list[str]:
 
 def stale_line(age) -> str:
     if age is None:
-        return "Сборщик ещё не записал снимок."
+        return tr("The collector has not written a snapshot yet.")
     if age >= STALE_ON:
-        return f"Сборщик молчит {int(age)} с. Сигнал на входе может не записаться."
-    return "Сборщик пишет."
+        return tr("The collector has been quiet for {sec}s. The entry signal may not be saved.", sec=int(age))
+    return tr("The collector is writing.")
 
 
 def auto_line(view: dict, tf: str, verified: bool) -> str:
     row = (view.get("timeframes") or {}).get(tf)
     if not row:
-        return "Автоставка: режим не обслуживается."
+        return tr("Auto-bet: this market is not served.")
     if not (view.get("master") or {}).get("running"):
-        return "Автоставка не выйдет: общий стоп."
+        return tr("Auto-bet will not fire: master stop.")
     if not row.get("enabled"):
-        return "Автоставка не выйдет: режим выключен."
+        return tr("Auto-bet will not fire: the market is off.")
     if limit_hit(row):
-        return "Автоставка не выйдет: дневной лимит уже выбран."
+        return tr("Auto-bet will not fire: the daily limit is already used.")
     if row.get("verified_only") and not verified:
-        return "Автоставка не выйдет: включено «только подтверждённые», сигнал на проверке."
+        return tr("Auto-bet will not fire: only confirmed bets are on, and the signal is on test.")
     if row.get("mode") == "live" and not (view.get("keys") or {}).get("ready"):
-        return "Автоставка не выйдет: режим живой, ключи не заданы."
-    mode = "живые" if row.get("mode") == "live" else "бумага"
+        return tr("Auto-bet will not fire: live mode, keys are not set.")
+    mode = tr("live") if row.get("mode") == "live" else tr("paper")
     note = row.get("ladder_short")
     extra = f", {note}" if note else ""
-    return f"Автоставка: {mode}, план {money(row.get('next_stake'))}{extra}."
+    return tr("Auto-bet: {mode}, plan {amount}{extra}.", mode=mode, amount=money(row.get("next_stake")), extra=extra)
 
 
 def signal_text(alert: dict, view: dict | None) -> str:
@@ -296,21 +297,21 @@ def signal_text(alert: dict, view: dict | None) -> str:
         span = when(start or 0)
     settled = alert.get("outcome") in ("up", "down") or alert.get("won") is not None
     if settled:
-        word = "угадан" if alert.get("won") else "не угадан" if alert.get("won") is not None else "закрыт"
-        timing = f"исход {esc(alert.get('outcome') or '—')}, сигнал {word}"
+        word = tr("hit") if alert.get("won") else tr("miss") if alert.get("won") is not None else tr("closed")
+        timing = tr("outcome {outcome}, signal {word}", outcome=esc(alert.get("outcome") or "—"), word=word)
     else:
         left = int(start or 0) - int(time.time())
-        timing = f"до старта {left} с" if left > 0 else f"окно идёт {-left} с, цена могла уйти"
+        timing = tr("{left}s until the start", left=left) if left > 0 else tr("window is {sec}s in — the price may have moved", sec=-left)
     lines = [
-        f"<b>Сигнал {esc(tf)}: купить {side_name(alert.get('side'))}</b>",
-        f"цена {f2(alert.get('ask'))} · вероятность {prob(alert.get('p'))}",
-        f"окно {span}",
-        f"«{esc(alert.get('label') or 'без подписи')}», "
-        f"{'подтверждена' if alert.get('verified') else 'на проверке'}",
+        f"<b>{tr('Signal {tf}: buy {side}', tf=esc(tf), side=side_name(alert.get('side')))}</b>",
+        tr("price {price} · probability {prob}", price=f2(alert.get("ask")), prob=prob(alert.get("p"))),
+        tr("window {span}", span=span),
+        f"“{esc(alert.get('label') or tr('unsigned'))}”, "
+        f"{tr('confirmed') if alert.get('verified') else tr('on test')}",
         timing,
     ]
     if alert.get("ret") is not None:
-        lines.append(f"результат уведомления {pct(alert.get('ret'))}")
+        lines.append(tr("alert result {ret}", ret=pct(alert.get("ret"))))
     if view and not settled:
         lines.append(auto_line(view, tf, bool(alert.get("verified"))))
     return "\n".join(lines)
@@ -319,82 +320,85 @@ def signal_text(alert: dict, view: dict | None) -> str:
 def event_text(event: dict) -> str:
     message = esc(clip(event.get("message") or "", 700))
     if event.get("event") == "unconfirmed":
-        return message + "\nПовтор сам не уйдёт. Проверьте сделку на Polymarket."
+        return message + "\n" + tr("It will not retry on its own. Check the trade on Polymarket.")
     if event.get("event") == "paused":
-        return message + "\nРежим выключен и в полночь сам не включится. Сброс счёта тоже не включает его."
+        return message + "\n" + tr("The market stays off at midnight. Resetting the score does not turn it on.")
     return message
 
 
 def leader_text(tf: str, old: dict, new: dict) -> str:
     def state(item: dict) -> str:
-        return "подтверждена" if item.get("verified") else "на проверке"
-    return (f"{tf}: стратегия «{esc(new.get('label') or 'без подписи')}», {state(new)}. "
-            f"Было: «{esc(old.get('label') or 'без подписи')}», {state(old)}.")
+        return tr("confirmed") if item.get("verified") else tr("on test")
+    return tr(
+        "{tf}: strategy “{now}”, {now_state}. Was: “{old}”, {old_state}.",
+        tf=tf, now=esc(new.get("label") or tr("unsigned")), now_state=state(new),
+        old=esc(old.get("label") or tr("unsigned")), old_state=state(old),
+    )
 
 
 def skip_text(tf: str, skip: dict) -> str:
-    return f"{tf}: сигнал {side_name(skip.get('side'))} пропущен. {esc(skip.get('reason') or '')}"
+    return tr("{tf}: {side} signal skipped. {reason}",
+              tf=tf, side=side_name(skip.get("side")), reason=esc(skip.get("reason") or ""))
 
 
 def stale_push(tf: str, age) -> str:
     if age is None:
-        return (f"Сборщик {tf} ещё не записал снимок. "
-                "Сигнал на входе может не записаться, ставка не выйдет.")
-    return (f"Сборщик {tf} не обновляется {int(age)} с. "
-            "Сигнал на входе может не записаться, ставка не выйдет.")
+        return tr("Collector {tf} has not written a snapshot yet. The entry signal may not be saved, so the bet will not fire.", tf=tf)
+    return tr("Collector {tf} has not updated for {sec}s. The entry signal may not be saved, so the bet will not fire.",
+              tf=tf, sec=int(age))
 
 
 def fresh_push(tf: str) -> str:
-    return f"Сборщик {tf} снова пишет."
+    return tr("Collector {tf} is writing again.", tf=tf)
 
 
 def status_keyboard(view: dict) -> dict:
     running = bool((view.get("master") or {}).get("running"))
-    master = ("Стоп", "stop") if running else ("Запуск", "run")
+    master = (tr("Stop"), "stop") if running else (tr("Start"), "run")
     return kb([
         [(tf, f"tf:{tf}") for tf in TFS],
         [master],
-        [("Ставки", "bets"), ("Сигналы", "alerts")],
-        [("Баланс", "balance"), ("Ключи", "keys")],
-        [("События", "events"), ("Уведомления", "notify")],
-        [("Справка", "help")],
-        [("ETH SOL XRP золото", "assets")],
-        [("Обновить", "home")],
+        [(tr("Bets"), "bets"), (tr("Signals"), "alerts")],
+        [(tr("Balance"), "balance"), (tr("Keys"), "keys")],
+        [(tr("Events"), "events"), (tr("Notifications"), "notify")],
+        [(tr("Help"), "help")],
+        [(tr("ETH SOL XRP gold"), "assets")],
+        [(tr("Refresh"), "home")],
     ])
 
 
 def tf_keyboard(row: dict, tf: str) -> dict:
-    switch = ("Выключить", f"on:{tf}") if row.get("enabled") else ("Включить", f"on:{tf}")
-    mode = ("На бумагу", f"mode:{tf}") if row.get("mode") == "live" else ("На живые", f"mode:{tf}")
+    switch = (tr("Turn off"), f"on:{tf}") if row.get("enabled") else (tr("Turn on"), f"on:{tf}")
+    mode = (tr("To paper"), f"mode:{tf}") if row.get("mode") == "live" else (tr("To live"), f"mode:{tf}")
     prog = PROG.get(row.get("progression"), "—")
-    verified = "да" if row.get("verified_only") else "нет"
+    verified = tr("yes") if row.get("verified_only") else tr("no")
     rows = [
         [switch, mode],
-        [("База", f"set:{tf}:base"), ("Потолок", f"set:{tf}:max")],
-        [("Лимит дня", f"set:{tf}:day"), ("Допуск", f"set:{tf}:slip")],
-        [(f"Прогрессия: {prog}", f"prog:{tf}")],
+        [(tr("Base"), f"set:{tf}:base"), (tr("Cap"), f"set:{tf}:max")],
+        [(tr("Day limit"), f"set:{tf}:day"), (tr("Tolerance"), f"set:{tf}:slip")],
+        [(tr("Progression: {prog}", prog=prog), f"prog:{tf}")],
     ]
     if row.get("progression") == "add":
-        rows.append([("Прибавка", f"set:{tf}:add")])
+        rows.append([(tr("Add amount"), f"set:{tf}:add")])
     elif row.get("progression") == "multiply":
-        rows.append([("Множитель", f"set:{tf}:factor")])
-    rows.append([(f"Только подтверждённые: {verified}", f"ver:{tf}")])
-    rows.append([("Сброс дневного лимита", f"reset:{tf}")])
-    rows.append([("Ставки режима", f"bets:{tf}"), ("К состоянию", "home")])
+        rows.append([(tr("Multiplier"), f"set:{tf}:factor")])
+    rows.append([(tr("Confirmed only: {value}", value=verified), f"ver:{tf}")])
+    rows.append([(tr("Reset daily limit"), f"reset:{tf}")])
+    rows.append([(tr("Market bets"), f"bets:{tf}"), (tr("Back to status"), "home")])
     return kb(rows)
 
 
 def screen_status(view: dict, flash: str | None = None) -> tuple[str, dict]:
-    master = "запуск" if (view.get("master") or {}).get("running") else "стоп"
+    master = tr("running") if (view.get("master") or {}).get("running") else tr("stopped")
     keys = view.get("keys") or {}
-    key_line = "ключи заданы" if keys.get("ready") else "ключи не заданы"
+    key_line = tr("keys are set") if keys.get("ready") else tr("keys are not set")
     if keys.get("balance") is not None:
-        key_line += f", баланс {money(keys.get('balance'))}"
+        key_line += tr(", balance {amount}", amount=money(keys.get("balance")))
     if keys.get("client") == "not_installed":
-        key_line += ", клиент биржи не установлен"
+        key_line += tr(", exchange client is not installed")
     elif keys.get("client") == "error":
-        key_line += ", биржа недоступна"
-    lines = [f"<b>Автоставки: {master}</b>", key_line]
+        key_line += tr(", exchange is unavailable")
+    lines = [f"<b>{tr('Auto-bets: {state}', state=master)}</b>", key_line]
     paper = live = 0.0
     for tf in TFS:
         row = (view.get("timeframes") or {}).get(tf) or {}
@@ -403,53 +407,55 @@ def screen_status(view: dict, flash: str | None = None) -> tuple[str, dict]:
             live += pnl
         else:
             paper += pnl
-    lines.append(f"Сегодня: бумага {money(paper, signed=True)}, живые {money(live, signed=True)}")
+    lines.append(tr("Today: paper {paper}, live {live}", paper=money(paper, signed=True), live=money(live, signed=True)))
     for tf, alert in (view.get("active_alerts") or {}).items():
         start = int(alert.get("start_ts") or 0)
         left = start - int(time.time())
-        timing = f"до старта {left} с" if left > 0 else f"окно идёт {-left} с"
-        lines.append(f"Сейчас {esc(tf)}: {side_name(alert.get('side'))} {f2(alert.get('ask'))} · {timing}")
+        timing = tr("{left}s until the start", left=left) if left > 0 else tr("window is {sec}s in", sec=-left)
+        lines.append(tr("Now {tf}: {side} {price} · {timing}",
+                        tf=esc(tf), side=side_name(alert.get("side")), price=f2(alert.get("ask")), timing=timing))
     lines.append("")
     for tf in TFS:
         row = (view.get("timeframes") or {}).get(tf) or {}
-        mode = "живые" if row.get("mode") == "live" else "бумага"
-        switch = "вкл" if row.get("enabled") else "выкл"
-        stake = f"след. {money(row.get('next_stake'))}"
+        mode = tr("live") if row.get("mode") == "live" else tr("paper")
+        switch = tr("on") if row.get("enabled") else tr("off")
+        stake = tr("next {amount}", amount=money(row.get("next_stake")))
         if row.get("ladder_short"):
             stake += f", {esc(row['ladder_short'])}"
         elif row.get("loss_streak"):
-            stake += f", серия {int(row['loss_streak'])}"
+            stake += tr(", streak {n}", n=int(row["loss_streak"]))
         lines.append(f"<b>{tf}</b> · {switch} · {mode} · {stake}")
-        extra = f"сегодня {money(row.get('today_pnl'), signed=True)} из {money(row.get('daily_loss_usd'))}"
+        extra = tr("today {pnl} of {limit}", pnl=money(row.get("today_pnl"), signed=True),
+                   limit=money(row.get("daily_loss_usd")))
         if limit_hit(row):
-            extra += " · лимит выбран"
-        label = esc(clip(row.get("strategy_label") or "стратегия ещё не посчитана", 80))
-        check = "подтверждена" if row.get("strategy_verified") else "на проверке"
+            extra += tr(" · limit used")
+        label = esc(clip(row.get("strategy_label") or tr("strategy is not calculated yet"), 80))
+        check = tr("confirmed") if row.get("strategy_verified") else tr("on test")
         lines.append(f"{extra} · «{label}», {check}")
         open_bet = row.get("open")
         if open_bet:
             side = "Up" if open_bet.get("side") == "up" else "Down"
-            lines.append(f"открыта {money(open_bet.get('filled_usd'))} {side}")
+            lines.append(tr("open {amount} {side}", amount=money(open_bet.get("filled_usd")), side=side))
     stuck = []
     for tf, age in (view.get("ages") or {}).items():
         if age is not None and age >= STALE_ON:
             stuck.append(f"{tf} {int(age)} с")
     if stuck:
-        lines.append("Сборщик молчит: " + ", ".join(stuck))
+        lines.append(tr("Collector is quiet: {list}", list=", ".join(stuck)))
     hanging = [row for row in (view.get("bets") or []) if row.get("status") == "unconfirmed"]
     if hanging:
-        lines.append(f"Неподтверждённые: {len(hanging)}. Повтор сам не уйдёт, проверьте Polymarket.")
+        lines.append(tr("Unconfirmed: {n}. It will not retry on its own, check Polymarket.", n=len(hanging)))
     return _with_flash("\n".join(lines), flash), status_keyboard(view)
 
 
 def screen_tf(view: dict, tf: str, flash: str | None = None) -> tuple[str, dict]:
     row = (view.get("timeframes") or {})[tf]
     frame = TIMEFRAMES[tf]
-    mode = "живые" if row.get("mode") == "live" else "бумага"
-    check = "подтверждена" if row.get("strategy_verified") else "на проверке"
+    mode = tr("live") if row.get("mode") == "live" else tr("paper")
+    check = tr("confirmed") if row.get("strategy_verified") else tr("on test")
     lines = [
-        f"<b>{esc(frame.label)}</b> · {'вкл' if row.get('enabled') else 'выкл'} · {esc(row.get('status') or '')}",
-        f"Общий {'запуск' if (view.get('master') or {}).get('running') else 'стоп'}",
+        f"<b>{esc(market_label(frame))}</b> · {tr('on') if row.get('enabled') else tr('off')} · {esc(row.get('status') or '')}",
+        tr("Master {state}", state=tr("running") if (view.get("master") or {}).get("running") else tr("stopped")),
         f"Режим: {mode}",
         (f"База {money(row.get('base_usd'))} · потолок {money(row.get('max_usd'))} · "
          f"лимит дня {money(row.get('daily_loss_usd'))}"),
@@ -600,8 +606,8 @@ def screen_help() -> tuple[str, dict]:
     return text, kb([[("К состоянию", "home")]])
 
 
-def screen_confirm(text: str, yes: str, back: str, label: str = "Да") -> tuple[str, dict]:
-    return text, kb([[(label, yes)], [("Отмена", back)]])
+def screen_confirm(text: str, yes: str, back: str, label: str | None = None) -> tuple[str, dict]:
+    return text, kb([[(label or tr("Yes"), yes)], [(tr("Cancel"), back)]])
 
 
 class Store:

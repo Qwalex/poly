@@ -18,9 +18,13 @@ import math
 import time
 from datetime import datetime, timezone
 
+from app.i18n import span_label, tr
 from app.timeframes import TF_5M, Timeframe
 
-METHODS = {"market": "Рынок", "history": "История", "model": "Модель", "system": "Система", "fair": "Chainlink"}
+METHODS = {
+    "market": tr("Market"), "history": tr("History"), "model": tr("Model"),
+    "system": tr("System"), "fair": "Chainlink",
+}
 ENTRIES = TF_5M.entries  # по умолчанию 5m; evaluate(tf=...) берёт моменты из режима
 ENTRY_TOLERANCE = 10
 # Живой сборщик иногда тикает с паузой 15–20 с; узкое окно [вход, вход+10) для 1d — один шанс в сутки.
@@ -70,32 +74,41 @@ FROZEN_FRESH_FROM = int(datetime(2026, 11, 26, tzinfo=timezone.utc).timestamp())
 def _duration(seconds: int) -> str:
     s = abs(seconds)
     if s >= 3600 and s % 3600 == 0:
-        return f"{s // 3600} ч"
+        return tr("{n} h", n=s // 3600)
     if s >= 60 and s % 60 == 0:
-        return f"{s // 60} мин"
-    return f"{s} с"
+        return tr("{n} min", n=s // 60)
+    return tr("{n} s", n=s)
 
 
 def entry_label(entry: int) -> str:
     if entry < 0:
-        return f"за {_duration(entry)} до старта"
-    return "на старте" if entry == 0 else f"через {_duration(entry)} после старта"
+        return tr("{when} before the start", when=_duration(entry))
+    if entry == 0:
+        return tr("at the start")
+    return tr("{when} after the start", when=_duration(entry))
 
 
-METHODS_BY = {"market": "по рынку", "history": "по истории", "model": "по модели", "system": "по системе",
-              "fair": "по Chainlink"}
+def _method_by(method: str) -> str:
+    return {
+        "market": tr("according to the market"), "history": tr("according to history"),
+        "model": tr("according to the model"), "system": tr("according to the system"),
+        "fair": tr("according to Chainlink"),
+    }[method]
 
 
 def rule_label(rule: tuple, method: str) -> str:
     kind, x = rule
-    by = METHODS_BY[method]
+    by = _method_by(method)
     if kind == "fav":
-        return f"всегда покупать сторону, которая вероятнее {by}"
+        return tr("always buy the side more likely {by}", by=by)
     if kind == "fav_up":
-        return f"покупать только Up, если он вероятнее {by}"
+        return tr("buy Up only when it is more likely {by}", by=by)
     if kind == "conf":
-        return f"покупать вероятную сторону, если {by} она от {x * 100:.0f}%"
-    return f"покупать вероятную сторону, если {by} её шанс выше цены покупки на {x * 100:.0f} ¢ и больше"
+        return tr("buy the likely side at {pct:.0f}% or higher {by}", by=by, pct=x * 100)
+    return tr(
+        "buy the likely side when it is at least {cents:.0f}¢ above the buy price {by}",
+        by=by, cents=x * 100,
+    )
 
 
 def trend_key(trend: dict | None) -> str:
@@ -128,14 +141,14 @@ def rule_from_key(key: str) -> tuple:
 def trend_label(trend: dict | None) -> str:
     if not trend:
         return ""
-    tf, mode = trend["tf"], trend["mode"]
+    name, mode = span_label(trend["tf"]), trend["mode"]
     if mode == "up":
-        return f"только если тренд {tf}: рост"
+        return tr("only if the {name} trend is up", name=name)
     if mode == "down":
-        return f"только если тренд {tf}: падение"
+        return tr("only if the {name} trend is down", name=name)
     if mode == "with":
-        return f"только по тренду {tf}"
-    return f"только против тренда {tf}"
+        return tr("only with the {name} trend", name=name)
+    return tr("only against the {name} trend", name=name)
 
 
 def label(method: str, entry: int, rule: tuple, trend: dict | None = None) -> str:
@@ -604,7 +617,7 @@ def selection_event(result: dict, previous: dict | None, tf: str) -> dict | None
             "label": None, "verified": 0,
             "train_n": 0, "train_roi": None, "train_lo": None,
             "test_n": 0, "test_roi": None, "test_lo": None,
-            "message": "Лидера нет: на подборе ни у одного правила нет 30 ставок.",
+            "message": tr("No leader: no rule has 30 bets on the fit."),
         }
     train, test = best.get("train") or {}, best.get("test") or {}
     rule = tuple(best["rule"]) if best.get("rule") else ("", None)
@@ -621,23 +634,24 @@ def selection_event(result: dict, previous: dict | None, tf: str) -> dict | None
     if previous and all(previous.get(key) == current[key] for key in current):
         return None
     if previous is None:
-        head = "Первый отбор"
+        head = tr("First selection")
     elif (previous.get("method"), previous.get("entry"), previous.get("rule_key"), previous.get("trend_key")) != (
             current["method"], current["entry"], current["rule_key"], current["trend_key"]):
-        head = "Лидер сменился"
+        head = tr("Leader changed")
     elif previous.get("verified") != current["verified"]:
-        head = "Статус лидера сменился"
+        head = tr("Leader status changed")
     elif previous.get("split_at") != current["split_at"]:
-        head = "Отсечка сдвинулась, лидер тот же"
+        head = tr("Split moved, same leader")
     else:
-        head = "Выборка выросла, лидер тот же"
-    status = "подтверждена" if current["verified"] else "на проверке"
-    message = (
-        f"{head}: «{best.get('label')}», {status}. "
-        f"Подбор {current['train_n']} ставок, доходность {_selection_pct(train.get('roi'))}, "
-        f"нижняя граница {_selection_pct(train.get('roi_lo'))}. "
-        f"Проверка {current['test_n']} ставок, доходность {_selection_pct(test.get('roi'))}, "
-        f"нижняя граница {_selection_pct(test.get('roi_lo'))}. Окон {windows}."
+        head = tr("Sample grew, same leader")
+    status = tr("confirmed") if current["verified"] else tr("on test")
+    message = tr(
+        _SELECTION_LINE,
+        head=head, label=best.get("label"), status=status,
+        train_n=current["train_n"], train_roi=_selection_pct(train.get("roi")),
+        train_lo=_selection_pct(train.get("roi_lo")),
+        test_n=current["test_n"], test_roi=_selection_pct(test.get("roi")),
+        test_lo=_selection_pct(test.get("roi_lo")), windows=windows,
     )
     return {
         "tf": tf, "at": now, "windows": windows, "label": best.get("label"),
@@ -645,6 +659,61 @@ def selection_event(result: dict, previous: dict | None, tf: str) -> dict | None
         "test_roi": test.get("roi"), "test_lo": test.get("roi_lo"),
         "message": message, **current,
     }
+
+
+_SELECTION_HEADS = (
+    ("First selection", "Первый отбор"),
+    ("Leader changed", "Лидер сменился"),
+    ("Leader status changed", "Статус лидера сменился"),
+    ("Split moved, same leader", "Отсечка сдвинулась, лидер тот же"),
+    ("Sample grew, same leader", "Выборка выросла, лидер тот же"),
+    ("Selection", "Отбор"),
+)
+_NO_LEADER = (
+    "No leader: no rule has 30 bets on the fit.",
+    "Лидера нет: на подборе ни у одного правила нет 30 ставок.",
+)
+_SELECTION_LINE = (
+    "{head}: “{label}”, {status}. Fit {train_n} bets, return {train_roi}, lower bound {train_lo}. "
+    "Test {test_n} bets, return {test_roi}, lower bound {test_lo}. Windows {windows}."
+)
+
+
+def strategy_label_from_row(row: dict) -> str | None:
+    """Подпись на текущем языке. Коды правила в журнале важнее сохранённого текста."""
+    method, entry, rule_key = row.get("method"), row.get("entry"), row.get("rule_key")
+    if not method or entry is None or not rule_key:
+        return row.get("label")
+    return label(method, int(entry), rule_from_key(str(rule_key)), trend_from_key(row.get("trend_key")))
+
+
+def present_selection(row: dict) -> dict:
+    """Строка хронологии на языке APP_LANG, даже если она записана на другом."""
+    out = dict(row)
+    message = out.get("message") or ""
+    if any(message.startswith(item) for item in _NO_LEADER):
+        out["label"] = None
+        out["message"] = tr("No leader: no rule has 30 bets on the fit.")
+        return out
+    shown = strategy_label_from_row(out)
+    if shown:
+        out["label"] = shown
+    head = next((en for en, ru in _SELECTION_HEADS if message.startswith(en) or message.startswith(ru)), None)
+    if head is None or out.get("entry") is None or not out.get("rule_key"):
+        return out
+    out["message"] = tr(
+        _SELECTION_LINE,
+        head=tr(head), label=shown or out.get("label"),
+        status=tr("confirmed") if out.get("verified") else tr("on test"),
+        train_n=out.get("train_n") or 0,
+        train_roi=_selection_pct(out.get("train_roi")),
+        train_lo=_selection_pct(out.get("train_lo")),
+        test_n=out.get("test_n") or 0,
+        test_roi=_selection_pct(out.get("test_roi")),
+        test_lo=_selection_pct(out.get("test_lo")),
+        windows=out.get("windows") or 0,
+    )
+    return out
 
 
 def hour_stub() -> dict:
@@ -734,13 +803,19 @@ def played_move(samples: list[tuple[int, float]], side: str) -> str | None:
         done = move >= PLAYED_MOVE and pullback >= PLAYED_PULLBACK and now < extreme
         if not done:
             return None
-        return (f"Up за 30 мин уже прошёл {move * 100:.2f}%, цена ниже максимума на {pullback * 100:.2f}%")
+        return tr(
+            "Up already moved {move:.2f}% in 30 min, price is {pull:.2f}% under the high",
+            move=move * 100, pull=pullback * 100,
+        )
     extreme = min(prices)
     move = 1 - extreme / ref
     pullback = now / extreme - 1
     if not (move >= PLAYED_MOVE and pullback >= PLAYED_PULLBACK and now > extreme):
         return None
-    return (f"Down за 30 мин уже прошёл {move * 100:.2f}%, цена выше минимума на {pullback * 100:.2f}%")
+    return tr(
+        "Down already moved {move:.2f}% in 30 min, price is {pull:.2f}% above the low",
+        move=move * 100, pull=pullback * 100,
+    )
 
 
 def signal(strategy: dict, forecast: dict, up_ask: float | None, down_ask: float | None,
@@ -818,23 +893,24 @@ def apply(advice: dict, strategy: dict, forecast: dict, up_ask: float | None, do
     if not (in_window or crossed):
         if offset < entry:
             advice.update(action="wait_entry", pick=None,
-                          title=f"Ждать входа: через {_duration(entry - offset)}",
-                          reason=f"стратегия «{name}»")
+                          title=tr("Wait for the entry: in {when}", when=_duration(entry - offset)),
+                          reason=tr("strategy “{name}”", name=name))
         else:
-            advice.update(action="skip", pick=None, title="Не ставить: по стратегии в этом окне ставки нет",
-                          reason=f"стратегия «{name}» — момент входа прошёл без сигнала")
+            advice.update(action="skip", pick=None,
+                          title=tr("Do not bet: this strategy has no bet in this window"),
+                          reason=tr("strategy “{name}” — the entry passed with no signal", name=name))
         return advice
     p = forecast_p(forecast, method)
     x = pick(p, rule, up_ask, down_ask)
     if not x:
-        advice.update(action="skip", pick=None, title="Не ставить: правило стратегии не выполнено",
-                      reason=f"стратегия «{name}»")
+        advice.update(action="skip", pick=None, title=tr("Do not bet: the strategy rule is not met"),
+                      reason=tr("strategy “{name}”", name=name))
         return advice
     side, ask, p_side = x
     direction = forecast_trend(forecast, trend["tf"]) if trend else None
     if not trend_allows(direction, side, trend):
-        advice.update(action="skip", pick=None, title="Не ставить: тренд стратегии не выполнен",
-                      reason=f"стратегия «{name}» — {trend_label(trend)}")
+        advice.update(action="skip", pick=None, title=tr("Do not bet: the strategy trend is not met"),
+                      reason=tr("strategy “{name}” — {trend}", name=name, trend=trend_label(trend)))
         return advice
     test = strategy.get("test") or {}
     roi = test.get("roi")
@@ -843,7 +919,9 @@ def apply(advice: dict, strategy: dict, forecast: dict, up_ask: float | None, do
                   price={"up": up_ask, "down": down_ask},
                   value={"up": p - up_ask if up_ask is not None else None,
                          "down": (1 - p) - down_ask if down_ask is not None else None},
-                  title=f"Купить {'Up' if side == 'up' else 'Down'} по стратегии",
-                  reason=f"«{name}»: {p_side * 100:.1f}% по цене {ask:.2f}; на проверке ROI "
-                         f"{roi_txt} на {test.get('n') or 0} ставках")
+                  title=tr("Buy {side} by the strategy", side="Up" if side == "up" else "Down"),
+                  reason=tr(
+                      "“{name}”: {pct:.1f}% at price {ask:.2f}; test ROI {roi} on {n} bets",
+                      name=name, pct=p_side * 100, ask=ask, roi=roi_txt, n=test.get("n") or 0,
+                  ))
     return advice
