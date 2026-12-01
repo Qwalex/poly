@@ -8,7 +8,7 @@ services:
     env_file:
       - C:/Users/qwazi/AppData/Local/polyhistory-watch/watch.env
     environment:
-      WATCH_URL: http://46.8.179.148
+      WATCH_URL: https://46.8.179.148
       INTERVAL: "30"
       STALE_SECONDS: "120"
       FAIL_STREAK: "3"

@@ -11,7 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-BASE = os.environ.get("WATCH_URL", "http://46.8.179.148").rstrip("/")
+BASE = os.environ.get("WATCH_URL", "https://46.8.179.148").rstrip("/")
 INTERVAL = int(os.environ.get("INTERVAL", "30"))
 STALE_SECONDS = int(os.environ.get("STALE_SECONDS", "120"))
 FAIL_STREAK = int(os.environ.get("FAIL_STREAK", "3"))
