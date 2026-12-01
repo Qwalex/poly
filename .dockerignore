@@ -3,6 +3,7 @@
 venv
 data
 .env
+monitor
 **/__pycache__
 *.pyc
 *.log
