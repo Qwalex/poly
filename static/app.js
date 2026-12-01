@@ -846,6 +846,36 @@ function strategyStats(s, r) {
     `просадка до ${money(-s.flat_drawdown)}; ¼ Келли из $${r.bank}: $${s.kelly_bank.toFixed(0)}`;
 }
 
+function dipBlock(r) {
+  const dips = r.dips;
+  if (!dips || !(dips.rules || []).length) return "";
+  const leader = dips.leader;
+  const rows = dips.rules.map((rule) => {
+    const tr = rule.train || {};
+    const te = rule.test || {};
+    const mark = leader && leader.key === rule.key ? " ★" : "";
+    return `<tr><td>${rule.label}${mark}</td><td>${tr.n || 0}</td><td>${roi(tr.roi)}</td><td>${roi(tr.roi_lo)}</td>
+      <td>${te.n || 0}</td><td>${roi(te.roi)}</td><td>${roi(te.roi_lo)}</td></tr>`;
+  }).join("");
+  const active = dips.active;
+  const activeLine = active
+    ? `<p class="muted small">Живое правило этого рынка: ${active.label}. Подбор ${active.train.n || 0} ставок, ROI ${roi(active.train.roi)}, низ ${roi(active.train.roi_lo)}. Проверка ${active.test.n || 0} ставок, ROI ${roi(active.test.roi)}, низ ${roi(active.test.roi_lo)}. Сигнал идёт, подтверждённым не считается.</p>`
+    : "";
+  const head = !leader
+    ? "Ни одно правило не набрало на подборе 30 ставок с нижней границей ROI выше нуля."
+    : leader.verified
+      ? `Лидер «${leader.label}» прошёл проверку. Совет «Что делать» от этого не меняется.`
+      : `Лидер подбора — «${leader.label}». На проверке нижняя граница не выше нуля, совет не меняется.`;
+  return `<h3 class="small">Просадка фаворита, 15 правил</h3>
+    ${activeLine}
+    <p class="muted small">${head} Цена — середина стакана. Звезда — лидер подбора, не победитель проверки.
+      Окон с ценой: ${dips.windows || 0}.</p>
+    <div class="table-plain"><table>
+      <tr><th>Правило</th><th>Подбор</th><th>ROI</th><th>низ</th><th>Проверка</th><th>ROI</th><th>низ</th></tr>
+      ${rows}
+    </table></div>`;
+}
+
 async function refreshStrategies() {
   const r = await getJSON("/api/strategies");
   const sumEl = $("strategies-summary");
@@ -880,7 +910,7 @@ async function refreshStrategies() {
   const b = r.best;
   if (!b) {
     if (sumEl) sumEl.textContent = `сбор · ${r.windows || 0} окон`;
-    $("strategies").innerHTML = `<p class="muted">Ни одна комбинация пока не набрала ${r.min_bets} ставок на подборе.</p>${intro}${edgeNote}${compareBlock}`;
+    $("strategies").innerHTML = `<p class="muted">Ни одна комбинация пока не набрала ${r.min_bets} ставок на подборе.</p>${intro}${edgeNote}${compareBlock}${dipBlock(r)}`;
     return;
   }
   const status = b.verified
@@ -921,6 +951,7 @@ async function refreshStrategies() {
     ${intro}
     ${edgeNote}
     ${compareBlock}
+    ${dipBlock(r)}
     <div class="table-plain"><table>
       <tr><th>Топ-10 по подбору</th><th>Подбор</th><th>ROI</th><th>Проверка</th>
         <th>ROI</th><th>низ</th><th>По $${r.flat_stake}</th><th>Келли</th></tr>

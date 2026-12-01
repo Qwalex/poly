@@ -54,6 +54,8 @@ _SPAN_EN = {
 }
 
 _RU: dict[str, str] = {
+    "opening side, at {sec}s if it is still the favorite and at least {cents:.0f}¢ cheaper":
+        "сторона первой цены, на {sec} с, если всё ещё фаворит и дешевле хотя бы на {cents:.0f}¢",
     "5 minutes": "5 минут",
     "15 minutes": "15 минут",
     "1 hour": "1 час",

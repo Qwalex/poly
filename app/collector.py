@@ -23,7 +23,7 @@ try:
 except ImportError:
     winsound = None
 
-from app import context, db, fair, strategies
+from app import context, db, dip_rules, fair, strategies
 from app.advice import DecisionKeeper, advise, threshold
 from app.binance import SYMBOL, fetch_klines
 from app.chainlink import ChainlinkFeed
@@ -154,9 +154,10 @@ class Collector:
         self.edge_level: dict | None = None   # порог уверенности с положительным краем на проверке
         self.prefer_market: bool = False      # живая модель не точнее рынка — базис совета = рынок
         self.context_tables: dict = {}  # context.build_tables: доля Up по тренду и серии
-        if tf.key == strategies.ETH_CONFIRMED_TF:
-            self.watch: dict | None = strategies.confirmed_stub()
-            self.strategy = strategies.confirmed_stub()
+        self._dip_open: dict[int, float] = {}
+        self._dip_mid: dict[int, float] = {}
+        if tf.key in dip_rules.ACTIVE:
+            self.watch: dict | None = dip_rules.watch_stub(tf.key)
         elif tf.key == "1h":
             self.watch = strategies.hour_stub()
         else:
@@ -475,6 +476,13 @@ class Collector:
             return {side: book.get(w[f"{side}_token"]) or {} for side in ("up", "down")} if w else {}
 
         q_cur, q_next = quotes(cur), quotes(nxt)
+        if self.tf.key in dip_rules.ACTIVE and up is not None and 0 < up < 1 and up != 0.5:
+            self._dip_open.setdefault(st, float(up))
+            self._dip_mid[st] = float(up)
+            stale = [k for k in self._dip_open if k < st - 2 * self.tf.window]
+            for key in stale:
+                self._dip_open.pop(key, None)
+                self._dip_mid.pop(key, None)
         ts = int(now)
         bias = self.predictor.up_bias
         forecast_cur["advice"] = self._safe_advice(
@@ -728,12 +736,21 @@ class Collector:
             self._watch_offset[start] = offset
             if start in self._alerted or (self.alert and self.alert["start_ts"] == start):
                 continue
-            sig = strategies.signal(
-                w, forecast, q.get("up", {}).get("ask"), q.get("down", {}).get("ask"), offset,
-                prev_offset=prev, catch_up=strategies.ALERT_CATCH_UP)
+            if w.get("kind") == "dip":
+                entry = int(w["entry"])
+                if not (entry <= offset < entry + strategies.ENTRY_TOLERANCE):
+                    continue
+                sig = dip_rules.live_signal(
+                    self._dip_open.get(start), self._dip_mid.get(start),
+                    q.get("up", {}).get("ask"), q.get("down", {}).get("ask"), float(w["dip"]))
+            else:
+                sig = strategies.signal(
+                    w, forecast, q.get("up", {}).get("ask"), q.get("down", {}).get("ask"), offset,
+                    prev_offset=prev, catch_up=strategies.ALERT_CATCH_UP)
             if not sig:
                 continue
-            played = strategies.played_move(await self._pool_call(self._move_samples, ts), sig["side"])
+            played = None if w.get("kind") == "dip" else strategies.played_move(
+                await self._pool_call(self._move_samples, ts), sig["side"])
             if played:
                 self._alerted.add(start)
                 self.alert_skip = {"at": ts, "start_ts": start, "side": sig["side"], "reason": played}

@@ -19,7 +19,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import context, db, effectiveness, journal, strategies
+from app import context, db, dip_rules, effectiveness, journal, strategies
 from app.backfill import (
     backfill_btc_prices,
     backfill_klines,
@@ -152,6 +152,13 @@ def _strategies_job(tf: Timeframe) -> dict:
                 starts, db.klines_closes(shared, starts[0] - tf.history_pad(), starts[-1]),
                 db.futures_rows(shared, starts[0] - 7200, starts[-1]), tf)
         result = strategies.evaluate(rows, ctx, tf)
+        # Просадка фаворита считается по уже собранным price_ticks и совет не меняет.
+        if tf.window == dip_rules.WINDOW:
+            try:
+                result["dips"] = dip_rules.evaluate(conn, tf.window, dip_rules.ACTIVE.get(tf.key))
+            except Exception as exc:
+                log.warning("просадка фаворита %s: %r", tf.key, exc)
+                result["dips"] = None
         result["frozen"] = strategies.score_frozen(rows)
         if tf.key == "1h":
             result["hour"] = strategies.score_hour(rows, result)
@@ -174,8 +181,8 @@ async def refresh_strategies(tf: Timeframe) -> None:
     collector.calibration_prestart = result.get("calibration_prestart") or {}
     collector.edge_level = result.get("edge_level")
     collector.prefer_market = await asyncio.to_thread(_prefer_market_job, tf)
-    if tf.key == strategies.ETH_CONFIRMED_TF and best and best.get("verified"):
-        collector.watch = {**best, "alert_source": "leader"}
+    if tf.key in dip_rules.ACTIVE:
+        collector.watch = dip_rules.watch_stub(tf.key)
     elif tf.key == "1h":
         collector.watch = result.get("hour") or strategies.hour_stub()
     else:
@@ -925,7 +932,9 @@ def _board_payload() -> dict:
                 tf = HOST.frames[key]
                 watch = None
                 slot = state.get("tfs", {}).get(tf.key)
-                if slot:
+                if tf.key in dip_rules.ACTIVE:
+                    watch = dip_rules.watch_stub(tf.key)
+                elif slot:
                     watch = (slot["collector"].watch or {})
                     watch = strategies.watch_summary(watch) or watch
                 rows.append(_board_row(tf, selection, watch, cfg.get(tf.key), running))
