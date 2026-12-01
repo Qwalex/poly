@@ -190,6 +190,21 @@ def _floor_tick(price: float, tick: float) -> float:
     return round(units * tick, decimals)
 
 
+def _recorded_win(stake: float, price: float) -> float:
+    """Прибыль победы в тех же центах, что пишет журнал. Выше порога она уже 0.00."""
+    if stake <= 0 or not math.isfinite(price) or price <= 0 or price >= 1:
+        return 0.0
+    return money(stake / price - stake)
+
+
+def _max_price_for_cent(stake: float) -> float:
+    """Самая высокая цена, при которой победа на эту сумму ещё хотя бы 1 цент."""
+    if stake <= 0:
+        return 0.0
+    least = 0.005 - 1e-9
+    return stake / (stake + least)
+
+
 def clean_tf_patch(current: dict, patch: dict) -> dict:
     """Проверяет кусок настроек режима вместе с тем, что уже сохранено."""
     out: dict[str, Any] = {}
@@ -414,7 +429,8 @@ class Exchange:
             self.balance = balance
             self.balance_at = time.time()
         tick = book["tick"]
-        limit = _floor_tick(min(ask + slippage, 1 - tick), tick)
+        # Лимит не поднимается туда, где победа в журнале округляется до 0.00.
+        limit = _floor_tick(min(ask + slippage, 1 - tick, _max_price_for_cent(stake)), tick)
         asks = book["asks"]
         best = min((price for price, _size in asks), default=None)
         depth = sum(size * price for price, size in asks if price <= limit + 1e-9)
@@ -632,6 +648,8 @@ def _preview_skip(best, limit, depth, stake, balance, allowance) -> str | None:
         return tr("limit {limit:.2f} is outside (0, 1)", limit=limit)
     if best is None:
         return tr("no ask in the book")
+    if _recorded_win(stake, best) < 0.01:
+        return tr("a win at {price:.3f} is under 1 ¢", price=best)
     if best > limit + 1e-9:
         return tr("book {best:.2f} is worse than limit {limit:.2f}", best=best, limit=limit)
     if depth + 1e-6 < stake:
@@ -753,6 +771,13 @@ class AutoTrader:
         finally:
             conn.close()
 
+    def master_running(self) -> bool:
+        own = self._settings()
+        try:
+            return bool(db.auto_config_map(own)["master"]["running"])
+        finally:
+            own.close()
+
     def snapshot(self) -> dict:
         own = self._settings()
         try:
@@ -851,6 +876,13 @@ class AutoTrader:
                          status="skipped")
             return bet_id
         if row_cfg["mode"] == "paper":
+            ask = float(alert["ask"])
+            if _recorded_win(stake, ask) < 0.01:
+                why = tr("a win at {price:.3f} is under 1 ¢", price=ask)
+                self._finish(bet_id, "skipped", tr("{tf}: bet not placed: {why}, {plan}",
+                                                   tf=tf, why=why, plan=planned(stake, note)),
+                             status="skipped")
+                return bet_id
             self._fill_paper(bet_id, alert, stake, note)
             return bet_id
         await self._buy_live(bet_id, alert, row_cfg, stake, note)

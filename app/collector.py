@@ -154,8 +154,11 @@ class Collector:
         self.edge_level: dict | None = None   # порог уверенности с положительным краем на проверке
         self.prefer_market: bool = False      # живая модель не точнее рынка — базис совета = рынок
         self.context_tables: dict = {}  # context.build_tables: доля Up по тренду и серии
-        if tf.key == "1h":
-            self.watch: dict | None = strategies.hour_stub()
+        if tf.key == strategies.ETH_CONFIRMED_TF:
+            self.watch: dict | None = strategies.confirmed_stub()
+            self.strategy = strategies.confirmed_stub()
+        elif tf.key == "1h":
+            self.watch = strategies.hour_stub()
         else:
             self.watch = strategies.frozen_stub()
         self.alert: dict | None = None  # её сигнал в момент входа
@@ -565,16 +568,20 @@ class Collector:
             self._summarized = {s for s in self._summarized if s >= prev - 12 * self.tf.window}
             ops.append(lambda conn, start=prev: db.refresh_tick_summary(conn, start))
         if cur and elapsed < FORECAST_MAX_ELAPSED and forecast_cur["market"] is not None:
-            ops.append(lambda conn, start=st, elapsed=elapsed, forecast=forecast_cur, snap=snap:
+            ask = db.quote_side_ask(q_cur, forecast_cur.get("system"))
+            ops.append(lambda conn, start=st, elapsed=elapsed, forecast=forecast_cur, snap=snap, ask=ask:
                        db.save_forecast(conn, start, elapsed, forecast["market"],
                                         (forecast["history"] or {}).get("p"), forecast["model"],
-                                        forecast["system"], forecast["fair"], snap))
+                                        forecast["system"], forecast["fair"], snap, ask))
+            self._queue_feature(st, int(now), shared_ops)
         if nxt and remaining <= PRESTART_SECONDS and forecast_next["market"] is not None:
             pre = elapsed - (nxt_start - st)
-            ops.append(lambda conn, start=nxt_start, pre=pre, forecast=forecast_next, snap=snap:
+            ask = db.quote_side_ask(q_next, forecast_next.get("system"))
+            ops.append(lambda conn, start=nxt_start, pre=pre, forecast=forecast_next, snap=snap, ask=ask:
                        db.save_forecast(conn, start, pre, forecast["market"],
                                         (forecast["history"] or {}).get("p"), forecast["model"],
-                                        forecast["system"], forecast["fair"], snap))
+                                        forecast["system"], forecast["fair"], snap, ask))
+            self._queue_feature(nxt_start, int(now), shared_ops)
         model_at = (self.predictor.model or {}).get("trained_at")
         ts = int(now)
         if cur and up is not None:
@@ -585,6 +592,14 @@ class Collector:
                        forecast=forecast_next, at=model_at:
                        db.insert_signal_tick(conn, start, ts, up, down, quotes, forecast, at))
         self._submit(shared_ops, ops)
+
+    def _queue_feature(self, start: int, as_of: int, shared_ops: list) -> None:
+        """Снимок на момент прогноза. Уже записанное имя не затирается, новое имя ещё может добавиться."""
+
+        def snap(conn, start=start, as_of=as_of):
+            db.snapshot_window_features(conn, start, as_of)
+
+        shared_ops.append(snap)
 
     def _submit(self, shared_ops: list, ops: list) -> None:
         def run(conn, fns):

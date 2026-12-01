@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title data-i18n="Summary">Summary</title>
-  <link rel="stylesheet" href="/static/style.css?v=11">
+  <link rel="stylesheet" href="/static/style.css?v=16">
 </head>
 <body class="overview">
 <header>
@@ -22,6 +22,12 @@
       <h2 data-i18n="Auto-bets">Auto-bets</h2>
       <span class="muted small" data-i18n="enabled markets">enabled markets</span>
     </div>
+    <div class="auto-all">
+      <button type="button" id="auto-all-start" data-i18n="Start all">Start all</button>
+      <button type="button" id="auto-all-stop" class="auto-stop" data-i18n="Stop all">Stop all</button>
+      <span id="auto-all-note" class="muted small"></span>
+    </div>
+    <div id="auto-modes" class="auto-modes"></div>
     <div id="auto-books" class="auto-books"></div>
   </article>
 
@@ -33,7 +39,9 @@
             <th class="words" data-i18n="Ticker">Ticker</th>
             <th class="words" data-i18n="Interval">Interval</th>
             <th class="words" data-i18n="Auto-bets">Auto-bets</th>
-            <th><button type="button" id="sort-accuracy" data-i18n="Accuracy" data-i18n-title="Sort by system accuracy" title="Sort by system accuracy">Accuracy</button></th>
+            <th data-i18n="Accuracy">Accuracy</th>
+            <th><button type="button" id="sort-return" data-i18n="Past return" data-i18n-title="Sort by past return" title="Sort by past return">Past return</button></th>
+            <th data-i18n="Live result" data-i18n-title="Closed live fills of this market" title="Closed live fills of this market">Live result</th>
             <th data-i18n="Confidence">Confidence</th>
             <th data-i18n="Confident">Confident</th>
             <th class="words" data-i18n="Status">Status</th>
@@ -47,8 +55,82 @@
       </table>
     </div>
   </article>
+
+  <article class="card" id="indicator-card">
+    <div class="card-head">
+      <h2 data-i18n="Indicators">Indicators</h2>
+      <span class="muted small" data-i18n="not an order rule">not an order rule</span>
+    </div>
+    <div class="trend-controls">
+      <label class="trend-market">
+        <span data-i18n="Market">Market</span>
+        <select id="indicator-market"></select>
+      </label>
+    </div>
+    <p class="muted small" data-i18n="Indicator readings are bound to the forecast time. A passing check still does not place an order. Each market is its own sample.">Indicator readings are bound to the forecast time. A passing check still does not place an order. Each market is its own sample.</p>
+    <div class="table-plain board-scroll">
+      <table class="board">
+        <thead>
+          <tr>
+            <th class="words" data-i18n="Indicator">Indicator</th>
+            <th data-i18n="Coverage">Coverage</th>
+            <th data-i18n="Fit">Fit</th>
+            <th data-i18n="Test set">Test set</th>
+            <th data-i18n="Without filter">Without filter</th>
+            <th class="words" data-i18n="Status">Status</th>
+          </tr>
+        </thead>
+        <tbody id="indicator-body"></tbody>
+      </table>
+    </div>
+    <h3 data-i18n="When to bet">When to bet</h3>
+    <p id="gate-rule" class="muted small"></p>
+    <p class="muted small" data-i18n="The side stays the one the alert rule already chose. The reading only decides whether to take that bet or skip it. A passing check still does not place an order.">The side stays the one the alert rule already chose. The reading only decides whether to take that bet or skip it. A passing check still does not place an order.</p>
+    <div class="table-plain board-scroll">
+      <table class="board">
+        <thead>
+          <tr>
+            <th class="words" data-i18n="Indicator">Indicator</th>
+            <th data-i18n="Coverage">Coverage</th>
+            <th data-i18n="Fit">Fit</th>
+            <th data-i18n="Taken">Taken</th>
+            <th data-i18n="All bets">All bets</th>
+            <th data-i18n="Skipped">Skipped</th>
+            <th class="words" data-i18n="Status">Status</th>
+          </tr>
+        </thead>
+        <tbody id="gate-body"></tbody>
+      </table>
+    </div>
+  </article>
+
+  <article class="card" id="alert-trend-card">
+    <div class="card-head">
+      <h2 data-i18n="Alert trend">Alert trend</h2>
+      <span class="muted small" data-i18n="settled alerts, $1 each">settled alerts, $1 each</span>
+    </div>
+    <div class="trend-controls">
+      <div class="trend-buckets" id="alert-trend-buckets"></div>
+      <label class="trend-market">
+        <span data-i18n="Market">Market</span>
+        <select id="alert-trend-market"></select>
+      </label>
+    </div>
+    <p id="alert-trend-note" class="muted small" data-i18n="Each line is one market. Adding the lines together is not one sample.">Each line is one market. Adding the lines together is not one sample.</p>
+    <div class="chart-box"><canvas id="alert-trend-chart" data-i18n-aria="Alert trend" aria-label="Alert trend"></canvas></div>
+  </article>
+
+  <article class="card" id="forecast-card">
+    <div class="card-head">
+      <h2 data-i18n="Alert history">Alert history</h2>
+      <span class="muted small" data-i18n="all markets, newest first">all markets, newest first</span>
+    </div>
+    <div id="forecast-streaks" class="forecast-streaks"></div>
+    <div id="forecast-list"></div>
+  </article>
 </main>
-<script src="/static/i18n.js?v=3"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<script src="/static/i18n.js?v=13"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const pct = (v, d = 0) => (v == null || Number.isNaN(Number(v)) ? "—" : `${(v * 100).toFixed(d)}%`);
@@ -94,15 +176,75 @@ function autoState(auto) {
 }
 
 let boardData = null;
-let accuracyDesc = true;
+let returnDesc = true;
 
-function accuracyValue(row) {
-  const value = row.accuracy && row.accuracy.accuracy;
+function returnCell(acc) {
+  if (!acc || acc.roi == null) return "—";
+  const thin = (acc.priced || 0) < 30;
+  const roi = thin ? `<span class="muted">${roiText(acc.roi)}</span>` : roiHtml(acc.roi);
+  return `${roi}<br><span class="muted">${moneySigned(acc.pnl)}</span>`;
+}
+
+function liveCell(book) {
+  if (!book || !book.n) return "—";
+  const wins = book.wins || 0;
+  const losses = book.losses != null ? book.losses : book.n - wins;
+  return `${moneySigned(book.pnl)}<br><span class="muted">${book.n} · ${wins}/${losses}</span>`;
+}
+
+function returnValue(row) {
+  const value = row.accuracy && row.accuracy.roi;
   return value == null || Number.isNaN(Number(value)) ? null : Number(value);
 }
 
 function bookRows(rows, assets) {
   return rows.filter((row) => assets ? row.asset !== "BTC" : row.asset === "BTC");
+}
+
+let autoBusy = false;
+
+function masterFlags(rows) {
+  const flags = rows.map((row) => Boolean(row.auto && row.auto.running));
+  return {any: flags.some(Boolean), all: flags.length > 0 && flags.every(Boolean)};
+}
+
+function renderMaster(rows) {
+  const flags = masterFlags(rows);
+  const note = $("auto-all-note");
+  const start = $("auto-all-start");
+  const stop = $("auto-all-stop");
+  if (start) start.disabled = autoBusy || flags.all;
+  if (stop) stop.disabled = autoBusy || !flags.any;
+  if (!note) return;
+  if (!flags.any) note.textContent = tr("master start is off");
+  else if (!flags.all) note.textContent = tr("starts differ — Stop all turns every coin off, Start all turns every coin on");
+  else note.textContent = tr("master start is on");
+}
+
+function renderModes(rows) {
+  const root = $("auto-modes");
+  if (!root) return;
+  const groups = [];
+  const by = new Map();
+  rows.forEach((row) => {
+    if (!by.has(row.asset)) {
+      by.set(row.asset, []);
+      groups.push(row.asset);
+    }
+    by.get(row.asset).push(row);
+  });
+  root.innerHTML = groups.map((asset) => {
+    const cells = by.get(asset).map((row) => {
+      const auto = autoState(row.auto);
+      const enabled = row.auto && row.auto.enabled;
+      return `<label class="mode-toggle ${esc(auto.state)}">
+        <input type="checkbox" data-tf="${esc(row.key)}" ${enabled ? "checked" : ""} ${autoBusy ? "disabled" : ""}>
+        <span>${esc(row.frame_label || row.frame)}</span>
+        <small>${esc(auto.text)}</small>
+      </label>`;
+    }).join("");
+    return `<section class="mode-group"><b>${esc(asset)}</b><div class="mode-toggles">${cells}</div></section>`;
+  }).join("");
 }
 
 function renderBooks(rows) {
@@ -128,21 +270,25 @@ function renderBooks(rows) {
 }
 
 function render(data) {
+  autoBusy = false;
   const note = $("board-note");
   const stamp = new Date().toLocaleTimeString(LOCALE, {hour: "2-digit", minute: "2-digit"});
   note.textContent = data.assets_note || tr("updated {time}", {time: stamp});
-  const rows = (data.rows || []).slice().sort((a, b) => {
-    const left = accuracyValue(a);
-    const right = accuracyValue(b);
+  const rows = data.rows || [];
+  const sorted = rows.slice().sort((a, b) => {
+    const left = returnValue(a);
+    const right = returnValue(b);
     if (left == null && right == null) return 0;
     if (left == null) return 1;
     if (right == null) return -1;
-    return accuracyDesc ? right - left : left - right;
+    return returnDesc ? right - left : left - right;
   });
+  renderMaster(rows);
+  renderModes(rows);
   renderBooks(rows);
-  const sortButton = $("sort-accuracy");
-  if (sortButton) sortButton.textContent = accuracyDesc ? tr("Accuracy ↓") : tr("Accuracy ↑");
-  $("board-body").innerHTML = rows.map((row) => {
+  const sortButton = $("sort-return");
+  if (sortButton) sortButton.textContent = returnDesc ? tr("Past return ↓") : tr("Past return ↑");
+  $("board-body").innerHTML = sorted.map((row) => {
     const acc = row.accuracy || {};
     const leader = row.leader || {};
     const watch = row.watch || {};
@@ -157,6 +303,8 @@ function render(data) {
       <td class="words"><a href="${esc(href)}">${esc(row.frame_label || row.frame)}</a></td>
       <td class="words"><span class="pill ${esc(auto.state)}">${esc(auto.text)}</span></td>
       <td><span class="acc-num ${accCls}">${pct(acc.accuracy, 1)}</span><br><span class="muted">${n}</span></td>
+      <td>${returnCell(acc)}</td>
+      <td>${liveCell(row.live)}</td>
       <td>${pct(acc.confidence)}</td>
       <td>${pct(acc.confident_share)}</td>
       <td class="words"><span class="pill ${esc(mark.cls)}">${esc(mark.text)}</span></td>
@@ -165,7 +313,385 @@ function render(data) {
       <td class="words rule">${esc(leader.label || tr("none"))}</td>
       <td class="words rule">${esc(watch.label || "—")}</td>
     </tr>`;
-  }).join("") || `<tr><td class="words" colspan="11">${tr("no data")}</td></tr>`;
+  }).join("") || `<tr><td class="words" colspan="13">${tr("no data")}</td></tr>`;
+}
+
+async function postAuto(body) {
+  autoBusy = true;
+  renderMaster((boardData && boardData.rows) || []);
+  const response = await fetch("/api/autotrade", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    let detail = "";
+    try { detail = (await response.json()).detail || ""; } catch { /* тело не json */ }
+    throw new Error(detail || String(response.status));
+  }
+  return response.json();
+}
+
+async function setAllRunning(running) {
+  if (autoBusy) return;
+  const rows = (boardData && boardData.rows) || [];
+  if (running) {
+    const live = rows.filter((row) => row.auto && row.auto.enabled && row.auto.mode === "live")
+      .map((row) => `${row.asset} ${row.frame_label || row.frame}`);
+    const list = live.length ? live.join(", ") : tr("no enabled markets");
+    if (live.length && !window.confirm(tr("Start auto-bets? Live markets: {list}. They will buy on Polymarket.", {list}))) return;
+  }
+  try {
+    await postAuto({running, everywhere: true});
+    await load();
+  } catch (e) {
+    autoBusy = false;
+    $("auto-all-note").textContent = e.message || String(e);
+  }
+}
+
+async function toggleMode(input) {
+  const tf = input.getAttribute("data-tf");
+  try {
+    await postAuto({tf, enabled: input.checked});
+    await load();
+  } catch (e) {
+    autoBusy = false;
+    input.checked = !input.checked;
+    $("auto-all-note").textContent = e.message || String(e);
+  }
+}
+
+const FORECAST_LIMIT = 150;
+const RSI_SCALES = {
+  "5m": [["1м", "rsi_1m", "ema_gap_1m"], ["5м", "rsi_5m", "ema_gap_5m"], ["15м", "rsi_15m", "ema_gap_15m"]],
+  "15m": [["1м", "rsi_1m", "ema_gap_1m"], ["5м", "rsi_5m", "ema_gap_5m"], ["15м", "rsi_15m", "ema_gap_15m"]],
+  "1h": [["1ч", "rsi_1h", "ema_gap_1h"], ["4ч", "rsi_4h", "ema_gap_4h"], ["1д", "rsi_1d", "ema_gap_1d"]],
+  "4h": [["4ч", "rsi_4h", "ema_gap_4h"], ["1д", "rsi_1d", "ema_gap_1d"]],
+  "1d": [["1д", "rsi_1d", "ema_gap_1d"]],
+};
+const TREND_SCALES = {
+  "5m": [["15 мин", "trend_15m"], ["1 ч", "trend_1h"], ["4 ч", "trend_4h"], ["24 ч", "trend_24h"]],
+  "15m": [["15 мин", "trend_15m"], ["1 ч", "trend_1h"], ["4 ч", "trend_4h"], ["24 ч", "trend_24h"]],
+  "1h": [["4 ч", "trend_4h"], ["24 ч", "trend_24h"], ["3 д", "trend_3d"]],
+  "4h": [["24 ч", "trend_24h"], ["3 д", "trend_3d"]],
+  "1d": [["1 д", "trend_1d"], ["3 д", "trend_3d"], ["7 д", "trend_7d"]],
+};
+const frameOfKey = (tf) => {
+  const i = String(tf || "").lastIndexOf("-");
+  return i === -1 ? tf : tf.slice(i + 1);
+};
+const clock = (ts, withDate) => new Date(ts * 1000).toLocaleString(LOCALE, withDate
+  ? {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"}
+  : {hour: "2-digit", minute: "2-digit"});
+const roiText = (v) => (v == null || Number.isNaN(Number(v)) ? "—" : `${v >= 0 ? "+" : ""}${(v * 100).toFixed(1)}%`);
+
+function modeLabel(tf) {
+  const row = (boardData && boardData.rows || []).find((item) => item.key === tf);
+  if (row) return `${row.asset} ${row.frame_label || row.frame}`;
+  return tf;
+}
+
+function modeHref(tf) {
+  if (!tf || !String(tf).includes("-")) return `/#${tf || "5m"}`;
+  const [asset, frame] = String(tf).split("-");
+  return `/#${asset}/${frame}`;
+}
+
+function forecastIndicators(row, tf) {
+  const mark = (p) => p == null ? "" : p > 0.5 ? ' <span class="up">▲</span>' : p < 0.5 ? ' <span class="down">▼</span>' : "";
+  const prob = (name, p) => `${name} ${pct(p)}${mark(p)}`;
+  const signed = (v) => `${v >= 0 ? "+" : ""}${(v * 100).toFixed(2)}%`;
+  const trend = (name, v) => {
+    if (v == null) return `${name} —`;
+    const cls = v > 0 ? "up" : v < 0 ? "down" : "";
+    const arrowMark = v > 0 ? "▲ " : v < 0 ? "▼ " : "";
+    return `${name} <span class="${cls}">${arrowMark}${signed(v)}</span>`;
+  };
+  const probs = [
+    prob(tr("market"), row.p_market), prob(tr("history"), row.p_history), prob(tr("model"), row.p_model),
+    prob(tr("system"), row.p_system), prob("Chainlink", row.p_fair),
+  ].join(" · ");
+  const frame = frameOfKey(tf);
+  const trends = (TREND_SCALES[frame] || TREND_SCALES["5m"]).map(([name, key]) => trend(spanLabel(name), row[key])).join(" · ");
+  const scales = RSI_SCALES[frame] || RSI_SCALES["5m"];
+  const bars = scales.every(([, rsiKey]) => row[rsiKey] == null) ? "" : scales.map(([name, rsiKey, emaKey]) => {
+    const rsi = row[rsiKey] == null ? `${spanLabel(name)} —` : `${spanLabel(name)} ${Number(row[rsiKey]).toFixed(0)}`;
+    const ema = row[emaKey] == null ? "" : ` ${signed(row[emaKey])}`;
+    return rsi + ema;
+  }).join(" · ");
+  return `${probs}<br>${tr("trend")} ${trends}${bars ? `<br>${bars}` : ""}`;
+}
+
+function renderForecasts(data) {
+  const el = $("forecast-list");
+  if (!el) return;
+  const rows = data.rows || [];
+  const total = data.total || {};
+  const settled = total.settled || 0;
+  const wins = total.wins || 0;
+  const hit = settled
+    ? `${wins}/${settled} (${pct(wins / settled, 0)}), ROI ${roiText(total.avg_ret)}`
+    : tr("waiting");
+  const shown = total.n > rows.length
+    ? tr("showing the latest {shown} of {total}", {shown: rows.length, total: total.n})
+    : "";
+  if (!rows.length) {
+    el.innerHTML = `<p class="muted">${tr("no data")}</p>`;
+    return;
+  }
+  const saved = el.querySelector(".alert-list");
+  const top = saved ? saved.scrollTop : 0;
+  const cards = rows.map((row) => {
+    const up = row.side === "up";
+    const side = up ? '<b class="up">UP</b>' : '<b class="down">DOWN</b>';
+    const mark = row.won == null ? `<span class="muted">${tr("waiting")}</span>`
+      : row.won ? `<span class="up">${tr("hit the outcome")}</span>` : `<span class="down">${tr("missed the outcome")}</span>`;
+    const outcome = row.outcome == null ? tr("outcome —")
+      : row.outcome === "up" ? `${tr("outcome")} <span class="up">Up</span>` : `${tr("outcome")} <span class="down">Down</span>`;
+    const ret = row.ret != null ? roiText(row.ret) : "—";
+    const retClass = row.won == null ? "muted" : row.won ? "up" : "down";
+    const check = row.verified ? tr("confirmed") : tr("on test");
+    const hitClass = row.won == null ? "" : row.won ? " hit" : " miss";
+    return `<article class="alert-card ${up ? "side-up" : "side-down"}${hitClass}">
+      <div class="alert-card-top"><a href="${esc(modeHref(row.tf))}">${esc(modeLabel(row.tf))}</a>${side}${mark}<span class="muted">${esc(clock(row.at, true))}</span><span class="muted">${tr("window")} ${esc(clock(row.start_ts, false))}</span><span class="${retClass}">${ret}</span></div>
+      <div class="alert-card-meta">${tr("price")} ${Number(row.ask).toFixed(2)} · ${tr("probability")} ${pct(row.p)} · ${outcome} · ${check}</div>
+      <div class="alert-card-indicators">${forecastIndicators(row, row.tf)}</div>
+      <div class="alert-card-rule">${esc(row.label || tr("strategy not saved"))}</div>
+    </article>`;
+  }).join("");
+  el.innerHTML = `<p class="muted small">${esc(hit)}${shown ? ` · ${esc(shown)}` : ""}</p>
+    <div class="alert-list forecast-list">${cards}</div>`;
+  const list = el.querySelector(".alert-list");
+  if (list) list.scrollTop = top;
+}
+
+const TREND_BUCKETS = [
+  ["minute", "Minutes"],
+  ["hour", "Hours"],
+  ["day", "Days"],
+  ["week", "Weeks"],
+  ["month", "Months"],
+];
+const TREND_COLORS = ["#60a5fa", "#22c55e", "#e3b341", "#a78bfa", "#f472b6", "#2dd4bf", "#fb923c", "#facc15", "#38bdf8", "#fb7185", "#c084fc", "#94a3b8"];
+let trendRows = [];
+let trendBucket = "day";
+let trendMarket = "all";
+let trendChart = null;
+
+function bucketStart(ts, unit) {
+  const date = new Date(ts * 1000);
+  if (unit === "minute") date.setSeconds(0, 0);
+  else if (unit === "hour") date.setMinutes(0, 0, 0);
+  else if (unit === "day") date.setHours(0, 0, 0, 0);
+  else if (unit === "week") {
+    date.setHours(0, 0, 0, 0);
+    date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
+  } else {
+    date.setDate(1);
+    date.setHours(0, 0, 0, 0);
+  }
+  return date.getTime();
+}
+
+function formatBucket(ms, unit) {
+  const date = new Date(ms);
+  if (unit === "minute") return date.toLocaleString(LOCALE, {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"});
+  if (unit === "hour") return date.toLocaleString(LOCALE, {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"});
+  if (unit === "month") return date.toLocaleString(LOCALE, {month: "short", year: "numeric"});
+  return date.toLocaleDateString(LOCALE, {day: "2-digit", month: "2-digit", year: "numeric"});
+}
+
+function moneySigned(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "—";
+  return `${number >= 0 ? "+" : ""}$${number.toFixed(2)}`;
+}
+
+function trendSeries(rows) {
+  const sorted = rows.filter((row) => row.ret != null && Number.isFinite(Number(row.ret)))
+    .slice().sort((a, b) => a.at - b.at);
+  const buckets = new Map();
+  let running = 0;
+  sorted.forEach((row) => {
+    const key = bucketStart(row.at, trendBucket);
+    let cell = buckets.get(key);
+    if (!cell) {
+      cell = {x: key, n: 0, wins: 0, pnl: 0, y: 0};
+      buckets.set(key, cell);
+    }
+    const ret = Number(row.ret);
+    cell.n += 1;
+    cell.wins += row.won ? 1 : 0;
+    cell.pnl += ret;
+    running += ret;
+    cell.y = running;
+  });
+  return [...buckets.values()].sort((a, b) => a.x - b.x);
+}
+
+function renderTrendControls() {
+  const buckets = $("alert-trend-buckets");
+  if (buckets && !buckets.childElementCount) {
+    buckets.innerHTML = TREND_BUCKETS.map(([unit, label]) =>
+      `<button type="button" data-bucket="${unit}" class="${unit === trendBucket ? "active" : ""}">${esc(tr(label))}</button>`).join("");
+  }
+  buckets?.querySelectorAll("button").forEach((button) => {
+    button.classList.toggle("active", button.dataset.bucket === trendBucket);
+  });
+  const select = $("alert-trend-market");
+  if (!select) return;
+  const markets = [...new Set(trendRows.map((row) => row.tf))].sort();
+  const key = markets.join("|");
+  if (select.dataset.markets !== key) {
+    const previous = trendMarket;
+    select.dataset.markets = key;
+    select.innerHTML = [`<option value="all">${esc(tr("All markets"))}</option>`]
+      .concat(markets.map((tf) => `<option value="${esc(tf)}">${esc(modeLabel(tf))}</option>`)).join("");
+    trendMarket = markets.includes(previous) || previous === "all" ? previous : "all";
+    select.value = trendMarket;
+  }
+}
+
+function drawTrend() {
+  renderTrendControls();
+  const canvas = $("alert-trend-chart");
+  const note = $("alert-trend-note");
+  if (!canvas || typeof Chart === "undefined") {
+    if (note) note.textContent = tr("the summary did not load");
+    return;
+  }
+  const chosen = trendMarket === "all" ? [...new Set(trendRows.map((row) => row.tf))].sort() : [trendMarket];
+  const datasets = chosen.map((tf, index) => {
+    const data = trendSeries(trendRows.filter((row) => row.tf === tf));
+    const color = TREND_COLORS[index % TREND_COLORS.length];
+    return {
+      label: modeLabel(tf),
+      data,
+      borderColor: color,
+      backgroundColor: color,
+      pointRadius: data.length > 80 ? 0 : 2,
+      borderWidth: 1.5,
+      tension: 0,
+    };
+  }).filter((dataset) => dataset.data.length);
+  const stamps = datasets.flatMap((dataset) => dataset.data.map((point) => point.x));
+  if (stamps.length) {
+    datasets.push({
+      label: "0",
+      data: [
+        {x: Math.min(...stamps), y: 0, n: 0, wins: 0, pnl: 0},
+        {x: Math.max(...stamps), y: 0, n: 0, wins: 0, pnl: 0},
+      ],
+      borderColor: "#8b93a3",
+      borderDash: [4, 4],
+      pointRadius: 0,
+      borderWidth: 1,
+    });
+  }
+  if (!datasets.some((dataset) => dataset.label !== "0")) {
+    if (trendChart) { trendChart.destroy(); trendChart = null; }
+    if (note) note.textContent = tr("no settled alerts");
+    return;
+  }
+  if (note) note.textContent = tr("Each line is one market. Adding the lines together is not one sample.");
+  const config = {
+    type: "line",
+    data: {datasets},
+    options: {
+      animation: false,
+      maintainAspectRatio: false,
+      parsing: false,
+      interaction: {mode: "nearest", intersect: false},
+      scales: {
+        x: {
+          type: "linear",
+          ticks: {
+            maxTicksLimit: 8,
+            callback: (value) => formatBucket(value, trendBucket),
+          },
+        },
+        y: {
+          title: {display: true, text: "$"},
+          ticks: {callback: (value) => moneySigned(value)},
+        },
+      },
+      plugins: {
+        legend: {
+          display: datasets.some((dataset) => dataset.label !== "0" && datasets.filter((item) => item.label !== "0").length > 1),
+          labels: {filter: (item) => item.text !== "0"},
+        },
+        tooltip: {
+          filter: (item) => item.dataset.label !== "0",
+          callbacks: {
+            title: (items) => items.length ? formatBucket(items[0].parsed.x, trendBucket) : "",
+            label: (ctx) => tr("{label}: running {cum}, this bucket {pnl} on {n} ({wins} hits)", {
+              label: ctx.dataset.label,
+              cum: moneySigned(ctx.raw.y),
+              pnl: moneySigned(ctx.raw.pnl),
+              n: ctx.raw.n,
+              wins: ctx.raw.wins,
+            }),
+          },
+        },
+      },
+    },
+  };
+  if (trendChart) trendChart.destroy();
+  trendChart = new Chart(canvas, config);
+}
+
+async function loadTrend() {
+  try {
+    const response = await fetch("/api/alerts/trend?tf=all", {cache: "no-store"});
+    if (!response.ok) throw new Error(String(response.status));
+    const data = await response.json();
+    trendRows = data.rows || [];
+    drawTrend();
+  } catch (e) {
+    const note = $("alert-trend-note");
+    if (note) note.textContent = tr("the summary did not load");
+  }
+}
+
+function renderStreaks(data) {
+  const el = $("forecast-streaks");
+  if (!el) return;
+  const line = (kind, label) => {
+    const block = (data && data[kind]) || {};
+    if (!block.n) return "";
+    const where = (block.rows || []).map((row) =>
+      `${modeLabel(row.tf)} ${clock(row.from, true)}–${clock(row.to, true)}`).join("; ");
+    const cls = kind === "wins" ? "up" : "down";
+    return `<span class="${cls}"><b>${esc(tr(label, {n: block.n}))}</b> ${esc(where)}</span>`;
+  };
+  const wins = line("wins", "Win streak {n}");
+  const losses = line("losses", "Loss streak {n}");
+  el.innerHTML = (wins || losses)
+    ? `${wins}${losses}<span class="muted small">${esc(tr("longest run of settled alerts in one market; windows without an alert do not break it"))}</span>`
+    : `<span class="muted">${esc(tr("no alert streaks yet"))}</span>`;
+}
+
+async function loadStreaks() {
+  try {
+    const response = await fetch("/api/alerts/streaks", {cache: "no-store"});
+    if (!response.ok) throw new Error(String(response.status));
+    renderStreaks(await response.json());
+  } catch (e) {
+    const el = $("forecast-streaks");
+    if (el) el.innerHTML = `<span class="muted">${esc(tr("the summary did not load"))}</span>`;
+  }
+}
+
+async function loadForecasts() {
+  try {
+    const response = await fetch(`/api/alerts/history?tf=all&limit=${FORECAST_LIMIT}`, {cache: "no-store"});
+    if (!response.ok) throw new Error(String(response.status));
+    renderForecasts(await response.json());
+  } catch (e) {
+    const el = $("forecast-list");
+    if (el) el.innerHTML = `<p class="muted">${tr("the summary did not load")}</p>`;
+  }
 }
 
 async function load() {
@@ -175,15 +701,128 @@ async function load() {
     boardData = await response.json();
     render(boardData);
   } catch (e) {
+    autoBusy = false;
     $("board-note").textContent = tr("the summary did not load");
   }
 }
-$("sort-accuracy").onclick = () => {
-  accuracyDesc = !accuracyDesc;
+$("auto-all-start").onclick = () => setAllRunning(true);
+$("auto-all-stop").onclick = () => setAllRunning(false);
+$("auto-modes").addEventListener("change", (event) => {
+  const input = event.target;
+  if (input && input.matches && input.matches("input[data-tf]")) toggleMode(input);
+});
+$("sort-return").onclick = () => {
+  returnDesc = !returnDesc;
   if (boardData) render(boardData);
 };
-load();
-setInterval(load, 60000);
+$("alert-trend-buckets").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-bucket]");
+  if (!button) return;
+  trendBucket = button.dataset.bucket;
+  drawTrend();
+});
+$("alert-trend-market").addEventListener("change", (event) => {
+  trendMarket = event.target.value || "all";
+  drawTrend();
+});
+$("indicator-market").addEventListener("change", (event) => {
+  indicatorMarket = event.target.value || "";
+  renderIndicators();
+});
+let indicatorRows = [];
+let indicatorMarket = "";
+
+function indicatorStatus(item) {
+  if (item.passed) return {text: tr("check passed, orders unchanged"), cls: "wait"};
+  return {text: tr("not confirmed"), cls: "muted"};
+}
+
+function renderIndicators() {
+  const body = $("indicator-body");
+  const select = $("indicator-market");
+  if (!body || !select) return;
+  const keys = indicatorRows.map((row) => row.key);
+  if (select.dataset.markets !== keys.join(",")) {
+    select.dataset.markets = keys.join(",");
+    select.innerHTML = indicatorRows.map((row) =>
+      `<option value="${esc(row.key)}">${esc(row.asset)} ${esc(row.frame_label || row.frame)}</option>`
+    ).join("");
+  }
+  if (!indicatorMarket || !keys.includes(indicatorMarket)) {
+    indicatorMarket = keys.includes("5m") ? "5m" : (keys[0] || "");
+  }
+  select.value = indicatorMarket;
+  const row = indicatorRows.find((item) => item.key === indicatorMarket);
+  const items = (row && row.indicators) || [];
+  body.innerHTML = items.map((item) => {
+    const mark = indicatorStatus(item);
+    const side = item.high_is_up == null ? "" : `<br><span class="muted">${item.high_is_up ? tr("above the cut agrees with Up") : tr("below the cut agrees with Up")}</span>`;
+    const thin = (count) => !count || count < 30;
+    const cell = (stats) => {
+      const html = half(stats && stats.n, stats && stats.roi, stats && stats.roi_lo);
+      return thin(stats && stats.n) ? `<span class="muted">${html}</span>` : html;
+    };
+    return `<tr>
+      <td class="words">${esc(tr(item.label || item.name))}${side}</td>
+      <td>${item.covered || 0}/${item.forecasts || 0}</td>
+      <td>${cell(item.fit)}</td>
+      <td>${cell(item.test)}</td>
+      <td>${cell(item.base_test)}</td>
+      <td class="words"><span class="pill ${esc(mark.cls)}">${esc(mark.text)}</span></td>
+    </tr>`;
+  }).join("") || `<tr><td class="words" colspan="6">${tr("no indicator points yet")}</td></tr>`;
+  const gateBody = $("gate-body");
+  const gateNote = $("gate-rule");
+  if (gateNote) gateNote.textContent = row && row.gate_rule ? row.gate_rule : "";
+  if (!gateBody) return;
+  const gates = (row && row.gates) || [];
+  const keepText = {
+    high: "keep when above the cut",
+    low: "keep when below the cut",
+    weekend: "keep weekends",
+    weekday: "keep weekdays",
+  };
+  gateBody.innerHTML = gates.map((item) => {
+    const mark = indicatorStatus(item);
+    const note = keepText[item.keep] ? `<br><span class="muted">${esc(tr(keepText[item.keep]))}</span>` : "";
+    const thin = (count) => !count || count < 30;
+    const cell = (stats) => {
+      const html = half(stats && stats.n, stats && stats.roi, stats && stats.roi_lo);
+      return thin(stats && stats.n) ? `<span class="muted">${html}</span>` : html;
+    };
+    return `<tr>
+      <td class="words">${esc(tr(item.label || item.name))}${note}</td>
+      <td>${item.covered || 0}/${item.bets || 0}</td>
+      <td>${cell(item.fit)}</td>
+      <td>${cell(item.test)}</td>
+      <td>${cell(item.base_test)}</td>
+      <td>${cell(item.skipped_test)}</td>
+      <td class="words"><span class="pill ${esc(mark.cls)}">${esc(mark.text)}</span></td>
+    </tr>`;
+  }).join("") || `<tr><td class="words" colspan="7">${tr("no gate readings yet")}</td></tr>`;
+}
+
+async function loadIndicators() {
+  try {
+    const response = await fetch("/api/indicators");
+    if (!response.ok) throw new Error(String(response.status));
+    const data = await response.json();
+    indicatorRows = data.rows || [];
+    renderIndicators();
+  } catch {
+    renderIndicators();
+  }
+}
+
+async function refreshPage() {
+  await load();
+  await loadForecasts();
+  await loadStreaks();
+  await loadTrend();
+  await loadIndicators();
+}
+refreshPage();
+setInterval(refreshPage, 60000);
 </script>
 </body>
 </html>

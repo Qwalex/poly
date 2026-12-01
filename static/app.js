@@ -65,14 +65,33 @@ const alertSeen = (() => {
   try { return new Set(JSON.parse(localStorage.getItem("alertSeen") || "[]")); }
   catch { return new Set(); }
 })();
-const DEFAULT_ALERT_TF = { "5m": true, "15m": true, "1h": true, "4h": true, "1d": true };
-let alertTf = (() => {
-  try { return { ...DEFAULT_ALERT_TF, ...JSON.parse(localStorage.getItem("alertTf") || "{}") }; }
-  catch { return { ...DEFAULT_ALERT_TF }; }
-})();
+const DEFAULT_ALERT_TF = { "5m": false, "15m": false, "1h": false, "4h": false, "1d": false };
+// Раньше все режимы писались как «вкл», а отсутствующий ключ тоже считался включённым.
+// Из-за этого новый тикер и каждая перечитка хранилища сами включали баннер.
+const ALERT_PREFS_REV = "2";
+
+function loadAlertTf() {
+  try {
+    if (localStorage.getItem("alertPrefsRev") !== ALERT_PREFS_REV) {
+      localStorage.removeItem("alertTf");
+      localStorage.setItem("alertPrefsRev", ALERT_PREFS_REV);
+      return { ...DEFAULT_ALERT_TF };
+    }
+    const saved = JSON.parse(localStorage.getItem("alertTf") || "{}");
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return { ...DEFAULT_ALERT_TF };
+    const out = { ...DEFAULT_ALERT_TF };
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === true || value === false) out[key] = value;
+    }
+    return out;
+  } catch {
+    return { ...DEFAULT_ALERT_TF };
+  }
+}
+
+let alertTf = loadAlertTf();
 let watchByTf = {};
-// По умолчанию включено: стратегия ещё на проверке, иначе звука не будет неделями.
-let alertUnverified = localStorage.getItem("alertUnverified") !== "0";
+let alertUnverified = localStorage.getItem("alertUnverified") === "1";
 
 const $ = (id) => document.getElementById(id);
 const pct = (p, digits = 1) => (p == null ? "—" : `${(p * 100).toFixed(digits)}%`);
@@ -1172,16 +1191,13 @@ function saveAlertTf() {
 }
 
 function reloadAlertTf() {
-  try {
-    const saved = JSON.parse(localStorage.getItem("alertTf") || "{}");
-    if (saved && typeof saved === "object") alertTf = { ...DEFAULT_ALERT_TF, ...saved };
-  } catch { /* в памяти остаётся последнее удачное значение */ }
+  alertTf = loadAlertTf();
 }
 
 function alertEnabled(tf) {
   const frame = frameOf(tf);
   if (!TF_LABELS[frame] || assetOf(tf) !== currentAsset) return false;
-  return alertTf[tf] !== false;
+  return alertTf[tf] === true;
 }
 
 function renderAlertTfToggles() {
@@ -1692,7 +1708,8 @@ function signedUsd(value) {
 async function autoJSON(url, options) {
   const opts = {cache: "no-store", ...options};
   if (typeof AbortSignal !== "undefined" && AbortSignal.timeout && !opts.signal) {
-    opts.signal = AbortSignal.timeout(8000);
+    // Пока идёт фоновый пересчёт, снимок автоставок отвечает дольше 8 с.
+    opts.signal = AbortSignal.timeout(25000);
   }
   const response = await fetch(apiUrl(url), opts);
   if (!response.ok) {
@@ -1744,15 +1761,19 @@ function renderAutoBar(data) {
   if (!button || !text) return;
   const running = Boolean(data.master.running);
   const row = data.timeframes[currentTf];
+  const shared = data.masters && data.masters.any !== data.masters.all;
   button.textContent = running ? tr("Stop") : tr("Start");
   button.classList.toggle("auto-stop", running);
+  button.title = shared
+    ? tr("BTC and the other coins are not on the same start. This button sets both.")
+    : tr("Start and stop apply to BTC and the other coins together");
   const keys = data.keys.ready ? tr("keys are set") : tr("keys are not set");
   const balance = data.keys.balance != null ? tr(", balance {amount}", {amount: usd(data.keys.balance)}) : "";
   const client = data.keys.client === "not_installed" ? tr(", exchange client is not installed") : "";
   const own = !row ? "" : row.enabled
     ? ` · ${row.mode === "live" ? tr("live") : tr("paper")} ${usd(row.next_stake)}`
     : tr(" · off");
-  text.textContent = `${TF_LABELS[frameOf(currentTf)] || currentTf} · ${running ? tr("running") : tr("stopped")} · ${keys}${balance}${client}${own}`;
+  text.textContent = `${TF_LABELS[frameOf(currentTf)] || currentTf} · ${running ? tr("running") : tr("stopped")} · ${tr("BTC and the other coins together")} · ${keys}${balance}${client}${own}`;
 }
 
 function renderAutoControls(data) {
@@ -1899,18 +1920,28 @@ async function toggleAutoTf(input) {
   }
 }
 
+async function liveMarketNames() {
+  try {
+    const board = await autoJSON("/api/board");
+    return (board.rows || []).filter((row) => row.auto && row.auto.enabled && row.auto.mode === "live")
+      .map((row) => `${row.asset} ${row.frame_label || row.frame}`);
+  } catch {
+    return Object.keys(autoSnapshot.timeframes).filter((tf) => {
+      const row = autoSnapshot.timeframes[tf];
+      return row && row.enabled && row.mode === "live";
+    });
+  }
+}
+
 async function toggleAutoMaster() {
   if (!autoSnapshot) return;
   const running = !autoSnapshot.master.running;
   if (running) {
-    const live = Object.keys(autoSnapshot.timeframes).filter((tf) => {
-      const row = autoSnapshot.timeframes[tf];
-      return row && row.enabled && row.mode === "live";
-    });
+    const live = await liveMarketNames();
     if (live.length && !window.confirm(tr("Start auto-bets? Live markets: {list}. They will buy on Polymarket.", {list: live.join(", ")}))) return;
   }
   try {
-    await postAuto({running, tf: currentTf});
+    await postAuto({running, everywhere: true});
   } catch (e) {
     const text = $("autotrade-bar-text");
     if (text) text.textContent = e.message || String(e);

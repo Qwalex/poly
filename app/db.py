@@ -70,7 +70,8 @@ CREATE TABLE IF NOT EXISTS forecasts (
     rsi_1d    REAL,
     ema_gap_1h REAL,
     ema_gap_4h REAL,
-    ema_gap_1d REAL
+    ema_gap_1d REAL,
+    side_ask  REAL                    -- цена покупки стороны прогноза системы; серединой не подменяется
 );
 
 -- Каждый тик сборщика для текущего и следующего окна: цены и вероятность Up по каждому методу.
@@ -124,6 +125,17 @@ CREATE TABLE IF NOT EXISTS strategy_calls (
     PRIMARY KEY (start_ts, method, entry, rule_key, trend_key)
 );
 CREATE INDEX IF NOT EXISTS idx_strategy_calls_outcome ON strategy_calls(outcome, start_ts);
+
+-- Что было известно в момент ставки правила, которое может отправить ордер.
+-- Сторону не выбирает: по этим числам потом видно, когда ту же ставку лучше пропустить.
+CREATE TABLE IF NOT EXISTS gate_readings (
+    start_ts INTEGER NOT NULL,
+    source   TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    ts       INTEGER NOT NULL,
+    value    REAL NOT NULL,
+    PRIMARY KEY (start_ts, source, name)
+);
 
 -- Уведомления стратегии «модель за 10 с»: одно на окно, хранятся постоянно; исход и ROI — после резолва.
 CREATE TABLE IF NOT EXISTS alert_history (
@@ -202,6 +214,25 @@ CREATE TABLE IF NOT EXISTS klines (
     low    REAL NOT NULL,
     close  REAL NOT NULL,
     volume REAL NOT NULL
+);
+
+-- Чужие ряды (финансирование, CoinGecko, Kalshi): точка живёт своим временем.
+CREATE TABLE IF NOT EXISTS external_points (
+    source TEXT NOT NULL,
+    name   TEXT NOT NULL,
+    ts     INTEGER NOT NULL,
+    value  REAL NOT NULL,
+    PRIMARY KEY (source, name, ts)
+);
+
+-- Снимок ряда на окно: последнее значение не позже момента прогноза. Позже не переписывается.
+CREATE TABLE IF NOT EXISTS window_features (
+    start_ts INTEGER NOT NULL,
+    source   TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    ts       INTEGER NOT NULL,
+    value    REAL NOT NULL,
+    PRIMARY KEY (start_ts, source, name)
 );
 
 -- Автоставки: один журнал на все режимы. master.running — общий стоп/запуск.
@@ -370,7 +401,8 @@ def connect(path: Path = DB_PATH, init: bool = True, shared: bool | None = None,
                                     ("alert_history", "trend_7d", "REAL"),
                                     ("strategy_calls", "trend_24h", "TEXT"),
                                     ("strategy_calls", "trend_3d", "TEXT"),
-                                    ("strategy_calls", "trend_7d", "TEXT")):
+                                    ("strategy_calls", "trend_7d", "TEXT"),
+                                    ("forecasts", "side_ask", "REAL")):
             columns = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
             if column not in columns:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
@@ -509,6 +541,21 @@ def _indicator(value) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return float(value)
+
+
+def _valid_ask(value) -> float | None:
+    ask = _indicator(value)
+    if ask is None or not 0 < ask < 1:
+        return None
+    return ask
+
+
+def quote_side_ask(quotes: dict | None, p_system: float | None) -> float | None:
+    """Цена покупки стороны, за которую говорит система. Ровно 50% и цена вне (0, 1) — пусто."""
+    if p_system is None or p_system == 0.5:
+        return None
+    side = "up" if p_system > 0.5 else "down"
+    return _valid_ask(((quotes or {}).get(side) or {}).get("ask"))
 
 
 def _rsi_ema_fields():
@@ -724,6 +771,44 @@ def alert_rows(conn: sqlite3.Connection, limit: int | None = 50) -> list[dict]:
     return [dict(r) for r in conn.execute(sql + " LIMIT ?", (limit,))]
 
 
+def alert_streaks(conn: sqlite3.Connection) -> dict:
+    """Самые длинные серии выигрышей и проигрышей закрытых уведомлений одного режима.
+
+    Окна без уведомления серию не обрывают: ставки не было, как и в прогрессии автоставок.
+    """
+    best = {
+        "win": {"n": 0, "from": None, "to": None},
+        "loss": {"n": 0, "from": None, "to": None},
+    }
+    run_n = 0
+    run_hit = None
+    run_from = None
+    rows = conn.execute(
+        "SELECT start_ts, won FROM alert_history WHERE won IS NOT NULL ORDER BY start_ts"
+    )
+    for start, hit in rows:
+        start, hit = int(start), int(hit)
+        if hit != run_hit:
+            run_n = 1
+            run_hit = hit
+            run_from = start
+        else:
+            run_n += 1
+        slot = best["win" if hit else "loss"]
+        if run_n > slot["n"] or (run_n == slot["n"] and (slot["to"] or 0) <= start):
+            slot["n"] = run_n
+            slot["from"] = run_from
+            slot["to"] = start
+    return best
+
+
+def alert_points(conn: sqlite3.Connection) -> list[dict]:
+    """Точки для графика тенденции: время, исход и результат. Без индикаторов."""
+    return [dict(r) for r in conn.execute(
+        "SELECT at, won, ret FROM alert_history ORDER BY at"
+    )]
+
+
 def alert_stats(conn: sqlite3.Connection) -> dict:
     """Сводка по всей таблице уведомлений (не по странице)."""
     row = conn.execute(
@@ -777,6 +862,174 @@ def strategy_call_rows(conn: sqlite3.Connection, since: int = 0) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def ensure_gate_readings(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS gate_readings (
+               start_ts INTEGER NOT NULL,
+               source   TEXT NOT NULL,
+               name     TEXT NOT NULL,
+               ts       INTEGER NOT NULL,
+               value    REAL NOT NULL,
+               PRIMARY KEY (start_ts, source, name)
+           )"""
+    )
+
+
+def alert_rule_calls(conn: sqlite3.Connection, method: str, entry: int, rule_key: str) -> list[dict]:
+    """Сработавшие уведомления этого правила. Сторона уже выбрана, ворота её не меняют."""
+    return [dict(r) for r in conn.execute(
+        """SELECT start_ts, at AS ts, side, ask, p AS p_side, won
+           FROM alert_history
+           WHERE method = ? AND entry = ?
+             AND outcome IN ('up', 'down') AND won IS NOT NULL
+             AND ask > 0 AND ask < 1
+           ORDER BY start_ts""",
+        (method, entry),
+    )]
+
+
+def gate_reading_map(conn: sqlite3.Connection) -> dict[int, dict[tuple[str, str], float]]:
+    found: dict[int, dict[tuple[str, str], float]] = {}
+    try:
+        rows = conn.execute("SELECT start_ts, source, name, value FROM gate_readings")
+    except sqlite3.OperationalError:
+        return found
+    for row in rows:
+        found.setdefault(int(row["start_ts"]), {})[(row["source"], row["name"])] = float(row["value"])
+    return found
+
+
+def _asof(series: list[tuple[int, float]], ts: int) -> tuple[int, float] | None:
+    lo, hi = 0, len(series)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if series[mid][0] <= ts:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo == 0:
+        return None
+    return series[lo - 1]
+
+
+def _series_index(conn: sqlite3.Connection, sql: str, names: tuple[str, ...]) -> dict[tuple[str, str], list[tuple[int, float]]]:
+    found: dict[tuple[str, str], list[tuple[int, float]]] = {}
+    try:
+        rows = conn.execute(sql)
+    except sqlite3.OperationalError:
+        return found
+    for row in rows:
+        stamp = int(row["ts"])
+        for name in names:
+            value = _indicator(row[name])
+            if value is None:
+                continue
+            found.setdefault((row["source"], name), []).append((stamp, value))
+    for series in found.values():
+        series.sort()
+    return found
+
+
+def gate_reading_rows(market_conn: sqlite3.Connection, calls: list[tuple[int, int]]) -> list[tuple]:
+    """calls: (start_ts, ts ставки). Берётся последнее значение не позже этого ts."""
+    if not calls:
+        return []
+    series = _series_index(
+        market_conn,
+        """SELECT 'binance' AS source, ts, taker_ratio, open_interest FROM futures_5m ORDER BY ts""",
+        ("taker_ratio", "open_interest"),
+    )
+    try:
+        points = market_conn.execute("SELECT source, name, ts, value FROM external_points ORDER BY ts")
+    except sqlite3.OperationalError:
+        points = []
+    for row in points:
+        value = _indicator(row["value"])
+        if value is None:
+            continue
+        series.setdefault((row["source"], row["name"]), []).append((int(row["ts"]), value))
+    for items in series.values():
+        items.sort()
+    ranges = {key: (items[0][0], items[-1][0]) for key, items in series.items() if items}
+    rows = []
+    for start_ts, stamp in calls:
+        stamp = int(stamp)
+        rows.append((int(start_ts), "clock", "hour", stamp, float(time.gmtime(stamp).tm_hour)))
+        rows.append((int(start_ts), "clock", "weekend", stamp, 1.0 if time.gmtime(stamp).tm_wday >= 5 else 0.0))
+        for key, items in series.items():
+            first = ranges[key][0]
+            if stamp < first:
+                continue
+            hit = _asof(items, stamp)
+            if hit is None:
+                continue
+            rows.append((int(start_ts), key[0], key[1], hit[0], hit[1]))
+    return rows
+
+
+def missing_gate_calls(conn: sqlite3.Connection, market_conn: sqlite3.Connection,
+                       method: str, entry: int, rule_key: str, limit: int = 200) -> list[tuple[int, int]]:
+    """Ставки правила, у которых на момент входа ещё не записан хотя бы один уже известный ряд."""
+    ensure_gate_readings(conn)
+    ranges = {("clock", "hour"): (0, 0), ("clock", "weekend"): (0, 0)}
+    try:
+        for source, name, first in market_conn.execute(
+                "SELECT source, name, MIN(ts) FROM external_points GROUP BY source, name"):
+            if first is not None:
+                ranges[(source, name)] = (int(first), 0)
+    except sqlite3.OperationalError:
+        pass
+    try:
+        for name, first in (
+            ("taker_ratio", "taker_ratio"),
+            ("open_interest", "open_interest"),
+        ):
+            stamp = market_conn.execute(
+                f"SELECT MIN(ts) FROM futures_5m WHERE {name} IS NOT NULL").fetchone()[0]
+            if stamp is not None:
+                ranges[("binance", name)] = (int(stamp), 0)
+    except sqlite3.OperationalError:
+        pass
+    have: dict[int, set[tuple[str, str]]] = {}
+    for start_ts, source, name in conn.execute("SELECT start_ts, source, name FROM gate_readings"):
+        have.setdefault(int(start_ts), set()).add((source, name))
+    pending = []
+    rows = conn.execute(
+        """SELECT start_ts, at FROM alert_history
+           WHERE method = ? AND entry = ?
+           ORDER BY at DESC""",
+        (method, entry),
+    )
+    for start_ts, stamp in rows:
+        stamp = int(stamp)
+        expected = {key for key, (first, _) in ranges.items() if first <= stamp}
+        if expected - have.get(int(start_ts), set()):
+            pending.append((int(start_ts), stamp))
+        if len(pending) >= limit:
+            break
+    return pending
+
+
+def insert_gate_readings(conn: sqlite3.Connection, rows: list[tuple]) -> int:
+    """Повтор того же имени не затирает уже записанное на эту ставку."""
+    if not rows:
+        return 0
+    ensure_gate_readings(conn)
+    inserted = 0
+    with write(conn):
+        for start_ts, source, name, stamp, value in rows:
+            number = _indicator(value)
+            if number is None:
+                continue
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO gate_readings (start_ts, source, name, ts, value)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (int(start_ts), source, name, int(stamp), number),
+            )
+            inserted += cur.rowcount
+    return inserted
+
+
 def insert_signal_tick(conn: sqlite3.Connection, start_ts: int, ts: int, up: float | None, down: float | None,
                        quotes: dict, forecast: dict, model_at: int | None) -> None:
     """quotes: {"up": {"bid", "ask"}, "down": {...}}; совет (action, pick) — тот, что показал дашборд."""
@@ -798,11 +1051,152 @@ def insert_signal_tick(conn: sqlite3.Connection, start_ts: int, ts: int, up: flo
 
 FUTURES_COLUMNS = ("open_interest", "oi_value", "taker_ratio", "taker_buy", "taker_sell", "long_share")
 
+# Эти ряды пишутся в базу BTC и попадают в снимок окна другого актива.
+GLOBAL_FEATURES = (
+    ("coingecko", "btc_dominance"),
+    ("coingecko", "total_market_cap"),
+    ("cmc", "btc_dominance"),
+    ("cmc", "total_market_cap"),
+    ("kalshi", "btc_mid"),
+)
+
 
 def futures_last(conn: sqlite3.Connection, column: str) -> int | None:
     if column not in FUTURES_COLUMNS:
         raise ValueError(column)
     return conn.execute(f"SELECT MAX(ts) FROM futures_5m WHERE {column} IS NOT NULL").fetchone()[0]
+
+
+def external_last(conn: sqlite3.Connection, source: str, name: str) -> int | None:
+    row = conn.execute(
+        "SELECT MAX(ts) FROM external_points WHERE source = ? AND name = ?", (source, name)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def upsert_external(conn: sqlite3.Connection, rows: list[tuple]) -> int:
+    """rows: (source, name, ts, value). Пустое и нечисло не пишем."""
+    clean = []
+    for source, name, ts, value in rows:
+        number = _indicator(value)
+        if number is None or not source or not name:
+            continue
+        clean.append((str(source), str(name), int(ts), number))
+    if not clean:
+        return 0
+    with write(conn):
+        conn.executemany(
+            """INSERT INTO external_points (source, name, ts, value) VALUES (?, ?, ?, ?)
+               ON CONFLICT(source, name, ts) DO UPDATE SET value = excluded.value""",
+            clean,
+        )
+    return len(clean)
+
+
+def _latest_external(conn: sqlite3.Connection, as_of: int) -> list[tuple]:
+    rows = conn.execute(
+        """SELECT p.source, p.name, p.ts, p.value
+           FROM external_points p
+           JOIN (
+               SELECT source, name, MAX(ts) AS ts
+               FROM external_points
+               WHERE ts <= ?
+               GROUP BY source, name
+           ) m ON m.source = p.source AND m.name = p.name AND m.ts = p.ts""",
+        (as_of,),
+    ).fetchall()
+    return [(r["source"], r["name"], int(r["ts"]), float(r["value"])) for r in rows]
+
+
+def _btc_global_features(as_of: int) -> list[tuple]:
+    """Доля BTC и чужой прогноз BTC читаются из основной базы, если снимок пишется в другую."""
+    if not DB_PATH.exists():
+        return []
+    try:
+        other = sqlite3.connect(DB_PATH, timeout=5)
+    except sqlite3.Error:
+        return []
+    other.row_factory = sqlite3.Row
+    other.execute("PRAGMA query_only=ON")
+    try:
+        wanted = set(GLOBAL_FEATURES)
+        return [row for row in _latest_external(other, as_of) if (row[0], row[1]) in wanted]
+    except sqlite3.Error:
+        return []
+    finally:
+        other.close()
+
+
+def snapshot_window_features(conn: sqlite3.Connection, start_ts: int, as_of: int) -> int:
+    """Первое известное значение на окно остаётся. Позже пришедшая точка то же имя не затирает."""
+    points = _latest_external(conn, as_of)
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    if path and Path(path).resolve() != DB_PATH.resolve():
+        have = {(source, name) for source, name, _, _ in points}
+        for row in _btc_global_features(as_of):
+            if (row[0], row[1]) not in have:
+                points.append(row)
+    if not points:
+        return 0
+    inserted = 0
+    with write(conn):
+        for source, name, ts, value in points:
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO window_features (start_ts, source, name, ts, value)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (start_ts, source, name, ts, value),
+            )
+            inserted += cur.rowcount
+    return inserted
+
+
+def missing_feature_windows(forecast_conn: sqlite3.Connection, market_conn: sqlite3.Connection,
+                             limit: int = 200) -> list[tuple[int, int]]:
+    """Окна, у которых нет хотя бы одного уже скачанного ряда. Снимок берётся на момент прогноза."""
+    try:
+        names = {(row[0], row[1]) for row in market_conn.execute(
+            "SELECT DISTINCT source, name FROM external_points")}
+    except sqlite3.OperationalError:
+        return []
+    if not names:
+        return []
+    oldest = market_conn.execute("SELECT MIN(ts) FROM external_points").fetchone()[0] or 0
+    have: dict[int, set[tuple[str, str]]] = {}
+    for start_ts, source, name in market_conn.execute(
+            "SELECT start_ts, source, name FROM window_features"):
+        have.setdefault(int(start_ts), set()).add((source, name))
+    pending = []
+    rows = forecast_conn.execute(
+        "SELECT start_ts, made_at FROM forecasts ORDER BY start_ts DESC")
+    for start_ts, made_at in rows:
+        as_of = int(made_at or start_ts)
+        if as_of < oldest:
+            continue
+        if names - have.get(int(start_ts), set()):
+            pending.append((int(start_ts), as_of))
+        if len(pending) >= limit:
+            break
+    return pending
+
+
+def forecast_indicator_rows(conn: sqlite3.Connection) -> list[dict]:
+    """Закрытые прогнозы системы для проверки индикаторов. Цена — только side_ask."""
+    return [dict(r) for r in conn.execute(
+        """SELECT start_ts, outcome, p_system, side_ask FROM forecasts
+           WHERE outcome IN ('up', 'down') AND p_system IS NOT NULL AND p_system != 0.5
+           ORDER BY start_ts"""
+    )]
+
+
+def window_feature_map(conn: sqlite3.Connection) -> dict[int, dict[tuple[str, str], float]]:
+    found: dict[int, dict[tuple[str, str], float]] = {}
+    try:
+        rows = conn.execute("SELECT start_ts, source, name, value FROM window_features")
+    except sqlite3.OperationalError:
+        return found
+    for row in rows:
+        found.setdefault(int(row["start_ts"]), {})[(row["source"], row["name"])] = float(row["value"])
+    return found
 
 
 def upsert_futures(conn: sqlite3.Connection, rows: list[tuple[int, dict]]) -> None:
@@ -1023,28 +1417,69 @@ def upsert_klines(conn: sqlite3.Connection, rows: Iterable[tuple]) -> None:
 
 def save_forecast(conn: sqlite3.Connection, start_ts: int, elapsed: int, p_market: float | None,
                   p_history: float | None, p_model: float | None, p_system: float | None,
-                  p_fair: float | None, rsi_ema: dict | None = None) -> None:
+                  p_fair: float | None, rsi_ema: dict | None = None,
+                  side_ask: float | None = None) -> None:
     """elapsed < 0 — прогноз до старта окна: перезаписывается до самого старта и главнее прогноза
     первых секунд окна, который пишется, только если до старта прогноза не было.
 
     rsi_ema — RSI и зазор до EMA по свечам, уже закрытым к моменту записи. Пустое новое
-    значение не затирает уже записанное.
+    значение не затирает уже записанное. side_ask — цена покупки стороны системы.
     """
     fields = _rsi_ema_fields()
     snap = rsi_ema or {}
+    ask = _valid_ask(side_ask)
     conn.execute(
         f"""INSERT INTO forecasts
-               (start_ts, made_at, elapsed, p_market, p_history, p_model, p_system, p_fair, {", ".join(fields)})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, {", ".join("?" for _ in fields)})
+               (start_ts, made_at, elapsed, p_market, p_history, p_model, p_system, p_fair,
+                side_ask, {", ".join(fields)})
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, {", ".join("?" for _ in fields)})
            ON CONFLICT(start_ts) DO UPDATE SET
                made_at = excluded.made_at, elapsed = excluded.elapsed, p_market = excluded.p_market,
                p_history = excluded.p_history, p_model = excluded.p_model, p_system = excluded.p_system,
                p_fair = excluded.p_fair,
+               side_ask = COALESCE(excluded.side_ask, forecasts.side_ask),
                {", ".join(f"{name} = COALESCE(excluded.{name}, forecasts.{name})" for name in fields)}
            WHERE excluded.elapsed < 0 AND forecasts.elapsed < 0""",
-        (start_ts, int(time.time()), elapsed, p_market, p_history, p_model, p_system, p_fair,
+        (start_ts, int(time.time()), elapsed, p_market, p_history, p_model, p_system, p_fair, ask,
          *(_indicator(snap.get(name)) for name in fields)),
     )
+
+
+def backfill_forecast_side_ask(conn: sqlite3.Connection) -> int:
+    """Один проход: цена покупки из ближайшего тика, не дальше 8 секунд от момента прогноза.
+
+    Нет тика в этом окне — ячейка остаётся пустой. Серединой не заполняем.
+    """
+    pending = conn.execute(
+        """SELECT COUNT(*) FROM forecasts
+           WHERE side_ask IS NULL AND p_system IS NOT NULL AND p_system != 0.5"""
+    ).fetchone()[0]
+    if not pending:
+        return 0
+    with write(conn):
+        cur = conn.execute(
+            """UPDATE forecasts SET side_ask = (
+                   SELECT ask FROM (
+                       SELECT CASE WHEN forecasts.p_system > 0.5 THEN t.up_ask ELSE t.down_ask END AS ask,
+                              ABS(t.ts - (forecasts.start_ts + forecasts.elapsed)) AS dist, t.ts AS ts
+                       FROM signal_ticks t
+                       WHERE t.start_ts = forecasts.start_ts
+                         AND ABS(t.ts - (forecasts.start_ts + forecasts.elapsed)) <= 8
+                   )
+                   WHERE ask > 0 AND ask < 1
+                   ORDER BY dist, ts
+                   LIMIT 1
+               )
+               WHERE side_ask IS NULL AND p_system IS NOT NULL AND p_system != 0.5
+                 AND EXISTS (
+                   SELECT 1 FROM signal_ticks t
+                   WHERE t.start_ts = forecasts.start_ts
+                     AND ABS(t.ts - (forecasts.start_ts + forecasts.elapsed)) <= 8
+                     AND CASE WHEN forecasts.p_system > 0.5 THEN t.up_ask ELSE t.down_ask END > 0
+                     AND CASE WHEN forecasts.p_system > 0.5 THEN t.up_ask ELSE t.down_ask END < 1
+                 )"""
+        )
+    return cur.rowcount
 
 
 def settle_forecasts(conn: sqlite3.Connection) -> None:
@@ -1521,6 +1956,20 @@ def mark_auto_unconfirmed(conn: sqlite3.Connection) -> list[dict]:
                 (row["id"], row["tf"], row["start_ts"], now, text),
             )
     return rows
+
+
+def live_settled_brief(conn: sqlite3.Connection, tf: str) -> dict:
+    """Закрытые живые сделки режима: сумма, число, победы и поражения."""
+    row = conn.execute(
+        """SELECT COUNT(*) AS n, COALESCE(SUM(won), 0) AS wins, SUM(pnl) AS pnl
+           FROM auto_bets
+           WHERE tf = ? AND mode = 'live' AND status = 'filled'
+             AND won IS NOT NULL AND pnl IS NOT NULL""",
+        (tf,),
+    ).fetchone()
+    n = int(row["n"] or 0)
+    wins = int(row["wins"] or 0)
+    return {"n": n, "wins": wins, "losses": n - wins, "pnl": row["pnl"] if n else None}
 
 
 def settled_auto_bets(conn: sqlite3.Connection, tf: str, mode: str) -> list[dict]:

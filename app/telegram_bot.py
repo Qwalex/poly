@@ -55,7 +55,9 @@ NOTIFY_LABELS = {
     "leaders": tr("Strategy change"),
     "stale": tr("Collector stalled"),
 }
-DEFAULT_NOTIFY = {key: True for key in NOTIFY_LABELS}
+DEFAULT_NOTIFY = {key: False for key in NOTIFY_LABELS}
+# Старые файлы состояния были со всеми ключами True, и отсутствующий ключ тоже слал сообщение.
+NOTIFY_REV = 2
 _SKIP_NOISE = QUIET_SKIP_MARKS
 COMMANDS = [
     {"command": "menu", "description": tr("Auto-bet status")},
@@ -576,7 +578,7 @@ def screen_notify(prefs: dict) -> tuple[str, dict]:
     lines = ["<b>Уведомления</b>"]
     buttons = []
     for key, title in NOTIFY_LABELS.items():
-        on = "вкл" if prefs.get(key, True) else "выкл"
+        on = "вкл" if prefs.get(key, False) else "выкл"
         lines.append(f"{title}: {on}")
         buttons.append((f"{title}: {on}", f"nt:{key}"))
     lines.append("")
@@ -620,6 +622,7 @@ class Store:
             "seen_skips": [],
             "leaders": {},
             "notify": dict(DEFAULT_NOTIFY),
+            "notify_rev": NOTIFY_REV,
         }
         self.dirty = False
         self.load()
@@ -642,8 +645,13 @@ class Store:
                 self.data[key] = [str(item) for item in raw[key]][-200:]
         if isinstance(raw.get("leaders"), dict):
             self.data["leaders"] = raw["leaders"]
-        notify = raw.get("notify")
-        if isinstance(notify, dict):
+        notify = raw.get("notify") if isinstance(raw.get("notify"), dict) else {}
+        if raw.get("notify_rev") != NOTIFY_REV:
+            self.data["notify"] = dict(DEFAULT_NOTIFY)
+            self.data["notify_rev"] = NOTIFY_REV
+            self.dirty = True
+        else:
+            self.data["notify_rev"] = NOTIFY_REV
             for key in DEFAULT_NOTIFY:
                 if isinstance(notify.get(key), bool):
                     self.data["notify"][key] = notify[key]
@@ -1215,7 +1223,7 @@ class Bot:
             key = data.split(":", 1)[1]
             if key in DEFAULT_NOTIFY:
                 prefs = self.store.data["notify"]
-                prefs[key] = not prefs.get(key, True)
+                prefs[key] = not prefs.get(key, False)
                 self.store.dirty = True
                 self.store.save()
             await self._notify(chat, message_id)
@@ -1568,7 +1576,7 @@ class Bot:
         prefs = self.store.data["notify"]
         for row in rows:
             kind = event_kind(row)
-            want = kind == "risk" or (kind == "results" and prefs.get("results", True))
+            want = kind == "risk" or (kind == "results" and prefs.get("results", False))
             if want and not await self.notify(event_text(row)):
                 self.store.save()
                 return
@@ -1579,7 +1587,7 @@ class Bot:
         """True — можно запомнить. False — доставка не вышла, повтор позже."""
         if bucket and key and self.store.seen(bucket, key):
             return True
-        enabled = True if kind is None else self.store.data["notify"].get(kind, True)
+        enabled = True if kind is None else self.store.data["notify"].get(kind, False)
         if enabled and self.chats:
             if not await self.notify(text):
                 return False
@@ -1632,7 +1640,7 @@ class Bot:
                 continue
             if old.get("label") != now.get("label") or bool(old.get("verified")) != bool(now.get("verified")):
                 changed.append(leader_text(tf, old, now))
-        enabled = self.store.data["notify"].get("leaders", True)
+        enabled = self.store.data["notify"].get("leaders", False)
         if changed and enabled and self.chats:
             if not await self.notify("\n\n".join(changed)):
                 return
@@ -1644,7 +1652,7 @@ class Bot:
 
     async def _push_stale(self, live: dict) -> None:
         uptime = time.time() - self.started
-        enabled = self.store.data["notify"].get("stale", True)
+        enabled = self.store.data["notify"].get("stale", False)
         for tf, age in live["ages"].items():
             stuck = (age is None and uptime > START_GRACE) or (age is not None and age >= STALE_ON)
             fresh = age is not None and age <= STALE_OFF

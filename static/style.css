@@ -294,6 +294,25 @@ th { color: var(--muted); font-weight: 500; position: sticky; top: 0; background
 .overview .board a:hover { color: var(--accent); }
 .overview .board td.rule { font-size: 12.5px; line-height: 1.35; }
 .overview .acc-num { font-size: 16px; font-weight: 600; }
+.auto-all { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.auto-all button, .overview button.auto-stop {
+  background: transparent; color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 12px; cursor: pointer; font: inherit;
+}
+.overview button.auto-stop { border-color: var(--down); color: var(--down); }
+.auto-all button:disabled { opacity: 0.45; cursor: default; }
+.auto-modes { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+.mode-group { display: grid; grid-template-columns: 72px 1fr; gap: 8px; align-items: start; }
+.mode-group > b { padding-top: 6px; }
+.mode-toggles { display: flex; flex-wrap: wrap; gap: 6px; }
+.mode-toggle {
+  display: flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 8px;
+  padding: 4px 8px; cursor: pointer; min-width: 108px;
+}
+.mode-toggle small { color: var(--muted); margin-left: auto; }
+.mode-toggle.live { border-color: rgba(34, 197, 94, 0.7); }
+.mode-toggle.paper { border-color: rgba(96, 165, 250, 0.7); }
+.mode-toggle.stopped, .mode-toggle.waiting { border-color: #e3b341; }
 .auto-books { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .auto-book { border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
 .auto-book.on { border-color: rgba(34, 197, 94, 0.55); }
@@ -310,6 +329,19 @@ th { color: var(--muted); font-weight: 500; position: sticky; top: 0; background
   border-color: #e3b341; color: #e3b341;
 }
 .pill.up { border-color: var(--up); color: var(--up); }
+.trend-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+.trend-buckets { display: flex; flex-wrap: wrap; gap: 6px; }
+.trend-buckets button, .trend-market select {
+  background: transparent; color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 12px; cursor: pointer; font: inherit;
+}
+.trend-buckets button.active { border-color: var(--accent); color: var(--accent); }
+.trend-market { display: flex; align-items: center; gap: 8px; }
+.forecast-streaks { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 0 0 8px; }
+.forecast-streaks span { font-variant-numeric: tabular-nums; }
+.overview .forecast-list { max-height: 70vh; }
+.overview .alert-card-top a { color: inherit; text-decoration: none; font-weight: 600; }
+.overview .alert-card-top a:hover { color: var(--accent); }
 .overview tr.auto-live td:first-child { box-shadow: inset 3px 0 0 var(--up); }
 .overview tr.auto-paper td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 .overview tr.auto-stopped td:first-child,

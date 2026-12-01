@@ -69,6 +69,10 @@ HOUR_RULE = ("fav", None)
 # 5 минут BTC идут тем же замороженным правилом, что и остальные режимы, кроме часа.
 # Окна 21–25 ноября уже смотрели. В подтверждение входят только более поздние.
 FROZEN_FRESH_FROM = int(datetime(2026, 11, 26, tzinfo=timezone.utc).timestamp())
+# ETH 5m: лидер подбора прошёл проверку (n ≥ 30, нижняя граница > 0). Уведомление этого режима
+# идёт по нему, а не по замороженной связке. Другие режимы ETH проверку не прошли.
+ETH_CONFIRMED_TF = "eth-5m"
+ETH_CONFIRMED = ("model", 180, ("conf", 0.7))
 
 
 def _duration(seconds: int) -> str:
@@ -129,6 +133,18 @@ def rule_key(rule: tuple) -> str:
     """Ключ правила для PRIMARY KEY журнала: fav | conf:0.55 | value:0.03."""
     kind, x = rule
     return kind if x is None else f"{kind}:{x}"
+
+
+def alert_rule_identity(tf) -> tuple[str, int, str, str]:
+    """Правило, которое может отправить ордер. Ворота проверяются только на нём."""
+    key = getattr(tf, "key", "")
+    if key == ETH_CONFIRMED_TF:
+        method, entry, rule = ETH_CONFIRMED
+    elif key == "1h" or str(key).endswith("-1h"):
+        method, entry, rule = HOUR_METHOD, HOUR_ENTRY, HOUR_RULE
+    else:
+        method, entry, rule = FROZEN_METHOD, FROZEN_ENTRY, FROZEN_RULE
+    return method, entry, rule_key(rule), label(method, entry, rule)
 
 
 def rule_from_key(key: str) -> tuple:
@@ -559,6 +575,14 @@ def is_frozen(strategy: dict | None) -> bool:
         return False
     return (strategy.get("method") == FROZEN_METHOD and strategy.get("entry") == FROZEN_ENTRY
             and rule_t == FROZEN_RULE and not strategy.get("trend"))
+
+
+def confirmed_stub() -> dict:
+    """ETH 5m до пересчёта: уже подтверждённая связка, чтобы рестарт не ждал нового круга подбора."""
+    method, entry, rule = ETH_CONFIRMED
+    return {"method": method, "entry": entry, "rule": list(rule), "trend": None,
+            "label": label(method, entry, rule), "verified": True,
+            "alert_source": "leader", "test": {"n": 0, "wins": 0, "roi": None, "roi_lo": None}}
 
 
 def frozen_stub() -> dict:

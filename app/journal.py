@@ -109,27 +109,34 @@ def backfill(conn: sqlite3.Connection, shared: sqlite3.Connection, tf: Timeframe
     return written
 
 
-def record_new(conn: sqlite3.Connection, shared: sqlite3.Connection, tf: Timeframe = TF_5M) -> int:
+LIVE_BATCH = 200
+
+
+def record_new(conn: sqlite3.Connection, shared: sqlite3.Connection, tf: Timeframe = TF_5M) -> tuple[int, bool]:
     """Дописать входы по тикам, которые живой сборщик уже сохранил.
 
     Сотни комбинаций не пишутся внутри тика: обслуживание разбирает короткую пачку.
     Повторный тик не затирает строку (INSERT OR IGNORE).
+    Возвращает (новых строк, осталась ли ещё пачка).
     """
     since = db.get_meta(conn, "journal_live_ts")
     floor = int(since) - 2 if isinstance(since, int) else int(time.time()) - 2 * tf.window
     entries = tf.entries
+    # Только тики в окнах входа: на часе и сутках остальные — почти все строки, и пачка их не проходила.
+    in_entry = " OR ".join("(offset >= ? AND offset < ?)" for _ in entries)
+    bounds = [x for e in entries for x in (e, e + ENTRY_TOLERANCE)]
     rows = [dict(r) for r in conn.execute(
-        """SELECT start_ts, ts, offset, up, down, up_ask, down_ask,
+        f"""SELECT start_ts, ts, offset, up, down, up_ask, down_ask,
                   p_history, p_model, p_system, p_fair
            FROM signal_ticks
-           WHERE ts >= ? AND offset BETWEEN ? AND ?
+           WHERE ts >= ? AND ({in_entry})
            ORDER BY ts
-           LIMIT 40""",
-        (floor, min(entries), max(entries) + ENTRY_TOLERANCE),
+           LIMIT ?""",
+        (floor, *bounds, LIVE_BATCH),
     ).fetchall()]
     if not rows:
         db.set_meta(conn, "journal_live_ts", int(time.time()))
-        return 0
+        return 0, False
     starts = sorted({r["start_ts"] for r in rows})
     closes = db.klines_closes(shared, starts[0] - tf.history_pad(), starts[-1])
     ctx = strategies.window_context(starts, closes, [], tf)
@@ -163,8 +170,5 @@ def record_new(conn: sqlite3.Connection, shared: sqlite3.Connection, tf: Timefra
                                 side, p_side, ask, trends)
                             if conn.total_changes > before:
                                 written += 1
-    last = max(r["ts"] for r in rows)
-    db.set_meta(conn, "journal_live_ts", last)
-    if written:
-        log.info("журнал %s: новых ставок %d, до ts %s", tf.key, written, last)
-    return written
+    db.set_meta(conn, "journal_live_ts", max(r["ts"] for r in rows))
+    return written, len(rows) == LIVE_BATCH

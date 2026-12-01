@@ -191,6 +191,24 @@ class _Joined:
                     fut.set_exception(exc)
 
 
+def _pool_stuck(client: httpx.AsyncClient) -> tuple[bool, str]:
+    """Пул забит, если слоты заняты, а живого запроса уже нет.
+
+    Отменённое рукопожатие оставляет соединение в списке. Пока запрос ещё идёт,
+    в очереди пула есть запись, и такой пул менять не нужно.
+    """
+    try:
+        pool = client._transport._pool
+        conns = list(pool._connections)
+        reqs = list(pool._requests)
+        limit = int(pool._max_connections or 0)
+    except Exception as exc:
+        return False, f"состояние пула не прочитано: {type(exc).__name__}"
+    occupied = [item for item in conns if not item.is_idle() and not item.is_closed()]
+    brief = f"соединений {len(conns)}, занятых {len(occupied)}, запросов {len(reqs)}, предел {limit}"
+    return bool(limit) and len(occupied) >= limit and not reqs, brief
+
+
 class PolymarketClient:
     def __init__(self, concurrency: int = 4, timeout: float = 30.0, attempts: int = 5):
         self._timeout = timeout
@@ -199,6 +217,7 @@ class PolymarketClient:
         self._sem = asyncio.Semaphore(concurrency)
         self._reset_lock = asyncio.Lock()
         self._attempts = attempts
+        self._replacements = 0
         self._events = _Joined(_COALESCE_S, self._flush_events)
         self._mid_wait: list[tuple[asyncio.Future, list[str]]] = []
         self._quote_wait: list[tuple[asyncio.Future, list[str]]] = []
@@ -280,34 +299,51 @@ class PolymarketClient:
                     fut.set_result({t: books[t] for t in tokens if t in books})
 
     async def _drop_client(self, failed: httpx.AsyncClient) -> None:
-        """Отмена запроса не всегда отпускает соединение. Старый клиент закрываем, следующий запрос идёт новым."""
+        """Старый клиент закрываем, следующий запрос идёт новым."""
         async with self._reset_lock:
             if self._http is not failed:
                 return
             self._http = self._open()
+            self._replacements += 1
+            replaced = self._replacements
+        log.warning("клиент Polymarket заменён, раз за жизнь процесса %d", replaced)
         try:
             await failed.aclose()
         except Exception:
             log.info("старый клиент Polymarket не закрылся")
 
     async def _once(self, method: str, url: str, **kwargs) -> httpx.Response | None:
-        """Один запрос отпускает слот по таймауту. Остальные доживают на своём сокете.
+        """Срок запроса держит сам httpx: он закрывает соединение.
 
-        Клиент целиком закрывается только если он сам больше не принимает соединения.
-        Иначе один таймаут Gamma обрывал пакет цен всех режимов.
+        asyncio.wait_for отменял запрос в щели, когда соединение уже лежало в пуле,
+        а рукопожатие ещё не началось. Такое соединение навсегда остаётся
+        «подключается» и занимает слот. Когда заняты все слоты, биржа жива,
+        а каждый новый запрос получает PoolTimeout. Чужой рабочий запрос при этом
+        не трогаем: пул заменяем, только если в нём нет ни одного живого запроса.
         """
+        short = url.split("?", 1)[0]
+        replace = False
         async with self._sem:
             client = self._http
             try:
-                return await asyncio.wait_for(client.request(method, url, **kwargs), self._timeout)
-            except asyncio.TimeoutError:
-                log.warning("%s %s: TimeoutError", method, url.split("?", 1)[0])
-                return None
+                return await client.request(method, url, **kwargs)
+            except httpx.PoolTimeout:
+                stuck, brief = _pool_stuck(client)
+                if stuck:
+                    replace = True
+                    log.warning("%s %s: пул забит соединениями без запроса (%s)", method, short, brief)
+                else:
+                    log.warning("%s %s: PoolTimeout, пул занят работой (%s)", method, short, brief)
+                    return None
             except httpx.HTTPError as exc:
-                log.warning("%s %s: %s %s", method, url.split("?", 1)[0], type(exc).__name__, exc)
+                log.warning("%s %s: %s %s", method, short, type(exc).__name__, exc)
                 if client.is_closed:
-                    await self._drop_client(client)
-                return None
+                    replace = True
+                else:
+                    return None
+        if replace:
+            await self._drop_client(client)
+        return None
 
     async def _request(self, method: str, url: str, **kwargs) -> Any:
         delay = 1.0

@@ -239,6 +239,7 @@ _RU: dict[str, str] = {
     "the exchange did not fill": "биржа не исполнила",
     "limit {limit:.2f} is outside (0, 1)": "лимит {limit:.2f} вне (0, 1)",
     "no ask in the book": "в стакане нет продажи",
+    "a win at {price:.3f} is under 1 ¢": "победа по цене {price:.3f} меньше 1 ¢",
     "book {best:.2f} is worse than limit {limit:.2f}": "книга {best:.2f} хуже лимита {limit:.2f}",
     "depth up to the limit is {depth:.2f} $, need {stake:.2f} $":
         "в стакане до лимита {depth:.2f} $, нужно {stake:.2f} $",
