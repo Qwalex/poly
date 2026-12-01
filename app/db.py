@@ -250,6 +250,7 @@ CREATE TABLE IF NOT EXISTS auto_config (
     daily_loss_usd REAL NOT NULL DEFAULT 10,
     pnl_since      INTEGER NOT NULL DEFAULT 0,   -- счёт лимита с этой секунды, если она позже полуночи UTC
     slippage       REAL NOT NULL DEFAULT 0.02,   -- допуск сверх цены уведомления
+    pause_hours    REAL NOT NULL DEFAULT 0,      -- после поражения не ставить столько часов; 0 — без перерыва
     verified_only  INTEGER NOT NULL DEFAULT 0,
     updated_at     INTEGER NOT NULL DEFAULT 0
 );
@@ -347,6 +348,8 @@ def connect(path: Path = DB_PATH, init: bool = True, shared: bool | None = None,
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(auto_config)")}
             if "pnl_since" not in columns:
                 conn.execute("ALTER TABLE auto_config ADD COLUMN pnl_since INTEGER NOT NULL DEFAULT 0")
+            if "pause_hours" not in columns:
+                conn.execute("ALTER TABLE auto_config ADD COLUMN pause_hours REAL NOT NULL DEFAULT 0")
             bet_columns = {r["name"] for r in conn.execute("PRAGMA table_info(auto_bets)")}
             if "prog_note" not in bet_columns:
                 conn.execute("ALTER TABLE auto_bets ADD COLUMN prog_note TEXT")
@@ -1761,7 +1764,7 @@ _AUTO_BET_FIELDS = {
 }
 _AUTO_CFG_FIELDS = {
     "enabled", "mode", "base_usd", "progression", "add_usd", "factor", "max_usd",
-    "daily_loss_usd", "pnl_since", "slippage", "verified_only",
+    "daily_loss_usd", "pnl_since", "slippage", "pause_hours", "verified_only",
 }
 
 

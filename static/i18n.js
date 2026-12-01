@@ -299,6 +299,7 @@ var RU = {
   "cap, $": "потолок, $",
   "daily stop, $": "стоп за день, $",
   "price tolerance": "допуск цены",
+  "pause after a loss, h": "перерыв после поражения, ч",
   "confirmed only": "только подтверждённые",
   "Reset the daily limit": "Сброс дневного лимита",
   "Live bets spend money on Polymarket. Save this mode?": "Живые ставки списывают деньги с Polymarket. Сохранить этот режим?",

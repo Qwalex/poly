@@ -45,6 +45,7 @@ FIELDS = {
     "max": ("max_usd", tr("Cap"), tr("not below the base")),
     "day": ("daily_loss_usd", tr("Daily limit"), tr("above zero, in dollars")),
     "slip": ("slippage", tr("Price tolerance"), tr("from 0 to 0.50 above the alert price")),
+    "pause": ("pause_hours", tr("Pause"), tr("pause after a loss, 0 is off")),
     "add": ("add_usd", tr("Add amount"), tr("above zero")),
     "factor": ("factor", tr("Multiplier"), tr("from 1.01 to 10")),
 }
@@ -378,6 +379,7 @@ def tf_keyboard(row: dict, tf: str) -> dict:
         [switch, mode],
         [(tr("Base"), f"set:{tf}:base"), (tr("Cap"), f"set:{tf}:max")],
         [(tr("Day limit"), f"set:{tf}:day"), (tr("Tolerance"), f"set:{tf}:slip")],
+        [(tr("Pause"), f"set:{tf}:pause")],
         [(tr("Progression: {prog}", prog=prog), f"prog:{tf}")],
     ]
     if row.get("progression") == "add":
@@ -469,8 +471,8 @@ def screen_tf(view: dict, tf: str, flash: str | None = None) -> tuple[str, dict]
         lines.append(f"Множитель ×{row.get('factor'):g}" if isinstance(row.get("factor"), (int, float))
                      else f"Множитель ×{esc(row.get('factor'))}")
     lines.append(
-        f"Допуск {f2(row.get('slippage'))} · только подтверждённые: "
-        f"{'да' if row.get('verified_only') else 'нет'}")
+        f"Допуск {f2(row.get('slippage'))} · перерыв после поражения {f2(row.get('pause_hours'))} ч · "
+        f"только подтверждённые: {'да' if row.get('verified_only') else 'нет'}")
     if row.get("ladder"):
         lines.append(esc(row["ladder"]))
     since = int(row.get("pnl_since") or 0)
@@ -1016,7 +1018,8 @@ class Bot:
             text = "\n".join([
                 f"<b>{esc(tf)}</b> · {'вкл' if row.get('enabled') else 'выкл'} · {mode}",
                 f"Общий {'запуск' if (view.get('master') or {}).get('running') else 'стоп'}",
-                f"База {money(row.get('base_usd'))} · допуск {f2(row.get('slippage'))} · только подтверждённые: {check}",
+                f"База {money(row.get('base_usd'))} · допуск {f2(row.get('slippage'))} · "
+                f"перерыв после поражения {f2(row.get('pause_hours'))} ч · только подтверждённые: {check}",
                 esc(row.get("status") or ""),
             ])
             prog = PROG.get(row.get("progression"), "—")
@@ -1024,6 +1027,7 @@ class Bot:
                 [("Выключить" if row.get("enabled") else "Включить", f"az:on:{tf}"),
                  ("На бумагу" if row.get("mode") == "live" else "На живые", f"az:mode:{tf}")],
                 [("База", f"az:set:{tf}:base"), ("Допуск", f"az:set:{tf}:slip")],
+                [("Пауза", f"az:set:{tf}:pause")],
                 [(f"Только подтверждённые: {check}", f"az:ver:{tf}")],
                 [(f"Прогрессия: {prog}", f"az:prog:{tf}")],
                 [("К списку", "assets"), ("К BTC", "home")],

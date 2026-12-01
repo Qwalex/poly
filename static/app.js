@@ -1830,6 +1830,7 @@ function autoCard(data, tf) {
       <label>${tr("daily stop, $")} <input data-field="daily_loss_usd" type="number" min="0.01" step="0.01" value="${row.daily_loss_usd}"></label>
       <button type="button" class="auto-span" data-reset-day="${tf}">${tr("Reset the daily limit")}</button>
       <label>${tr("price tolerance")} <input data-field="slippage" type="number" min="0" max="0.5" step="0.01" value="${row.slippage}"></label>
+      <label>${tr("pause after a loss, h")} <input data-field="pause_hours" type="number" min="0" max="168" step="0.5" value="${row.pause_hours || 0}"></label>
       <label class="auto-check"><input type="checkbox" data-field="verified_only" ${row.verified_only ? "checked" : ""}> ${tr("confirmed only")}</label>
       <button type="button" data-save="${tf}">${tr("Save")}</button>
     </div>
@@ -1866,6 +1867,7 @@ function readAuto(card) {
     max_usd: num("max_usd"),
     daily_loss_usd: num("daily_loss_usd"),
     slippage: num("slippage"),
+    pause_hours: num("pause_hours"),
     verified_only: autoField(card, "verified_only").checked,
   };
 }

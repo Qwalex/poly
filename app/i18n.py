@@ -35,7 +35,7 @@ def _resolve_lang() -> str:
 LANG = _resolve_lang()
 
 # Тихие пропуски: баннер и телеграм их не кричат. Обе формы, старые строки журнала тоже.
-QUIET_SKIP_MARKS = ("master stop", "mode is off", "общий стоп", "режим выключен")
+QUIET_SKIP_MARKS = ("master stop", "mode is off", "pause after a loss", "общий стоп", "режим выключен", "перерыв после поражения")
 
 _SPAN_EN = {
     "15 мин": "15m",
@@ -184,6 +184,11 @@ _RU: dict[str, str] = {
     "multiplier must be from 1.01 to 10": "множитель от 1.01 до 10",
     "daily loss limit must be above zero": "дневной лимит больше нуля",
     "price tolerance must be from 0 to 0.50": "допуск цены от 0 до 0.50",
+    "pause after a loss": "перерыв после поражения",
+    "pause after a loss must be from 0 to 168 hours": "перерыв после поражения от 0 до 168 часов",
+    "pause after a loss, 0 is off": "0 — без перерыва, не больше 168 часов",
+    "pause after a loss for {hours:.1f} h, {plan}": "перерыв после поражения ещё {hours:.1f} ч, {plan}",
+    "Pause": "Пауза",
     "progression needs a cap at least the base stake": "при прогрессии нужен потолок не ниже базы",
     "running: yes or no": "запуск: да или нет",
     "master start": "общий запуск",

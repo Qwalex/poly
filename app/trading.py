@@ -227,6 +227,7 @@ def clean_tf_patch(current: dict, patch: dict) -> dict:
         ("daily_loss_usd", tr("daily loss limit"), 2),
         ("factor", tr("multiplier"), 4),
         ("slippage", tr("price tolerance"), 4),
+        ("pause_hours", tr("pause after a loss"), 2),
     ):
         if key in patch:
             out[key] = round(_num(patch[key], title), digits)
@@ -243,6 +244,8 @@ def clean_tf_patch(current: dict, patch: dict) -> dict:
         raise ValueError(tr("daily loss limit must be above zero"))
     if not 0 <= merged["slippage"] <= 0.5:
         raise ValueError(tr("price tolerance must be from 0 to 0.50"))
+    if not 0 <= merged.get("pause_hours", 0) <= 168:
+        raise ValueError(tr("pause after a loss must be from 0 to 168 hours"))
     if merged["progression"] != "off" and merged["max_usd"] < merged["base_usd"]:
         raise ValueError(tr("progression needs a cap at least the base stake"))
     return out
@@ -866,8 +869,9 @@ class AutoTrader:
                       stake: float, note: str) -> None:
         tf = alert.get("tf")
         self._finish(bet_id, "alert", _received(alert), detail=_alert_detail(alert))
-        skip = _gate(alert, master, row_cfg, stake, note, db.today_auto_pnl(
-            self.conn, tf, row_cfg["mode"], day_pnl_start(row_cfg)))
+        skip = _loss_pause(self.conn, tf, row_cfg, alert, stake, note) or _gate(
+            alert, master, row_cfg, stake, note, db.today_auto_pnl(
+                self.conn, tf, row_cfg["mode"], day_pnl_start(row_cfg)))
         if skip == "daily":
             self._pause(tf, row_cfg)
             skip = tr("daily limit, {plan}", plan=planned(stake, note))
@@ -1124,6 +1128,27 @@ def _alert_detail(alert: dict) -> dict:
         "ask": alert.get("ask"), "p": alert.get("p"), "verified": bool(alert.get("verified")),
         "label": alert.get("label"), "method": alert.get("method"), "entry": alert.get("entry"),
     }
+
+
+def _loss_pause(conn, tf: str, cfg: dict, alert: dict, stake: float, note: str) -> str | None:
+    """После поражения этого режима не ставить, пока не пройдут pause_hours. 0 — без перерыва."""
+    hours = float(cfg.get("pause_hours") or 0)
+    if hours <= 0:
+        return None
+    row = conn.execute(
+        """SELECT start_ts FROM auto_bets
+           WHERE tf = ? AND mode = ? AND status = 'lost' AND start_ts IS NOT NULL
+           ORDER BY start_ts DESC LIMIT 1""",
+        (tf, cfg["mode"]),
+    ).fetchone()
+    if not row:
+        return None
+    start = int(alert.get("start_ts") or 0)
+    until = int(row["start_ts"]) + int(round(hours * 3600))
+    if start >= until:
+        return None
+    left = max(0.0, (until - start) / 3600)
+    return tr("pause after a loss for {hours:.1f} h, {plan}", hours=left, plan=planned(stake, note))
 
 
 def _gate(alert: dict, master: dict, cfg: dict, stake: float, note: str, today: float) -> str | None:
