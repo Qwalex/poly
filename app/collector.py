@@ -156,10 +156,14 @@ class Collector:
         self.context_tables: dict = {}  # context.build_tables: доля Up по тренду и серии
         self._dip_open: dict[int, float] = {}
         self._dip_mid: dict[int, float] = {}
-        if tf.key in dip_rules.ACTIVE:
+        if dip_rules.dip_alert(tf.key):
             self.watch: dict | None = dip_rules.watch_stub(tf.key)
         elif tf.key == "1h":
             self.watch = strategies.hour_stub()
+        elif tf.key == strategies.ETH_CONFIRMED_TF:
+            self.watch = strategies.confirmed_stub()
+        elif tf.key == strategies.SOL_ALERT_TF:
+            self.watch = strategies.sol_alert_stub()
         else:
             self.watch = strategies.frozen_stub()
         self.alert: dict | None = None  # её сигнал в момент входа
@@ -167,6 +171,7 @@ class Collector:
         self.live: dict = {}
         self._tasks: set[asyncio.Task] = set()
         self.bars: list[tuple] = []     # минутные свечи (как у Binance)
+        self._bars_blank_logged = False
         self._model_bar_cache = None    # (from_ts, built_at, (ts, open, close)) — старший RSI не пересчитывать каждый тик
         self._rsi_cache = None          # (минута, снимок) для часа и дня
         self._windows: dict[int, dict] = {}
@@ -476,7 +481,7 @@ class Collector:
             return {side: book.get(w[f"{side}_token"]) or {} for side in ("up", "down")} if w else {}
 
         q_cur, q_next = quotes(cur), quotes(nxt)
-        if self.tf.key in dip_rules.ACTIVE and up is not None and 0 < up < 1 and up != 0.5:
+        if dip_rules.dip_alert(self.tf.key) and up is not None and 0 < up < 1 and up != 0.5:
             self._dip_open.setdefault(st, float(up))
             self._dip_mid[st] = float(up)
             stale = [k for k in self._dip_open if k < st - 2 * self.tf.window]
@@ -629,7 +634,9 @@ class Collector:
 
     def _kick_memory(self, now: float, start: int) -> None:
         cached = self._model_bar_cache
-        if self.tf.bar != 60 and not self._bars_refreshing and (not cached or now - cached[1] >= 30):
+        # 5m тоже читает базу, если в памяти меньше прогрева: кэш из 150 минут бывает короче или с дырами.
+        need_db = self.tf.bar != 60 or len(self.bars) < model_history_bars(self.tf)
+        if need_db and not self._bars_refreshing and (not cached or now - cached[1] >= 30):
             self._bars_refreshing = True
             def refresh(now=now):
                 try:
@@ -701,8 +708,7 @@ class Collector:
     async def _alert_from_cache(self) -> None:
         """Пока полный тик занят сетью, вход проверяется по прогнозу и цене прошлого тика."""
         watch = self.watch
-        entry = None if not watch else watch.get("entry")
-        if entry is None:
+        if not watch:
             return
         now = time.time()
         start = self.tf.window_start(now)
@@ -711,8 +717,13 @@ class Collector:
             if window_start in self._alerted:
                 continue
             offset = int(now) - window_start
-            if not (entry <= offset < entry + strategies.ENTRY_TOLERANCE):
-                continue
+            if watch.get("kind") == "dip":
+                if not dip_rules.entry_open(watch, offset, strategies.ENTRY_TOLERANCE):
+                    continue
+            else:
+                entry = watch.get("entry")
+                if entry is None or not (entry <= offset < entry + strategies.ENTRY_TOLERANCE):
+                    continue
             cached = self._alert_cache.get(window_start)
             if not cached or now - cached[0] > 15:
                 continue
@@ -737,8 +748,7 @@ class Collector:
             if start in self._alerted or (self.alert and self.alert["start_ts"] == start):
                 continue
             if w.get("kind") == "dip":
-                entry = int(w["entry"])
-                if not (entry <= offset < entry + strategies.ENTRY_TOLERANCE):
+                if not dip_rules.entry_open(w, offset, strategies.ENTRY_TOLERANCE):
                     continue
                 sig = dip_rules.live_signal(
                     self._dip_open.get(start), self._dip_mid.get(start),
@@ -916,17 +926,15 @@ class Collector:
         return snap
 
     def _model_bars(self, now: float, allow_db: bool = False) -> tuple[list, list, list] | None:
-        """Бары режима для признаков: из основной базы + живой хвост; для 5m — только живые минутки.
+        """Бары режима для признаков: живой хвост, а если его короче прогрева — ряд из базы.
 
         На часе и дне ряд длиннее: старший RSI и MACD должны успеть прогреться.
-        Готовый ряд держится 30 секунд — ход внутри окна модель и так берёт из спота.
+        Готовый ряд из базы держится 30 секунд — ход внутри окна модель и так берёт из спота.
         """
         bar = self.tf.bar
-        if self.tf.bar == 60:
-            if len(self.bars) < 100:
-                return None
-            return [b[0] for b in self.bars], [b[1] for b in self.bars], [b[4] for b in self.bars]
         need_bars = model_history_bars(self.tf)
+        if bar == 60 and len(self.bars) >= need_bars and not allow_db:
+            return [b[0] for b in self.bars], [b[1] for b in self.bars], [b[4] for b in self.bars]
         need = max(need_bars * bar, 2 * self.tf.window + 10 * bar)
         from_ts = int(now) - need
         cached = self._model_bar_cache
@@ -934,16 +942,25 @@ class Collector:
             return cached[2]
         if not allow_db:
             return cached[2] if cached else None
-        rows = db.klines_range(_thread_connection(self._shared_path), from_ts, int(now))
+        try:
+            rows = db.klines_range(_thread_connection(self._shared_path), from_ts, int(now))
+        except Exception:
+            log.exception("свечи модели %s", self.tf.key)
+            return cached[2] if cached else None
         if self.bars:
             last = rows[-1][0] if rows else 0
             rows = list(rows) + [b for b in self.bars if b[0] > last]
-        if len(rows) < 200:
-            return None
-        ts, opens, closes = resample([r[0] for r in rows], [r[1] for r in rows], [r[4] for r in rows], bar)
-        if len(ts) < need_bars:
-            return None
-        packed = (ts.tolist(), opens.tolist(), closes.tolist())
+        if bar == 60:
+            if len(rows) < need_bars:
+                return cached[2] if cached else None
+            packed = ([r[0] for r in rows], [r[1] for r in rows], [r[4] for r in rows])
+        else:
+            if len(rows) < 200:
+                return cached[2] if cached else None
+            ts, opens, closes = resample([r[0] for r in rows], [r[1] for r in rows], [r[4] for r in rows], bar)
+            if len(ts) < need_bars:
+                return cached[2] if cached else None
+            packed = (ts.tolist(), opens.tolist(), closes.tolist())
         self._model_bar_cache = (from_ts, now, packed)
         return packed
 
@@ -953,6 +970,11 @@ class Collector:
         history = self.predictor.history_probability(start_ts, streak)
         model_p = None
         bars = self._model_bars(time.time()) if spot else None
+        if spot and bars is None and not self._bars_blank_logged:
+            log.info("модель %s: ряда баров ещё нет (в памяти %d)", self.tf.key, len(self.bars))
+            self._bars_blank_logged = True
+        elif bars:
+            self._bars_blank_logged = False
         if bars:
             try:
                 model_p = self.predictor.model_probability(*bars, start_ts, elapsed, spot, streak)

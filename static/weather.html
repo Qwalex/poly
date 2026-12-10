@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Погодный ансамбль Open-Meteo + METAR (100 $)</title>
+  <link rel="stylesheet" href="/static/style.css?v=19">
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 16px 0; }
+    .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .copy-stats strong { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+    .feed-bar { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; align-items: center; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); font-size: 13px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--down); }
+    .dot.ok { background: var(--up); }
+    .progress-wrap { margin: 8px 0 12px; }
+    .progress-bar { height: 8px; border-radius: 999px; background: var(--border); overflow: hidden; }
+    .progress-fill { height: 100%; background: var(--up); transition: width 0.3s; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .up { color: var(--up); }
+    .down { color: var(--down); }
+    main { padding: 8px 24px 40px; }
+    .tv-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .tv-group { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .tv-btn { background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+    .tv-btn.active { background: #263042; color: #e6e8ec; border-color: var(--accent); }
+    .tv-wrap { position: relative; width: 100%; height: 280px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #131722; }
+    .tv-hud { position: absolute; top: 10px; left: 12px; z-index: 5; pointer-events: none; display: flex; gap: 10px; align-items: baseline; background: rgba(19,23,34,0.78); padding: 4px 10px; border-radius: 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
+    .tv-hud strong { font-size: 18px; }
+  </style>
+</head>
+<body>
+<header>
+  <div class="header-main">
+    <h1>Погодный ансамбль (100 $)</h1>
+    <a class="overview-link" href="/">к рынкам</a>
+    <a class="overview-link" href="/overview">сводка</a>
+    <a class="overview-link" href="/copy">копирование</a>
+    <a class="overview-link" href="/momoney">окна</a>
+    <a class="overview-link" href="/pinnacle">pinnacle</a>
+    <a class="overview-link" href="/barrier">барьеры</a>
+  </div>
+  <div class="muted small">Изолированный демо-счёт 100 $ (weather.sqlite). Ансамбль Open-Meteo (ECMWF + GFS + ICON, 122 прогона) + живые METAR-сводки. Вход строго в коридоре 0,15–0,80 консервативной мейкер-лимиткой (запас 8 ¢, исполнение ask &le; L или bid &lt; L) или taker (&ge; 11 ¢). Стоп-продажа в bid при развороте прогноза на &ge; 15 п.п. Ставка ~2 % equity (мин. 1 $). Живые ордера выключены.</div>
+</header>
+<main>
+  <div class="feed-bar" id="status-bar"></div>
+
+  <article class="card">
+    <div class="card-head"><h2>Бумажный баланс (старт 100 $)</h2><span class="muted small" id="equity-now"></span></div>
+    <div class="tv-toolbar">
+      <div class="tv-group" id="tv-ranges">
+        <button class="tv-btn" data-range="6h">6ч</button>
+        <button class="tv-btn" data-range="24h">24ч</button>
+        <button class="tv-btn" data-range="7d">7д</button>
+        <button class="tv-btn active" data-range="all">Всё</button>
+      </div>
+      <div class="tv-group"><button class="tv-btn" id="tv-fit">Сброс зума</button></div>
+    </div>
+    <div class="tv-wrap"><div class="tv-hud" id="tv-hud"></div><div id="equity-chart" style="width:100%;height:100%"></div></div>
+  </article>
+
+  <section class="copy-stats" id="paper-stats"></section>
+
+  <article class="card">
+    <div class="card-head"><h2>Виртуальные мейкер-лимитки</h2><span class="muted small" id="orders-meta"></span></div>
+    <div id="orders"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Открытые бумажные позиции</h2><span class="muted small" id="open-meta"></span></div>
+    <div id="open-bets"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Разбивка PnL по городам</h2></div>
+    <div id="by-city"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Закрытые бумажные ставки</h2></div>
+    <div id="closed-bets"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Бэктест 2/3 &rarr; 1/3 (единица = событие город-день)</h2><span class="muted small" id="bt-label"></span></div>
+    <div class="progress-wrap"><div class="progress-bar"><div class="progress-fill" id="bt-progress" style="width:0%"></div></div></div>
+    <div id="backtest"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Топ живых перекосов ансамбля (Open-Meteo + METAR vs Polymarket)</h2><span class="muted small" id="edges-meta"></span></div>
+    <div id="edges"></div>
+  </article>
+</main>
+<script>
+const tone = (v) => v > 0 ? "up" : v < 0 ? "down" : "";
+const money = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " $";
+const signed = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $</span>`;
+};
+const cents = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v) * 100;
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toFixed(1)} ¢</span>`;
+};
+const pct = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v) * 100;
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toFixed(1)}%</span>`;
+};
+const px = (v) => v == null ? "—" : Number(v).toFixed(3);
+const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+
+const TZ_OFFSET_SEC = -new Date().getTimezoneOffset() * 60;
+const tv = { chart: null, series: null, fittedOnce: false, points: [] };
+
+function initTv() {
+  if (tv.chart || !window.LightweightCharts) return;
+  const el = document.getElementById("equity-chart");
+  tv.chart = LightweightCharts.createChart(el, {
+    width: el.clientWidth, height: el.clientHeight,
+    layout: { background: { color: "#131722" }, textColor: "#9aa4b2" },
+    grid: { vertLines: { color: "#1f2633" }, horzLines: { color: "#1f2633" } },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: "#263042" },
+    rightPriceScale: { borderColor: "#263042" },
+  });
+  tv.series = tv.chart.addBaselineSeries({
+    baseValue: { type: "price", price: 100 },
+    topLineColor: "#26a69a", topFillColor1: "rgba(38,166,154,0.28)", topFillColor2: "rgba(38,166,154,0.02)",
+    bottomLineColor: "#ef5350", bottomFillColor1: "rgba(239,83,80,0.02)", bottomFillColor2: "rgba(239,83,80,0.28)",
+    lineWidth: 2,
+  });
+  window.addEventListener("resize", () => { if (tv.chart) tv.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight }); });
+}
+function setRange(r) {
+  document.querySelectorAll("#tv-ranges button").forEach((b) => b.classList.toggle("active", b.dataset.range === r));
+  if (!tv.chart || !tv.points.length) return;
+  if (r === "all") { tv.chart.timeScale().fitContent(); return; }
+  const sec = r === "6h" ? 21600 : r === "24h" ? 86400 : 604800;
+  const last = tv.points[tv.points.length - 1].time;
+  tv.chart.timeScale().setVisibleRange({ from: Math.max(tv.points[0].time, last - sec), to: last });
+}
+document.querySelectorAll("#tv-ranges button").forEach((b) => { b.onclick = () => setRange(b.dataset.range); });
+document.getElementById("tv-fit").onclick = () => setRange("all");
+
+function updateTv(raw, equity) {
+  initTv();
+  const m = new Map();
+  for (const r of raw || []) {
+    const ms = new Date(r.observed_at).getTime();
+    const v = Number(r.equity);
+    if (Number.isFinite(ms) && Number.isFinite(v)) m.set(Math.floor(ms / 1000) + TZ_OFFSET_SEC, v);
+  }
+  tv.points = Array.from(m.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
+  if (tv.series && tv.points.length) {
+    tv.series.setData(tv.points);
+    if (!tv.fittedOnce) { tv.chart.timeScale().fitContent(); tv.fittedOnce = true; }
+  }
+  document.getElementById("tv-hud").innerHTML = `<strong>${money(equity)}</strong><span>${signed(Number(equity || 100) - 100)}</span>`;
+}
+
+function table(columns, rows, empty = "Пока пусто.") {
+  if (!rows.length) return `<p class="muted">${empty}</p>`;
+  const head = "<tr>" + columns.map((c) => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("") + "</tr>";
+  const body = rows.map((r) => "<tr>" + columns.map((c) => `<td class="${c.num ? "num" : ""}">${c.cell(r)}</td>`).join("") + "</tr>").join("");
+  return "<div style='overflow-x:auto'><table>" + head + body + "</table></div>";
+}
+
+async function paint() {
+  const data = await fetch("/api/weather", { cache: "no-store" }).then((r) => r.json());
+  const p = data.paper || {};
+  const ageText = data.ageSec == null ? "нет данных" : `${data.ageSec} с назад (${hms(data.lastTs)})`;
+  document.getElementById("status-bar").innerHTML = `
+    <span class="badge"><span class="dot ${data.online ? "ok" : ""}"></span>Погодный движок: ${data.online ? "онлайн" : "офлайн"} · ${ageText}</span>
+    <span class="badge">Событий: ${data.totalEvents || 0} · Вёдер: ${data.totalBuckets || 0} · Снимков: ${data.totalSnapshots || 0}</span>
+    <span class="badge">Ставка (~2%): ${money(p.stake)}</span>
+  `;
+  document.getElementById("equity-now").textContent = money(p.equity);
+  updateTv(p.curve || [], p.equity);
+
+  const stats = [
+    ["Свободно", money(p.cash)],
+    ["Оценка счёта", money(p.equity)],
+    ["Итоговый PnL", signed(Number(p.equity || 100) - 100)],
+    ["Закрыто / открыто", `${signed(p.closedPnl)} / ${signed(p.openPnl)}`],
+    ["Лимитки / открыто", `${(data.orders || []).length} / ${(p.open || []).length}`],
+    ["Победы / пораж. / стопы", `${p.wins || 0} / ${p.losses || 0} / ${p.stops || 0}`],
+  ];
+  document.getElementById("paper-stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
+
+  document.getElementById("orders-meta").textContent = `активно ${(data.orders || []).length}`;
+  document.getElementById("orders").innerHTML = table([
+    { label: "Город / дата", cell: (r) => `<strong>${r.city}</strong> · ${r.target_date}` },
+    { label: "Ведро и сторона", cell: (r) => `${r.bucket_label} · <strong>${r.side}</strong>` },
+    { label: "Лимит L", num: true, cell: (r) => px(r.limit_px) },
+    { label: "P_ens", num: true, cell: (r) => px(r.p_ens_placed) },
+    { label: "Ставка", num: true, cell: (r) => money(r.stake) },
+  ], data.orders || [], "Открытых виртуальных лимиток сейчас нет.");
+
+  document.getElementById("open-meta").textContent = `открыто ${(p.open || []).length}`;
+  document.getElementById("open-bets").innerHTML = table([
+    { label: "Город / дата", cell: (r) => `<strong>${r.city}</strong> · ${r.target_date}` },
+    { label: "Ведро и сторона", cell: (r) => `${r.bucket_label} · <strong>${r.side}</strong> <span class="muted small">${r.trigger}</span>` },
+    { label: "Вход", num: true, cell: (r) => px(r.entry_px) },
+    { label: "P_ens (вход &rarr; тек.)", num: true, cell: (r) => `${px(r.p_ens_entry)} &rarr; ${px(r.p_ens_now)}` },
+    { label: "Ставка", num: true, cell: (r) => money(r.stake) },
+    { label: "Сейчас", num: true, cell: (r) => `${px(r.mark)} · ${signed(r.pnl)}` },
+  ], p.open || [], "Открытых позиций пока нет.");
+
+  document.getElementById("by-city").innerHTML = table([
+    { label: "Город", cell: (r) => `<strong>${r.city}</strong>` },
+    { label: "Открыто", num: true, cell: (r) => String(r.openCnt) },
+    { label: "Закрыто (W)", num: true, cell: (r) => `${r.closedCnt} (${r.wins})` },
+    { label: "Откр. PnL", num: true, cell: (r) => signed(r.openPnl) },
+    { label: "Закр. PnL", num: true, cell: (r) => signed(r.closedPnl) },
+    { label: "Итого", num: true, cell: (r) => `<strong>${signed(r.totalPnl)}</strong>` },
+  ], data.byCity || [], "Разбивка по городам появится после первых сделок.");
+
+  document.getElementById("closed-bets").innerHTML = table([
+    { label: "Город / дата", cell: (r) => `<strong>${r.city}</strong> · ${r.target_date}` },
+    { label: "Ведро", cell: (r) => `${r.bucket_label} · ${r.side}` },
+    { label: "Вход / Выход", num: true, cell: (r) => `${px(r.entry_px)} / ${px(r.close_px)}` },
+    { label: "Причина", cell: (r) => r.close_reason || "—" },
+    { label: "Итог", num: true, cell: (r) => signed(r.pnl) },
+  ], p.closed || [], "Закрытых позиций ещё нет.");
+
+  const bt = data.backtest || {};
+  const need = (bt.minConfirm || 30) * 3;
+  const done = bt.resolvedEvents || 0;
+  document.getElementById("bt-progress").style.width = `${Math.min(100, Math.round((done / need) * 100))}%`;
+  document.getElementById("bt-label").textContent = `закрыто ${done} из ~${need} событий город-день`;
+  document.getElementById("backtest").innerHTML = !bt.ready
+    ? `<p class="muted">Закрытых событий пока ${done}. После закрытия 6+ событий появится таблица 2/3 &rarr; 1/3.</p>`
+    : table([
+        { label: "Правило", cell: (s) => s.name },
+        { label: "Подбор (2/3): n · ROI (lo)", num: true, cell: (s) => `${s.train.n} · ${pct(s.train.roi)} (${pct(s.train.roi_lo)})` },
+        { label: "Проверка (1/3): n · ROI (lo)", num: true, cell: (s) => `${s.test.n} · ${pct(s.test.roi)} (${pct(s.test.roi_lo)})` },
+        { label: "Баланс от 100 $ (тест / все)", num: true, cell: (s) => `${money(s.bank100Test)} / ${money(s.bank100All)}` },
+        { label: "Статус", cell: (s) => `<strong class="${s.confirmed ? "up" : ""}">${s.status}</strong>` },
+      ], bt.strategies || []);
+
+  const edges = data.liveEdges || [];
+  document.getElementById("edges-meta").textContent = `топ ${Math.min(35, edges.length)} из ${edges.length}`;
+  document.getElementById("edges").innerHTML = table([
+    { label: "Город / дата", cell: (r) => `<strong>${r.city}</strong> · ${r.targetDate}` },
+    { label: "Ведро и сторона", cell: (r) => `${r.bucket} · <strong>${r.side}</strong>` },
+    { label: "Ансамбль (n / μ)", num: true, cell: (r) => `${r.ensN} · ${r.ensMean}°${r.unit}${r.metarMax != null ? ` (METAR ${r.metarMax}°)` : ""}` },
+    { label: "P_ens", num: true, cell: (r) => px(r.pEns) },
+    { label: "Poly bid/ask", num: true, cell: (r) => `${px(r.bid)} / ${px(r.ask)}` },
+    { label: "Ask Edge", num: true, cell: (r) => cents(r.askEdge) },
+    { label: "Ликв.", num: true, cell: (r) => Number(r.liq || 0).toLocaleString("ru-RU") + " $" },
+  ], edges.slice(0, 35));
+}
+
+paint().catch((e) => { document.getElementById("status-bar").textContent = String(e); });
+setInterval(() => { paint().catch(() => {}); }, 20000);
+</script>
+</body>
+</html>

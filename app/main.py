@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,7 +20,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import context, db, dip_rules, effectiveness, journal, strategies
+from app import context, db, dip_rules, effectiveness, exchange_rules, journal, strategies
 from app.backfill import (
     backfill_btc_prices,
     backfill_klines,
@@ -33,6 +34,7 @@ from app.external import backfill_binance_context, backfill_coingecko_chart, pol
 from app.futures import backfill_futures
 from app import indicators as indicator_report
 from app.model import Predictor, counts_hit_rate, hit_rate, train
+from app.copytrade import CopyBook, fetch_clob_quotes
 from app.polymarket import PolymarketClient
 from app.runtime import Host, current_host
 from app.i18n import LANG, market_label, tr
@@ -162,6 +164,10 @@ def _strategies_job(tf: Timeframe) -> dict:
         result["frozen"] = strategies.score_frozen(rows)
         if tf.key == "1h":
             result["hour"] = strategies.score_hour(rows, result)
+        if tf.key == strategies.ETH_CONFIRMED_TF:
+            result["confirmed"] = strategies.score_confirmed(rows)
+        if tf.key == strategies.SOL_ALERT_TF:
+            result["sol_alert"] = strategies.score_sol_alert(rows)
         return {**result, "coverage": db.signal_coverage(conn)}
     finally:
         if shared is not conn:
@@ -181,10 +187,14 @@ async def refresh_strategies(tf: Timeframe) -> None:
     collector.calibration_prestart = result.get("calibration_prestart") or {}
     collector.edge_level = result.get("edge_level")
     collector.prefer_market = await asyncio.to_thread(_prefer_market_job, tf)
-    if tf.key in dip_rules.ACTIVE:
+    if dip_rules.dip_alert(tf.key):
         collector.watch = dip_rules.watch_stub(tf.key)
     elif tf.key == "1h":
         collector.watch = result.get("hour") or strategies.hour_stub()
+    elif tf.key == strategies.ETH_CONFIRMED_TF:
+        collector.watch = result.get("confirmed") or strategies.confirmed_stub()
+    elif tf.key == strategies.SOL_ALERT_TF:
+        collector.watch = result.get("sol_alert") or strategies.sol_alert_stub()
     else:
         collector.watch = strategies.alert_strategy(result)
     _log_selection(tf, result)
@@ -352,7 +362,7 @@ async def _journal_loop() -> None:
 def _effectiveness_job() -> dict:
     conns = {key: db.connect(tf.db_path, init=False, shared=False) for key, tf in HOST.frames.items()}
     try:
-        return effectiveness.report(conns)
+        return effectiveness.report(conns, HOST.frames)
     finally:
         for conn in conns.values():
             conn.close()
@@ -496,9 +506,69 @@ async def _external_loop(http: httpx.AsyncClient) -> None:
         await asyncio.sleep(180)
 
 
+async def _fear_index(http: httpx.AsyncClient) -> list[tuple[int, float]]:
+    """Индекс страха и жадности. Значение можно использовать через сутки после даты публикации."""
+    try:
+        response = await http.get("https://api.alternative.me/fng/", params={"limit": 0}, timeout=20)
+        response.raise_for_status()
+        data = response.json().get("data") or []
+    except Exception as exc:
+        log.warning("индекс страха: %r", exc)
+        return []
+    points = []
+    for row in data:
+        try:
+            points.append((int(row["timestamp"]) + 86400, float(row["value"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return points
+
+
+async def _exchange_rules_loop(http: httpx.AsyncClient) -> None:
+    """Пересчёт fng_contrarian и nr7_breakout. В совет и в ордера результат не идёт."""
+    from app.writer import writer_for
+
+    await asyncio.sleep(25)
+    while True:
+        try:
+            points = await _fear_index(http)
+            loop = asyncio.get_running_loop()
+            writer = writer_for(db.DB_PATH)
+            if points:
+                def store_fear(conn, points=points):
+                    db.upsert_external(conn, [("alternative", "fng", ts, value) for ts, value in points])
+
+                await loop.run_in_executor(_DB_POOL, writer.call, store_fear)
+            report, bets = await loop.run_in_executor(_DB_POOL, exchange_rules.rebuild)
+
+            def store_bets(conn, bets=bets):
+                exchange_rules.replace_bets(conn, bets)
+
+            await loop.run_in_executor(_DB_POOL, writer.call, store_bets)
+            state["exchange_rules"] = report
+        except Exception as exc:
+            log.warning("разбор биржевых правил: %r", exc)
+        await asyncio.sleep(MAINTENANCE_EVERY)
+
+
+async def _strategies_loop() -> None:
+    """Сравнение стратегий отдельно от догона свечей.
+
+    Догон истории идёт часами, и пока он в том же цикле, лидер не пересчитывается.
+    Следующий проход начинается через 10 минут после конца предыдущего, без наложения.
+    """
+    while True:
+        for tf in HOST.frames.values():
+            try:
+                await refresh_strategies(tf)
+            except Exception as exc:
+                log.warning("сравнение стратегий %s: %r", tf.key, exc)
+        await asyncio.sleep(MAINTENANCE_EVERY)
+
+
 async def maintenance(clients: dict[str, PolymarketClient], http: httpx.AsyncClient) -> None:
-    """Догоняет пропущенные окна, свечи и цены; по 300 окон за проход добирает историю ставок;
-    пересчитывает сравнение стратегий. Свечи и фьючерсы — по одному разу на каждую общую базу."""
+    """Догоняет пропущенные окна, свечи и цены; по 300 окон за проход добирает историю ставок.
+    Сравнение стратегий идёт своим циклом. Свечи и фьючерсы — по одному разу на каждую общую базу."""
     from app.writer import writer_for
 
     def commit_for(path):
@@ -538,12 +608,13 @@ async def maintenance(clients: dict[str, PolymarketClient], http: httpx.AsyncCli
                 predictor.model = result
 
     while True:
-        # Лидер для уведомлений не ждёт догон свечей: это чтение своей базы.
+        # Переобучение до длинного догона: иначе модель с чужим баром индикатора
+        # остаётся пустой, пока не кончится история цен.
         for tf in HOST.frames.values():
             try:
-                await refresh_strategies(tf)
+                await retrain(tf)
             except Exception as exc:
-                log.warning("фоновое обслуживание, шаг «сравнение стратегий %s»: %r", tf.key, exc)
+                log.warning("фоновое обслуживание, шаг «переобучение %s»: %r", tf.key, exc)
 
         # Свечи нужны дописанию цены старта. У BTC база одна, у активов — своя на символ.
         seen: list = []
@@ -631,6 +702,36 @@ async def _effectiveness_loop() -> None:
         await asyncio.sleep(MAINTENANCE_EVERY)
 
 
+async def _copy_loop(client: PolymarketClient) -> None:
+    """Переоценка и резолв бумажных копий. Ордера не ставит."""
+    book = CopyBook()
+    while True:
+        await asyncio.sleep(60)
+        try:
+            opens = await asyncio.to_thread(book.open_positions)
+            if not opens:
+                continue
+            try:
+                mids = await client.midpoints([row["token_id"] for row in opens if row.get("token_id")])
+                await asyncio.to_thread(book.mark, mids or {})
+            except Exception:
+                log.info("бумажное копирование: midpoint недоступен")
+            seen: set[str] = set()
+            for row in opens:
+                condition = row.get("condition_id") or ""
+                if not condition or condition in seen:
+                    continue
+                seen.add(condition)
+                winner = await client.resolved_token(condition)
+                if not winner:
+                    continue
+                for item in opens:
+                    if item.get("condition_id") == condition and item.get("status", "open") == "open":
+                        await asyncio.to_thread(book.settle, item["token_id"], winner)
+        except Exception:
+            log.warning("бумажное копирование: переоценка не удалась", exc_info=True)
+
+
 async def _balance_loop(traders: list[AutoTrader]) -> None:
     """Баланс для шапки, пока включён хотя бы один живой режим. Ставку этот цикл не ставит."""
     while True:
@@ -689,6 +790,9 @@ async def lifespan(app: FastAPI):
     clients: dict[str, PolymarketClient] = {}
     tasks = [asyncio.create_task(feed.run()) for feed in feeds.values()]
     tasks.append(asyncio.create_task(_balance_loop(traders)))
+    tasks.append(asyncio.create_task(_copy_loop(resolve)))
+    from app.momoney import run_loop as momoney_loop
+    tasks.append(asyncio.create_task(momoney_loop(resolve)))
 
     for tf in HOST.frames.values():
         market = HOST.market_for(tf)
@@ -715,6 +819,8 @@ async def lifespan(app: FastAPI):
     state["collector"] = tfs[first]["collector"]
     state["predictor"] = tfs[first]["predictor"]
     tasks.append(asyncio.create_task(maintenance(clients, http)))
+    tasks.append(asyncio.create_task(_strategies_loop()))
+    tasks.append(asyncio.create_task(_exchange_rules_loop(http)))
     tasks.append(asyncio.create_task(_journal_loop()))
     tasks.append(asyncio.create_task(_external_loop(http)))
     tasks.append(asyncio.create_task(_startup_asks()))
@@ -769,7 +875,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/overview") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/overview", "/copy", "/momoney", "/pinnacle", "/weather", "/barrier") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -791,6 +897,84 @@ def index() -> HTMLResponse:
 @app.get("/overview")
 def overview() -> HTMLResponse:
     return _html_page("overview.html")
+
+
+@app.get("/copy")
+def copy_page() -> HTMLResponse:
+    return _html_page("copy.html")
+
+
+def _copy_secret_ok(request: Request) -> bool:
+    import hmac
+    secret = (os.environ.get("COPY_SECRET") or "").strip()
+    given = request.headers.get("x-copy-secret") or ""
+    if not secret or not given:
+        return False
+    return hmac.compare_digest(given, secret)
+
+
+@app.get("/api/copy")
+def copy_state() -> dict:
+    return CopyBook().summary()
+
+
+@app.post("/api/copy/commands")
+async def copy_commands(request: Request) -> dict:
+    if not _copy_secret_ok(request):
+        raise HTTPException(status_code=401, detail="секрет копирования не принят")
+    body = await request.json()
+    commands = body.get("commands") if isinstance(body, dict) else None
+    if not isinstance(commands, list):
+        raise HTTPException(status_code=400, detail="нужен список commands")
+    batch = commands[:200]
+    tokens = [str(c.get("tokenId") or c.get("token_id") or "").strip() for c in batch if isinstance(c, dict)]
+    quotes = await asyncio.to_thread(fetch_clob_quotes, [t for t in tokens if t])
+    results = await asyncio.to_thread(CopyBook().apply, batch, quotes, True)
+    return {"results": results}
+
+
+@app.get("/momoney")
+def momoney_page() -> HTMLResponse:
+    return _html_page("momoney.html")
+
+
+@app.get("/api/momoney")
+def momoney_state() -> dict:
+    from app.momoney import MoMoneyBook
+    return MoMoneyBook().summary()
+
+
+@app.get("/pinnacle")
+def pinnacle_page() -> HTMLResponse:
+    return _html_page("pinnacle.html")
+
+
+@app.get("/api/pinnacle")
+def pinnacle_state() -> dict:
+    from app.pinnacle_clv import dashboard_summary
+    return dashboard_summary()
+
+
+@app.get("/weather")
+def weather_page() -> HTMLResponse:
+    return _html_page("weather.html")
+
+
+@app.get("/api/weather")
+def weather_state() -> dict:
+    from app.weather_engine import dashboard_summary
+    return dashboard_summary()
+
+
+@app.get("/barrier")
+def barrier_page() -> HTMLResponse:
+    return _html_page("barrier.html")
+
+
+@app.get("/api/barrier")
+def barrier_state() -> dict:
+    from app.barrier_engine import dashboard_summary
+    return dashboard_summary()
 
 
 def _forecast_brief(conn) -> dict:
@@ -893,6 +1077,29 @@ def _auto_brief(cfg: dict | None, running: bool, watch_verified: bool) -> dict:
     }
 
 
+def _counts(block: dict | None) -> tuple[int, float | None, float | None]:
+    """n, ROI и нижняя граница из статистики ставки. Пустой блок — нули, не цифры другого правила."""
+    block = block or {}
+    lo = block.get("roi_lo")
+    if lo is None:
+        lo = block.get("lo")
+    return block.get("n") or 0, block.get("roi"), lo
+
+
+def _dip_watch_stats(tf_key: str) -> tuple[dict, dict]:
+    """Подбор и проверка того правила просадки, которое шлёт сигнал. Лидер отбора сюда не подставляется."""
+    slot = (state.get("tfs") or {}).get(tf_key) or {}
+    dips = (slot.get("strategies") or {}).get("dips") or {}
+    row = None
+    if tf_key in dip_rules.TOUCH:
+        row = next((item for item in dips.get("rules") or [] if item.get("key") == "touch-5c"), None)
+    elif tf_key in dip_rules.ACTIVE:
+        row = dips.get("active")
+    if not row:
+        return {}, {}
+    return row.get("train") or {}, row.get("test") or {}
+
+
 def _board_row(tf: Timeframe, selection, watch: dict | None, auto_cfg: dict | None, running: bool) -> dict:
     asset, frame, frame_label = _names(tf)
     conn = db.connect(tf.db_path, init=False, shared=False)
@@ -904,6 +1111,8 @@ def _board_row(tf: Timeframe, selection, watch: dict | None, auto_cfg: dict | No
     live = db.live_settled_brief(selection, tf.key)
     watch = watch or {}
     verified = bool(watch.get("verified"))
+    train_n, train_roi, train_lo = _counts(watch.get("train"))
+    test_n, test_roi, test_lo = _counts(watch.get("test"))
     return {
         "key": tf.key,
         "asset": asset,
@@ -917,6 +1126,12 @@ def _board_row(tf: Timeframe, selection, watch: dict | None, auto_cfg: dict | No
             "label": watch.get("label"),
             "entry": watch.get("entry"),
             "verified": verified,
+            "train_n": train_n,
+            "train_roi": train_roi,
+            "train_lo": train_lo,
+            "test_n": test_n,
+            "test_roi": test_roi,
+            "test_lo": test_lo,
         },
     }
 
@@ -932,8 +1147,13 @@ def _board_payload() -> dict:
                 tf = HOST.frames[key]
                 watch = None
                 slot = state.get("tfs", {}).get(tf.key)
-                if tf.key in dip_rules.ACTIVE:
-                    watch = dip_rules.watch_stub(tf.key)
+                if dip_rules.dip_alert(tf.key):
+                    watch = dict(dip_rules.watch_stub(tf.key))
+                    train, test = _dip_watch_stats(tf.key)
+                    if train:
+                        watch["train"] = train
+                    if test:
+                        watch["test"] = test
                 elif slot:
                     watch = (slot["collector"].watch or {})
                     watch = strategies.watch_summary(watch) or watch
@@ -948,23 +1168,24 @@ async def board() -> dict:
     return await asyncio.to_thread(_board_payload)
 
 
+_indicator_lock = threading.Lock()
 _indicator_cache: dict[str, tuple[float, dict]] = {}
 
 
-def _indicator_payload() -> dict:
-    """Покрытие и проверка ряда по каждому режиму. Ордер отсюда не меняется."""
-    now = time.time()
-    hit = _indicator_cache.get("all")
-    if hit and now - hit[0] < 60:
-        return hit[1]
+def _indicator_build() -> dict:
+    """Один проход по режимам. Карта признаков общей базы читается один раз на файл."""
     rows = []
+    features: dict[str, dict] = {}
     for tf in HOST.frames.values():
         conn = db.connect(tf.db_path, init=False, shared=False)
-        same = HOST.market_for(tf).path.resolve() == tf.db_path.resolve()
-        market = conn if same else db.connect(HOST.market_for(tf).path, init=False, shared=False)
+        market_path = HOST.market_for(tf).path.resolve()
+        same = market_path == tf.db_path.resolve()
+        market = conn if same else db.connect(market_path, init=False, shared=False)
         try:
-            report = indicator_report.evaluate(
-                db.forecast_indicator_rows(conn), db.window_feature_map(market))
+            key = str(market_path)
+            if key not in features:
+                features[key] = db.window_feature_map(market)
+            report = indicator_report.evaluate(db.forecast_indicator_rows(conn), features[key])
             method, entry, rule_key, gate_label = strategies.alert_rule_identity(tf)
             gates = indicator_report.evaluate_gates(
                 db.alert_rule_calls(conn, method, entry, rule_key), db.gate_reading_map(conn))
@@ -979,9 +1200,39 @@ def _indicator_payload() -> dict:
             "gates": gates,
             "gate_rule": gate_label,
         })
-    payload = {"rows": rows}
-    _indicator_cache["all"] = (now, payload)
-    return payload
+    return {"rows": rows}
+
+
+def _indicator_payload() -> dict:
+    """Покрытие и проверка ряда по каждому режиму. Ордер отсюда не меняется.
+
+    Пока проход читает базы, повторный опрос получает уже готовый ответ и второй
+    проход не начинает. Иначе каждая минута страницы открывает свой обход всех
+    режимов и отбирает процессор у подбора стратегий.
+    """
+    now = time.time()
+    hit = _indicator_cache.get("all")
+    if hit and now - hit[0] < 60:
+        return hit[1]
+    if not _indicator_lock.acquire(blocking=False):
+        if hit:
+            return hit[1]
+        with _indicator_lock:
+            hit = _indicator_cache.get("all")
+            if hit:
+                return hit[1]
+            payload = _indicator_build()
+            _indicator_cache["all"] = (time.time(), payload)
+            return payload
+    try:
+        hit = _indicator_cache.get("all")
+        if hit and time.time() - hit[0] < 60:
+            return hit[1]
+        payload = _indicator_build()
+        _indicator_cache["all"] = (time.time(), payload)
+        return payload
+    finally:
+        _indicator_lock.release()
 
 
 @app.get("/api/indicators")
@@ -1420,6 +1671,21 @@ def strategies_report(tf: str = Query("5m", pattern=_TF_RE)) -> dict:
     """Сравнение стратегий: пересчитывается в фоне раз в MAINTENANCE_EVERY секунд."""
     frame = _frame(tf)
     return _slot(frame).get("strategies") or strategies.evaluate([], tf=frame)
+
+
+@app.get("/api/exchange-rules")
+def exchange_rules_report() -> dict:
+    """fng_contrarian и nr7_breakout по окнам BTC. Автоставку не включает."""
+    cached = state.get("exchange_rules")
+    if cached:
+        return cached
+    return {
+        "pending": True,
+        "orders": False,
+        "generated_at": None,
+        "rules": [],
+        "note": "Разбор ещё считается. В ордера эти правила не идут.",
+    }
 
 
 @app.get("/api/effectiveness")

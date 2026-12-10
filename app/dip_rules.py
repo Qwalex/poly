@@ -2,8 +2,9 @@
 
 Сторона фиксируется по котировке в момент замка. Покупка — позже, если та же сторона
 всё ещё фаворит и подешевела не меньше чем на заданную величину. Цена — середина стакана
-из price_ticks. Подбор — первые 2/3 окон, проверка — последняя треть. Лидер один, по
-n × нижняя граница на подборе. Совет «Что делать» отсюда не берётся.
+из price_ticks. Подбор — первые 2/3 окон, проверка — последняя треть. Лидер один: среди правил
+с нижней границей выше нуля побеждает самое ровное, не самое доходное.
+Совет «Что делать» отсюда не берётся.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import math
 import sqlite3
 
 from app.i18n import tr
+from app.strategies import stability_rank
 
 MIN_BETS = 30
 TRAIN_SHARE = 2 / 3
@@ -44,11 +46,16 @@ RULES: tuple[Rule, ...] = (
 )
 assert len(RULES) == 15
 
-# Лучшие параметры полной истории: BTC отобран на подборе, проверка на 0,8 пункта ниже нуля.
-# ETH — ближайшая пара, на подборе граница тоже ниже нуля. Оба сигнала идут как непроверенные.
+# BTC 5m: параметры отобраны на подборе, проверка на 0,8 пункта ниже нуля. Сигнал непроверенный.
 ACTIVE: dict[str, tuple[int, float]] = {
     "5m": (75, 0.04),
-    "eth-5m": (120, 0.06),
+}
+# XRP и ETH 5m: замок по первой цене, первое касание −5¢ между 60 и 150 с.
+# На обеих частях средний ROI плюсовой, нижняя граница ниже нуля. Сигнал непроверенный.
+# У ETH это уведомление вместо модели через 3 минуты с уверенностью от 70%.
+TOUCH: dict[str, tuple[int, int, float]] = {
+    "xrp-5m": (60, 150, 0.05),
+    "eth-5m": (60, 150, 0.05),
 }
 
 
@@ -59,8 +66,37 @@ def active_label(entry: int, dip: float) -> str:
     )
 
 
+def touch_label(lo: int, hi: int, dip: float) -> str:
+    return tr(
+        "opening side, first touch between {lo} and {hi}s if it is still the favorite and at least {cents:.0f}¢ cheaper",
+        lo=lo, hi=hi, cents=dip * 100,
+    )
+
+
+def dip_alert(key: str) -> bool:
+    """Режим, чьё уведомление — просадка фаворита, а не модель или замороженная связка."""
+    return key in ACTIVE or key in TOUCH
+
+
+def entry_open(watch: dict, offset: int, tolerance: int) -> bool:
+    """Секунда, в которую живой тик может купить просадку. Скан — весь интервал, иначе окно допуска."""
+    scan = watch.get("scan")
+    if scan:
+        lo, hi = scan
+        return lo <= offset < hi
+    entry = watch.get("entry")
+    return entry is not None and entry <= offset < entry + tolerance
+
+
 def watch_stub(key: str) -> dict:
     """Уведомление по просадке. verified ложь: нижняя граница проверки не выше нуля."""
+    if key in TOUCH:
+        lo, hi, dip = TOUCH[key]
+        return {
+            "method": "market", "entry": lo, "rule": ["dip", dip], "trend": None,
+            "label": touch_label(lo, hi, dip), "verified": False, "alert_source": "dip",
+            "kind": "dip", "dip": dip, "scan": (lo, hi),
+        }
     entry, dip = ACTIVE[key]
     return {
         "method": "market", "entry": entry, "rule": ["dip", dip], "trend": None,
@@ -100,7 +136,7 @@ def _stats(bets: list[tuple[float, float]]) -> dict:
     return {
         "n": n, "wins": int(wins), "hit": wins / n,
         "px": sum(p for _, p in bets) / n,
-        "roi": mean, "roi_lo": mean - half, "roi_hi": mean + half,
+        "roi": mean, "roi_lo": mean - half, "roi_hi": mean + half, "roi_sd": sd,
     }
 
 
@@ -230,7 +266,7 @@ def evaluate(conn: sqlite3.Connection, window: int = WINDOW,
     active_row = next((r for r in scored if r["key"] == "active"), None)
     scored = [r for r in scored if r["key"] != "active"]
     ranked = [r for r in scored if r["selected"]]
-    ranked.sort(key=lambda r: r["train"]["n"] * r["train"]["roi_lo"], reverse=True)
+    ranked.sort(key=lambda r: stability_rank(r["train"]), reverse=True)
     leader = None
     if ranked:
         best = ranked[0]

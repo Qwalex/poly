@@ -188,12 +188,17 @@ def _split_at(calls: list[dict]) -> int | None:
     return starts[int(len(starts) * 2 / 3)]
 
 
-def _train_pick(items: list[dict]) -> dict | None:
-    """Лидер подбора: n и нижняя граница ROI на первых 2/3 окон. Нулевая граница не становится −1."""
+def _train_pick(items: list[dict], *, need_test: bool = False) -> dict | None:
+    """Лидер подбора: самая ровная доходность на первых 2/3 окон. Журнал ставку не включает.
+
+    need_test: проверка уже содержит окна, связка с нулём ставок на ней лидером не становится.
+    """
     ok = [i for i in items if i["train"].get("n", 0) >= MIN_BETS and _lo(i["train"]) is not None]
+    if need_test:
+        ok = [i for i in ok if (i["test"].get("n") or 0) > 0]
     if not ok:
         return None
-    return max(ok, key=lambda i: i["train"]["n"] * _lo(i["train"]))
+    return max(ok, key=lambda i: strategies.stability_rank(i["train"]))
 
 
 def _trend_tests(groups: dict[tuple, list[dict]], cut: int | None) -> list[dict]:
@@ -267,24 +272,29 @@ def _strategies_report(calls: list[dict], recent_from: int) -> dict:
             "verified": False,
         })
     eligible = [c for c in ranked if c["train"].get("n", 0) >= MIN_BETS and _lo(c["train"]) is not None]
-    eligible.sort(key=lambda c: c["train"]["n"] * _lo(c["train"]), reverse=True)
+    eligible.sort(key=lambda c: strategies.stability_rank(c["train"]), reverse=True)
     # Подтверждён только лидер подбора. Победитель, найденный по проверке, рабочей стратегией не считается.
-    best = eligible[0] if eligible else None
+    # Ноль ставок на уже открытой проверке лидером не считается: мёртвый поток иначе остаётся первым.
+    need_test = cut is not None
+    shown = [c for c in eligible if (c["test"].get("n") or 0) > 0] if need_test else eligible
+    best = shown[0] if shown else None
     if best and best["test"].get("n", 0) >= MIN_BETS and (_lo(best["test"]) or 0) > 0:
         best["verified"] = True
+    # Короткий журнал без отсечки показывает и связки без проверки. С отсечкой пустая проверка в топ не входит.
+    top = shown[:20] if need_test or shown else ranked[:20]
     by_trend: dict[str, list[dict]] = {k: [] for k in ("none", "up", "down", "with", "against", "other")}
     for item in ranked:
         by_trend.setdefault(_trend_mode(item["trend_key"]), []).append(item)
     return {
         "split_at": cut,
-        "top": (eligible or ranked)[:20],
+        "top": top,
         "best": best,
-        "best_no_trend": _train_pick(by_trend.get("none") or []),
-        "best_up": _train_pick(by_trend.get("up") or []),
-        "best_down": _train_pick(by_trend.get("down") or []),
-        "best_with_trend": _train_pick(by_trend.get("with") or []),
-        "best_against_trend": _train_pick(by_trend.get("against") or []),
-        "by_trend": {k: {"n_strategies": len(v), "best": _train_pick(v)}
+        "best_no_trend": _train_pick(by_trend.get("none") or [], need_test=need_test),
+        "best_up": _train_pick(by_trend.get("up") or [], need_test=need_test),
+        "best_down": _train_pick(by_trend.get("down") or [], need_test=need_test),
+        "best_with_trend": _train_pick(by_trend.get("with") or [], need_test=need_test),
+        "best_against_trend": _train_pick(by_trend.get("against") or [], need_test=need_test),
+        "by_trend": {k: {"n_strategies": len(v), "best": _train_pick(v, need_test=need_test)}
                      for k, v in by_trend.items() if k != "other"},
         "trend_tests": _trend_tests(groups, cut),
         "ensemble": _ensemble(calls),
@@ -386,12 +396,13 @@ def for_timeframe(conn: sqlite3.Connection, tf: Timeframe) -> dict:
     }
 
 
-def report(conns: dict[str, sqlite3.Connection]) -> dict:
-    """conns: key режима → соединение с его базой."""
+def report(conns: dict[str, sqlite3.Connection], frames: dict[str, Timeframe] | None = None) -> dict:
+    """conns: key режима → соединение с его базой. frames — те же режимы, включая ETH, SOL, XRP и золото."""
     by_tf = {}
     vectors = []
     summaries = []
-    for key, tf in TIMEFRAMES.items():
+    catalog = frames if frames is not None else TIMEFRAMES
+    for key, tf in catalog.items():
         conn = conns.get(key)
         if conn is None:
             continue

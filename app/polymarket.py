@@ -449,6 +449,17 @@ class PolymarketClient:
                     return outcome
         return None
 
+    async def resolved_token(self, condition_id: str) -> str | None:
+        """Токен-победитель любого рынка. None, пока биржа победителя не отметила."""
+        data = await self._request("GET", f"{CLOB}/markets/{condition_id}")
+        if not isinstance(data, dict) or "_error" in data:
+            return None
+        for token in data.get("tokens") or []:
+            if token.get("winner"):
+                found = str(token.get("token_id") or token.get("tokenId") or "").strip()
+                return found or None
+        return None
+
     async def prices_history(self, token: str, start_ts: int, end_ts: int) -> list[tuple[int, float]]:
         data = await self._request(
             "GET",

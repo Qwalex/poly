@@ -1,0 +1,651 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Демо окон</title>
+  <link rel="stylesheet" href="/static/style.css?v=19">
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 16px 0; }
+    .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .copy-stats strong { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+    .feed-bar { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; align-items: center; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); font-size: 13px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--down); }
+    .dot.ok { background: var(--up); }
+    .dot.warn { background: #e5a000; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .up { color: var(--up); }
+    .down { color: var(--down); }
+    .live-prices { display: flex; gap: 24px; margin: 8px 0; }
+    .live-prices strong { font-size: 28px; font-variant-numeric: tabular-nums; }
+    .live-chart { width: 100%; height: 140px; display: block; }
+    .lives { display: grid; gap: 12px; }
+    @media (min-width: 1100px) { .lives { grid-template-columns: 1fr 1fr; } }
+    main { padding: 8px 24px 40px; }
+    .order-pill { margin-top: 6px; padding: 6px 10px; border-radius: 8px; border: 1px dashed var(--border); font-size: 13px; }
+
+    /* TradingView-style equity chart toolbar & container */
+    .tv-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .tv-group { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .tv-btn {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+    }
+    .tv-btn:hover { color: var(--text); border-color: #3b4354; }
+    .tv-btn.active { background: #263042; color: #e6e8ec; border-color: var(--accent); }
+    .tv-wrap { position: relative; width: 100%; height: 340px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #131722; }
+    .tv-hud {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      z-index: 5;
+      pointer-events: none;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 10px;
+      font-variant-numeric: tabular-nums;
+      background: rgba(19, 23, 34, 0.78);
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    .tv-hud strong { font-size: 18px; }
+    .tv-hint { font-size: 11px; color: var(--muted); margin-top: 6px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  </style>
+</head>
+<body>
+<header>
+  <div class="header-main">
+    <h1>Демо окон</h1>
+    <a class="overview-link" href="/">к рынкам</a>
+    <a class="overview-link" href="/copy">копирование</a>
+    <a class="overview-link" href="/pinnacle">pinnacle</a>
+    <a class="overview-link" href="/weather">погода</a>
+    <a class="overview-link" href="/barrier">барьеры</a>
+  </div>
+  <div class="muted small">Самостоятельная бумажная мейкер-стратегия на 100 $ (BTC 15m, 1h, 4h, 1d и ETH 15m — коридор 0,42–0,58; 5m только сбор ws_ticks). Не связана с копированием. Потоки Bitstamp/Deribit/Binance WS и Polymarket CLOB WS, фильтр токсичного потока, ступенчатый хедж 0,96 → 0,99, стоп-продажа односторонней ноги в bid ≤ 0,25 и виртуальный MERGE после положительного замка. Живые ордера не отправляются.</div>
+</header>
+<main>
+  <div class="feed-bar" id="feeds"></div>
+  <div class="lives" id="lives"></div>
+  <article class="card">
+    <div class="card-head">
+      <h2>Баланс (TradingView)</h2>
+      <span class="muted small" id="equity-now"></span>
+    </div>
+    <div class="tv-toolbar">
+      <div class="tv-group" id="tv-ranges">
+        <button class="tv-btn" data-range="900">15м</button>
+        <button class="tv-btn" data-range="3600">1ч</button>
+        <button class="tv-btn" data-range="21600">6ч</button>
+        <button class="tv-btn" data-range="86400">24ч</button>
+        <button class="tv-btn active" data-range="all">Всё</button>
+      </div>
+      <div class="tv-group" id="tv-modes">
+        <button class="tv-btn active" data-mode="baseline">Область (±100$)</button>
+        <button class="tv-btn" data-mode="line">Линия</button>
+        <button class="tv-btn" data-mode="candles">Свечи 5м</button>
+        <button class="tv-btn active" id="tv-markers-btn">Сделки</button>
+        <button class="tv-btn" id="tv-fit-btn">Авто</button>
+      </div>
+    </div>
+    <div class="tv-wrap" id="equity-wrap">
+      <div class="tv-hud" id="tv-hud"></div>
+      <div id="equity" style="width:100%;height:100%;"></div>
+    </div>
+    <div class="tv-hint">
+      <span>Колесо мыши — масштаб · Зажать и тянуть — прокрутка · Шкала цены справа — растянуть Y · Двойной клик — автоподгонка</span>
+      <span id="tv-ohlc-meta"></span>
+    </div>
+  </article>
+  <section class="copy-stats" id="stats"></section>
+  <article class="card">
+    <div class="card-head"><h2>Разбивка профита (закрытые окна)</h2></div>
+    <div id="split"></div>
+  </article>
+  <article class="card">
+    <div class="card-head"><h2>Виртуальные лимитные ордера</h2></div>
+    <div id="orders"></div>
+  </article>
+  <article class="card">
+    <div class="card-head"><h2>Открытые</h2></div>
+    <div id="open"></div>
+  </article>
+  <article class="card">
+    <div class="card-head"><h2>Окна</h2></div>
+    <div id="recent"></div>
+  </article>
+  <article class="card">
+    <div class="card-head"><h2>Закрытые</h2></div>
+    <div id="closed"></div>
+  </article>
+</main>
+<script>
+const money = (value) => value == null ? "—" : Number(value).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " $";
+const signed = (value) => {
+  const number = Number(value || 0);
+  const text = Math.abs(number).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " $";
+  return `<span class="${tone(number)}">${number > 0 ? "+" : number < 0 ? "−" : ""}${text}</span>`;
+};
+const tone = (value) => value > 0 ? "up" : value < 0 ? "down" : "";
+const when = (ts) => ts ? new Date(ts * 1000).toLocaleString("ru-RU", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" }) : "—";
+const hm = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }) : "—";
+const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+const px = (value) => value == null ? "—" : Number(value).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const left = (mins) => {
+  const total = Math.max(0, Math.round(Number(mins) * 60));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return minutes ? `${minutes} мин ${String(seconds).padStart(2, "0")} с` : `${seconds} с`;
+};
+
+function chart(live, ticks) {
+  const width = 640;
+  const height = 140;
+  const leftPad = 28;
+  const rightPad = 8;
+  const top = 8;
+  const bottom = 22;
+  const span = Math.max(1, live.end_ts - live.start_ts);
+  const xOf = (minsLeft) => leftPad + ((span - Math.max(0, minsLeft) * 60) / span) * (width - leftPad - rightPad);
+  const yOf = (price) => top + (1 - Math.min(1, Math.max(0, price))) * (height - top - bottom);
+  const line = (key) => ticks
+    .filter((row) => row[key] != null && row.mins_left != null)
+    .map((row) => `${xOf(row.mins_left).toFixed(1)},${yOf(row[key]).toFixed(1)}`)
+    .join(" ");
+  const nowX = xOf(live.mins_left);
+  const bandTop = yOf(0.58);
+  const bandBottom = yOf(0.42);
+  const name = String(live.frame || "").endsWith("1d")
+    ? "дневного"
+    : String(live.frame || "").endsWith("4h")
+    ? "четырёхчасового"
+    : String(live.frame || "").endsWith("1h")
+    ? "часового"
+    : String(live.frame || "").endsWith("15m") ? "пятнадцатиминутного" : "пятиминутного";
+  return `<svg class="live-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Цены Up и Down внутри ${name} окна">
+    <rect x="${leftPad}" y="${bandTop}" width="${width - leftPad - rightPad}" height="${Math.max(0, bandBottom - bandTop)}" fill="currentColor" opacity="0.08"></rect>
+    <line x1="${nowX}" y1="${top}" x2="${nowX}" y2="${height - bottom}" stroke="currentColor" stroke-width="1" opacity="0.45"></line>
+    <polyline points="${line("up_ask")}" fill="none" stroke="var(--up)" stroke-width="2"></polyline>
+    <polyline points="${line("down_ask")}" fill="none" stroke="var(--down)" stroke-width="2"></polyline>
+    <text x="${leftPad}" y="${height - 6}" fill="currentColor" opacity="0.6" font-size="11">${hm(live.start_ts)}</text>
+    <text x="${width - rightPad}" y="${height - 6}" fill="currentColor" opacity="0.6" font-size="11" text-anchor="end">${hm(live.end_ts)}</text>
+  </svg>`;
+}
+
+/* ---------- Interactive TradingView Lightweight Charts equity widget ---------- */
+const tvState = {
+  chart: null,
+  series: null,
+  baseLine: null,
+  mode: "baseline",
+  range: "all",
+  showMarkers: true,
+  fittedOnce: false,
+  startCash: 100,
+  lastPoints: [],
+  lastMarkers: [],
+  hovering: false,
+};
+
+const TZ_OFFSET_SEC = -new Date().getTimezoneOffset() * 60;
+
+function toLocalSec(iso) {
+  const ms = new Date(iso).getTime();
+  if (!Number.isFinite(ms)) return null;
+  return Math.floor(ms / 1000) + TZ_OFFSET_SEC;
+}
+
+function formatTvTime(localSec) {
+  const utcSec = localSec - TZ_OFFSET_SEC;
+  return new Date(utcSec * 1000).toLocaleString("ru-RU", {
+    day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
+}
+
+function normalizePoints(rawPoints) {
+  const map = new Map();
+  for (const row of rawPoints || []) {
+    const t = toLocalSec(row.observed_at);
+    const v = Number(row.equity);
+    if (t == null || !Number.isFinite(v)) continue;
+    map.set(t, v);
+  }
+  return Array.from(map.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([time, value]) => ({ time, value }));
+}
+
+function buildCandles(points, stepSec = 300) {
+  const buckets = new Map();
+  for (const pt of points) {
+    const bucket = Math.floor(pt.time / stepSec) * stepSec;
+    const cur = buckets.get(bucket);
+    if (!cur) {
+      buckets.set(bucket, { time: bucket, open: pt.value, high: pt.value, low: pt.value, close: pt.value });
+    } else {
+      cur.high = Math.max(cur.high, pt.value);
+      cur.low = Math.min(cur.low, pt.value);
+      cur.close = pt.value;
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+}
+
+function buildMarkers(rawMarkers, seriesData) {
+  if (!tvState.showMarkers || !rawMarkers.length || !seriesData.length) return [];
+  const times = seriesData.map((d) => d.time);
+  const out = [];
+  for (const m of rawMarkers) {
+    const t = toLocalSec(m.observed_at);
+    if (t == null) continue;
+    let best = times[0];
+    let bestDiff = Math.abs(times[0] - t);
+    for (let i = 1; i < times.length; i++) {
+      const diff = Math.abs(times[i] - t);
+      if (diff < bestDiff) { bestDiff = diff; best = times[i]; }
+    }
+    const pnl = Number(m.pnl || 0);
+    out.push({
+      time: best,
+      position: pnl >= 0 ? "aboveBar" : "belowBar",
+      color: pnl >= 0 ? "#22c55e" : "#ef4444",
+      shape: pnl >= 0 ? "arrowUp" : "arrowDown",
+      text: `${pnl >= 0 ? "+" : "−"}${Math.abs(pnl).toFixed(2)}$`,
+    });
+  }
+  return out.sort((a, b) => a.time - b.time);
+}
+
+function renderHud(val, timeSec, candle) {
+  const hud = document.getElementById("tv-hud");
+  if (val == null) {
+    hud.innerHTML = `<span class="muted">Ожидание данных…</span>`;
+    return;
+  }
+  const diff = val - tvState.startCash;
+  const pct = tvState.startCash > 0 ? (diff / tvState.startCash) * 100 : 0;
+  const cls = tone(diff);
+  const sign = diff > 0 ? "+" : diff < 0 ? "−" : "";
+  const ohlc = candle
+    ? `<span class="muted">O ${candle.open.toFixed(2)} · H ${candle.high.toFixed(2)} · L ${candle.low.toFixed(2)} · C ${candle.close.toFixed(2)}</span>`
+    : "";
+  const tsText = timeSec != null ? `<span class="muted">${formatTvTime(timeSec)}</span>` : "";
+  hud.innerHTML = `<strong>${money(val)}</strong><span class="${cls}">${sign}${Math.abs(diff).toFixed(2)} $ (${sign}${Math.abs(pct).toFixed(2)}%)</span>${ohlc}${tsText}`;
+}
+
+function fallbackSvgChart(points) {
+  const el = document.getElementById("equity");
+  if (!points.length) { el.innerHTML = "<p class='muted' style='padding:16px'>Баланс ещё не отмечен.</p>"; return; }
+  const width = 640, height = 320, leftPad = 48, rightPad = 12, top = 28, bottom = 26;
+  const values = points.map((p) => p.value);
+  const times = points.map((p) => p.time);
+  let low = Math.min(tvState.startCash, ...values);
+  let high = Math.max(tvState.startCash, ...values);
+  if (high - low < 1) { low -= 0.5; high += 0.5; }
+  const span = Math.max(1, times[times.length - 1] - times[0]);
+  const xOf = (t) => leftPad + ((t - times[0]) / span) * (width - leftPad - rightPad);
+  const yOf = (v) => top + (1 - (v - low) / (high - low)) * (height - top - bottom);
+  const line = points.map((p) => `${xOf(p.time).toFixed(1)},${yOf(p.value).toFixed(1)}`).join(" ");
+  const base = yOf(tvState.startCash);
+  el.innerHTML = `<svg viewBox="0 0 ${width} ${height}" style="width:100%;height:100%;display:block">
+    <line x1="${leftPad}" y1="${base}" x2="${width - rightPad}" y2="${base}" stroke="#60a5fa" stroke-width="1" opacity="0.45" stroke-dasharray="4 4"></line>
+    <polyline points="${line}" fill="none" stroke="#22c55e" stroke-width="2"></polyline>
+    <text x="6" y="${yOf(high) + 10}" fill="#8b93a3" font-size="11">${high.toFixed(2)}</text>
+    <text x="6" y="${yOf(low)}" fill="#8b93a3" font-size="11">${low.toFixed(2)}</text>
+  </svg>`;
+}
+
+function createSeries() {
+  if (!tvState.chart) return;
+  if (tvState.series) {
+    tvState.chart.removeSeries(tvState.series);
+    tvState.series = null;
+    tvState.baseLine = null;
+  }
+  if (tvState.mode === "baseline") {
+    tvState.series = tvState.chart.addBaselineSeries({
+      baseValue: { type: "price", price: tvState.startCash },
+      topLineColor: "#22c55e",
+      topFillColor1: "rgba(34, 197, 94, 0.28)",
+      topFillColor2: "rgba(34, 197, 94, 0.02)",
+      bottomLineColor: "#ef4444",
+      bottomFillColor1: "rgba(239, 68, 68, 0.02)",
+      bottomFillColor2: "rgba(239, 68, 68, 0.30)",
+      lineWidth: 2,
+      priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+    });
+  } else if (tvState.mode === "line") {
+    tvState.series = tvState.chart.addLineSeries({
+      color: "#60a5fa",
+      lineWidth: 2,
+      priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+    });
+  } else {
+    tvState.series = tvState.chart.addCandlestickSeries({
+      upColor: "#22c55e",
+      downColor: "#ef4444",
+      borderUpColor: "#22c55e",
+      borderDownColor: "#ef4444",
+      wickUpColor: "#22c55e",
+      wickDownColor: "#ef4444",
+      priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+    });
+  }
+  tvState.baseLine = tvState.series.createPriceLine({
+    price: tvState.startCash,
+    color: "rgba(96, 165, 250, 0.55)",
+    lineWidth: 1,
+    lineStyle: LightweightCharts.LineStyle.Dashed,
+    axisLabelVisible: true,
+    title: "Старт 100 $",
+  });
+}
+
+function initTvChart() {
+  if (tvState.chart || typeof window.LightweightCharts === "undefined") return;
+  const container = document.getElementById("equity");
+  tvState.chart = LightweightCharts.createChart(container, {
+    width: container.clientWidth || 640,
+    height: container.clientHeight || 340,
+    layout: {
+      background: { type: "solid", color: "#131722" },
+      textColor: "#b2b5be",
+      fontFamily: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    },
+    grid: {
+      vertLines: { color: "rgba(42, 46, 57, 0.6)" },
+      horzLines: { color: "rgba(42, 46, 57, 0.6)" },
+    },
+    crosshair: {
+      mode: LightweightCharts.CrosshairMode.Normal,
+      vertLine: { color: "rgba(96, 165, 250, 0.6)", labelBackgroundColor: "#263042" },
+      horzLine: { color: "rgba(96, 165, 250, 0.6)", labelBackgroundColor: "#263042" },
+    },
+    rightPriceScale: {
+      borderColor: "#2a2e39",
+      scaleMargins: { top: 0.16, bottom: 0.12 },
+    },
+    timeScale: {
+      borderColor: "#2a2e39",
+      timeVisible: true,
+      secondsVisible: true,
+      rightOffset: 6,
+      minBarSpacing: 2,
+    },
+    handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+    handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
+  });
+  createSeries();
+
+  tvState.chart.subscribeCrosshairMove((param) => {
+    if (!param || !param.time || !param.seriesData || !tvState.series) {
+      tvState.hovering = false;
+      const last = tvState.lastPoints[tvState.lastPoints.length - 1];
+      if (last) renderHud(last.value, last.time, null);
+      return;
+    }
+    const point = param.seriesData.get(tvState.series);
+    if (!point) {
+      tvState.hovering = false;
+      const last = tvState.lastPoints[tvState.lastPoints.length - 1];
+      if (last) renderHud(last.value, last.time, null);
+      return;
+    }
+    tvState.hovering = true;
+    if (tvState.mode === "candles" && point.close != null) {
+      renderHud(point.close, param.time, point);
+    } else if (point.value != null) {
+      renderHud(point.value, param.time, null);
+    }
+  });
+
+  const ro = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const { width, height } = entry.contentRect;
+      if (width > 0 && height > 0 && tvState.chart) {
+        tvState.chart.applyOptions({ width: Math.floor(width), height: Math.floor(height) });
+      }
+    }
+  });
+  ro.observe(document.getElementById("equity-wrap"));
+}
+
+function applyRange(forceFit = false) {
+  if (!tvState.chart || !tvState.lastPoints.length) return;
+  const ts = tvState.chart.timeScale();
+  if (tvState.range === "all") {
+    if (forceFit) ts.fitContent();
+    return;
+  }
+  const sec = Number(tvState.range);
+  const lastTime = tvState.lastPoints[tvState.lastPoints.length - 1].time;
+  const firstTime = tvState.lastPoints[0].time;
+  const from = Math.max(firstTime, lastTime - sec);
+  ts.setVisibleRange({ from, to: lastTime + Math.max(15, Math.floor(sec * 0.04)) });
+}
+
+function updateEquityChart(rawPoints, rawMarkers, startCash) {
+  tvState.startCash = Number(startCash || 100);
+  const points = normalizePoints(rawPoints);
+  tvState.lastPoints = points;
+  tvState.lastMarkers = rawMarkers || [];
+
+  const meta = document.getElementById("tv-ohlc-meta");
+  if (points.length) {
+    const vals = points.map((p) => p.value);
+    meta.textContent = `Мин: ${Math.min(...vals).toFixed(2)} $ · Макс: ${Math.max(...vals).toFixed(2)} $ · Точек: ${points.length}`;
+  } else {
+    meta.textContent = "";
+  }
+
+  if (typeof window.LightweightCharts === "undefined") {
+    fallbackSvgChart(points);
+    const last = points[points.length - 1];
+    renderHud(last ? last.value : null, last ? last.time : null, null);
+    return;
+  }
+  initTvChart();
+  if (!tvState.series) return;
+
+  const data = tvState.mode === "candles" ? buildCandles(points, 300) : points;
+  tvState.series.setData(data);
+  tvState.series.setMarkers(buildMarkers(tvState.lastMarkers, data));
+
+  if (!tvState.fittedOnce && data.length) {
+    applyRange(true);
+    tvState.fittedOnce = true;
+  } else if (tvState.range !== "all") {
+    applyRange(false);
+  }
+  if (!tvState.hovering) {
+    const last = points[points.length - 1];
+    renderHud(last ? last.value : null, last ? last.time : null, null);
+  }
+}
+
+document.getElementById("tv-ranges").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-range]");
+  if (!btn) return;
+  tvState.range = btn.dataset.range;
+  document.querySelectorAll("#tv-ranges .tv-btn").forEach((b) => b.classList.toggle("active", b === btn));
+  applyRange(true);
+});
+
+document.getElementById("tv-modes").addEventListener("click", (ev) => {
+  const modeBtn = ev.target.closest("button[data-mode]");
+  if (modeBtn) {
+    tvState.mode = modeBtn.dataset.mode;
+    document.querySelectorAll("#tv-modes button[data-mode]").forEach((b) => b.classList.toggle("active", b === modeBtn));
+    createSeries();
+    updateEquityChart(tvState.lastPoints.map((p) => ({ observed_at: new Date((p.time - TZ_OFFSET_SEC) * 1000).toISOString(), equity: p.value })), tvState.lastMarkers, tvState.startCash);
+    applyRange(true);
+    return;
+  }
+  if (ev.target.id === "tv-markers-btn") {
+    tvState.showMarkers = !tvState.showMarkers;
+    ev.target.classList.toggle("active", tvState.showMarkers);
+    if (tvState.series) {
+      const data = tvState.mode === "candles" ? buildCandles(tvState.lastPoints, 300) : tvState.lastPoints;
+      tvState.series.setMarkers(buildMarkers(tvState.lastMarkers, data));
+    }
+    return;
+  }
+  if (ev.target.id === "tv-fit-btn") {
+    tvState.range = "all";
+    document.querySelectorAll("#tv-ranges .tv-btn").forEach((b) => b.classList.toggle("active", b.dataset.range === "all"));
+    if (tvState.chart) tvState.chart.timeScale().fitContent();
+  }
+});
+
+function table(columns, rows) {
+  if (!rows.length) return "<p class='muted'>Пока пусто.</p>";
+  const head = "<tr>" + columns.map((col) => `<th class="${col.num ? "num" : ""}">${col.label}</th>`).join("") + "</tr>";
+  const body = rows.map((row) => "<tr>" + columns.map((col) => `<td class="${col.num ? "num" : ""}">${col.cell(row)}</td>`).join("") + "</tr>").join("");
+  return "<div style='overflow-x:auto'><table>" + head + body + "</table></div>";
+}
+
+function renderFeeds(feeds, wsTicks, wsByFrame) {
+  const f = feeds || {};
+  const bsDot = f.bitstamp ? "ok" : "";
+  const dbDot = f.deribit ? "ok" : "";
+  const binDot = f.binance ? "ok" : "";
+  const clobDot = f.clob ? "ok" : "";
+  const btcText = f.btc == null ? "—" : Number(f.btc).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) + " $";
+  const ethText = f.eth == null ? "—" : Number(f.eth).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) + " $";
+  const d3Text = f.d_btc_3s == null ? "" : ` (3с: ${f.d_btc_3s >= 0 ? "+" : ""}${f.d_btc_3s} $, σ₁с: ${f.sigma_1s ?? "—"})`;
+  const toxParts = [];
+  if (f.toxic) toxParts.push(`BTC → падает ${f.toxic}`);
+  if (f.eth_toxic) toxParts.push(`ETH → падает ${f.eth_toxic}`);
+  const toxBadge = toxParts.length
+    ? `<span class="badge"><span class="dot warn"></span>Токсичный поток: ${toxParts.join(", ")}</span>`
+    : `<span class="badge"><span class="dot ok"></span>Потоки BTC/ETH спокойны</span>`;
+  const by = wsByFrame || {};
+  const nowSec = Date.now() / 1000;
+  const w5 = by["5m"];
+  const dot5 = w5 && (nowSec - Number(w5.last_ts || 0)) <= 10 ? "ok" : "";
+  const parts = ["15m", "1h", "4h", "1d", "eth-15m"]
+    .filter((k) => by[k])
+    .map((k) => `${k}: ${by[k].windows} ок.`);
+  const bg5Badge = w5
+    ? `<span class="badge"><span class="dot ${dot5}"></span>5m фон (ws_ticks): ${w5.windows} ок. (${Number(w5.rows).toLocaleString("ru-RU")})</span>`
+    : `<span class="badge"><span class="dot"></span>5m фон: нет тиков</span>`;
+  return `
+    <span class="badge"><span class="dot ${bsDot}"></span>Bitstamp WS (~20мс)</span>
+    <span class="badge"><span class="dot ${dbDot}"></span>Deribit WS (~28мс)</span>
+    <span class="badge"><span class="dot ${binDot}"></span>Binance WS</span>
+    <span class="badge"><span class="dot ${clobDot}"></span>CLOB WS</span>
+    <span class="badge">BTC ${btcText}${d3Text} · ETH ${ethText}</span>
+    ${toxBadge}
+    ${bg5Badge}
+    <span class="badge">ws_ticks: ${Number(wsTicks || 0).toLocaleString("ru-RU")}${parts.length ? " · " + parts.join(" · ") : ""}</span>
+  `;
+}
+
+async function paint() {
+  const data = await fetch("/api/momoney", { cache: "no-store" }).then((response) => response.json());
+  document.getElementById("feeds").innerHTML = renderFeeds(data.feeds, data.wsTicks, data.wsByFrame);
+  const split = data.split || {};
+  const stats = [
+    ["Свободно", money(data.cash)],
+    ["Оценка счёта", money(data.equity)],
+    ["Лот входа (~2%)", money(data.mainStake)],
+    ["Мин. хедж", money(data.hedgeStake)],
+    ["Открыто позиций", String((data.open || []).length)],
+    ["Активных лимиток", String((data.orders || []).length)],
+  ];
+  document.getElementById("stats").innerHTML = stats.map(([name, value]) => `<article><span class="muted small">${name}</span><strong>${value}</strong></article>`).join("");
+  document.getElementById("equity-now").textContent = money(data.equity);
+  updateEquityChart(data.curve || [], data.markers || [], data.start || 100);
+
+  const frameName = (frame) => ({
+    "5m": "Биткоин 5 минут",
+    "15m": "Биткоин 15 минут",
+    "1h": "Биткоин 1 час",
+    "4h": "Биткоин 4 часа",
+    "1d": "Биткоин 1 день",
+    "eth-5m": "Эфир 5 минут",
+    "eth-15m": "Эфир 15 минут",
+    "sol-5m": "Solana 5 минут",
+    "sol-15m": "Solana 15 минут",
+    "xrp-5m": "XRP 5 минут",
+    "xrp-15m": "XRP 15 минут",
+  }[frame] || frame);
+
+  const splitRows = [
+    { label: "Всего", ...split },
+    ...(Object.entries(split.byFrame || {}).map(([fr, val]) => ({ label: frameName(fr), ...val }))),
+  ];
+  document.getElementById("split").innerHTML = table([
+    { label: "Сегмент", cell: (r) => r.label },
+    { label: "Собранные пары", num: true, cell: (r) => `${r.pairedCount || 0} (${signed(r.pairedPnl)})` },
+    { label: "Односторонние", num: true, cell: (r) => `${r.oneSidedCount || 0} (${signed(r.oneSidedPnl)})` },
+    { label: "Парный край", num: true, cell: (r) => signed(r.pairEdgePnl) },
+    { label: "Направленный остаток", num: true, cell: (r) => signed(r.dirPnl) },
+  ], splitRows);
+
+  const windowCard = (item) => {
+    const live = item.live;
+    const head = `<div class="card-head"><h2>${item.label}</h2><span class="muted small">${live ? live.phase : ""}</span></div>`;
+    const profit = `<p>Профит <strong class="${tone(item.pnl)}">${signed(item.pnl)}</strong>. Закрыто ${signed(item.closedPnl)}, открыто ${signed(item.openPnl)}.</p>`;
+    const orderHtml = (item.orders || []).length
+      ? item.orders.map((o) => `<div class="order-pill">Лимитка <strong>${o.role === "hedge" ? "хедж" : "вход"}</strong> · ${o.side.toUpperCase()} по <strong>${px(o.limit_px)}</strong> (${Number(o.shares).toFixed(2)} ш., выставлена ${hms(o.placed_at)})</div>`).join("")
+      : "";
+    const body = live
+      ? `${profit}<p>Окно ${hm(live.start_ts)}–${hm(live.end_ts)}. До конца ${left(live.mins_left)}.</p>
+         <div class="live-prices"><span>Up <strong class="up">${px(live.up_ask)}</strong></span><span>Down <strong class="down">${px(live.down_ask)}</strong></span></div>
+         ${chart(live, item.ticks || [])}
+         ${orderHtml}
+         <p class="live-note">${live.note || ""}</p>`
+      : `${profit}<p class="muted">Окно ещё не прочитано.</p>`;
+    return `<article class="card">${head}<div>${body}</div></article>`;
+  };
+  document.getElementById("lives").innerHTML = (data.windows || []).map(windowCard).join("");
+
+  document.getElementById("orders").innerHTML = table([
+    { label: "Рынок", cell: (r) => frameName(r.frame) },
+    { label: "Окно", cell: (r) => hm(r.start_ts) },
+    { label: "Роль / сторона", cell: (r) => `${r.role === "hedge" ? "хедж" : "вход"} · ${r.side}` },
+    { label: "Лимит", num: true, cell: (r) => px(r.limit_px) },
+    { label: "Шары", num: true, cell: (r) => Number(r.shares).toFixed(2) },
+    { label: "Поставлена", cell: (r) => hms(r.placed_at) },
+  ], data.orders || []);
+
+  document.getElementById("open").innerHTML = table([
+    { label: "Рынок", cell: (row) => frameName(row.frame) },
+    { label: "Сторона", cell: (row) => `${row.side || ""} · ${row.role || ""}` },
+    { label: "Цена", num: true, cell: (row) => Number(row.price).toLocaleString("ru-RU", { maximumFractionDigits: 3 }) },
+    { label: "Ставка", num: true, cell: (row) => money(row.stake) },
+    { label: "Сейчас", num: true, cell: (row) => `<span class="${tone(row.pnl)}">${money(row.pnl)}</span>` },
+  ], data.open || []);
+
+  document.getElementById("recent").innerHTML = table([
+    { label: "Рынок", cell: (row) => frameName(row.frame) },
+    { label: "Окно", cell: (row) => when(row.start_ts) },
+    { label: "Что сделано", cell: (row) => row.reason || row.kind },
+  ], data.recent || []);
+
+  document.getElementById("closed").innerHTML = table([
+    { label: "Рынок", cell: (row) => frameName(row.frame) },
+    { label: "Сторона", cell: (row) => `${row.side || ""} · ${row.role || ""}` },
+    { label: "Итог", num: true, cell: (row) => `<span class="${tone(row.pnl)}">${money(row.pnl)}</span>` },
+    { label: "Почему", cell: (row) => row.close_reason || "—" },
+  ], data.closed || []);
+}
+
+paint().catch((error) => { document.getElementById("stats").textContent = String(error); });
+setInterval(() => { paint().catch(() => {}); }, 5000);
+</script>
+</body>
+</html>

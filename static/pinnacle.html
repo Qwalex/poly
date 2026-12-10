@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pinnacle ↔ Polymarket CLV (100 $)</title>
+  <link rel="stylesheet" href="/static/style.css?v=19">
+  <style>
+    .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin: 16px 0; }
+    .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .copy-stats strong { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+    .feed-bar { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; align-items: center; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); font-size: 13px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--down); }
+    .dot.ok { background: var(--up); }
+    .filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .filters button { background: var(--card); color: inherit; border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
+    .filters button.active { border-color: var(--up); color: var(--up); font-weight: 600; }
+    .progress-wrap { margin: 8px 0 12px; }
+    .progress-bar { height: 8px; border-radius: 999px; background: var(--border); overflow: hidden; }
+    .progress-fill { height: 100%; background: var(--up); transition: width 0.3s; }
+    .live-chart { width: 100%; height: 140px; display: block; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .up { color: var(--up); }
+    .down { color: var(--down); }
+    main { padding: 8px 24px 40px; }
+  </style>
+</head>
+<body>
+<header>
+  <div class="header-main">
+    <h1>Pinnacle ↔ Polymarket (100 $)</h1>
+    <a class="overview-link" href="/">к рынкам</a>
+    <a class="overview-link" href="/momoney">окна momoney</a>
+    <a class="overview-link" href="/copy">копирование</a>
+    <a class="overview-link" href="/weather">погода</a>
+    <a class="overview-link" href="/barrier">барьеры</a>
+  </div>
+  <div class="muted small">Отдельный бумажный счёт на 100 $ (ставка ~2 % ≈ 2 $, макс. 1 ставка на матч Pinnacle, вход при Ask Edge ≥ 3 ¢ или Steam ≥ 2,5 ¢ и Edge ≥ 2 ¢, ликв. ≥ 2 000 $) + сборщик pre-game линий и бэктест 2/3 → 1/3 по NBA, NFL, NHL, футболу, теннису, киберспорту и MMA. Живые ордера не ставятся.</div>
+</header>
+<main>
+  <div class="feed-bar" id="status-bar"></div>
+
+  <article class="card">
+    <div class="card-head"><h2>Бумажный баланс (старт 100 $)</h2><span class="muted small" id="equity-now"></span></div>
+    <div id="equity-chart"></div>
+  </article>
+
+  <section class="copy-stats" id="paper-stats"></section>
+
+  <article class="card">
+    <div class="card-head"><h2>Открытые бумажные ставки</h2><span class="muted small" id="open-bets-meta"></span></div>
+    <div id="open-bets"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Закрытые бумажные ставки</h2></div>
+    <div id="closed-bets"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Бэктест 2/3 → 1/3 (в % и в долларах от 100 $ при флэте 2 $)</h2><span class="muted small" id="bt-progress-label"></span></div>
+    <div class="progress-wrap"><div class="progress-bar"><div class="progress-fill" id="bt-progress" style="width:0%"></div></div></div>
+    <div id="backtest"></div>
+  </article>
+
+  <section class="copy-stats" id="collector-stats"></section>
+
+  <article class="card">
+    <div class="card-head"><h2>Топ живых pre-game перекосов (Pinnacle vs Polymarket)</h2><span class="muted small" id="edges-count"></span></div>
+    <div class="filters" id="sport-filters"></div>
+    <div id="edges"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Недавние стим-движения Pinnacle (|Δ10м| ≥ 1,5 ¢, последние 6 ч)</h2></div>
+    <div id="steam"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Охват по видам спорта</h2></div>
+    <div id="sports"></div>
+  </article>
+</main>
+<script>
+const SPORT_NAMES = {
+  all: "Все",
+  football: "NFL",
+  basketball: "NBA / Баскетбол",
+  hockey: "NHL / Хоккей",
+  soccer: "Футбол",
+  tennis: "Теннис",
+  esports: "Киберспорт",
+  mma: "MMA",
+};
+const TYPE_NAMES = {
+  moneyline: "Победа (ML)",
+  spread: "Фора",
+  total: "Тотал (O/U)",
+  soccer_win: "Победа (3-way)",
+  soccer_draw: "Ничья",
+};
+
+let activeSport = "all";
+let lastData = null;
+
+const tone = (v) => v > 0 ? "up" : v < 0 ? "down" : "";
+const money = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " $";
+const signedMoney = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $</span>`;
+};
+const cents = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v) * 100;
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toFixed(2)} ¢</span>`;
+};
+const pct = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v) * 100;
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toFixed(2)}%</span>`;
+};
+const px = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+const usd = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { maximumFractionDigits: 0 }) + " $";
+const hm = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }) : "—";
+const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+const untilStart = (ts) => {
+  if (!ts) return "—";
+  const sec = Math.round(ts - Date.now() / 1000);
+  if (sec <= 0) return "скоро / live";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return h ? `${h} ч ${String(m).padStart(2, "0")} м` : `${m} м`;
+};
+
+function equityChart(points) {
+  const width = 640;
+  const height = 140;
+  const leftPad = 48;
+  const rightPad = 8;
+  const top = 8;
+  const bottom = 22;
+  if (!points || !points.length) return "<p class='muted'>Баланс ещё не отмечен.</p>";
+  const values = points.map((r) => Number(r.equity));
+  const times = points.map((r) => new Date(r.observed_at).getTime());
+  let low = Math.min(100, ...values);
+  let high = Math.max(100, ...values);
+  if (high - low < 1) { low -= 0.5; high += 0.5; }
+  const span = Math.max(1, times[times.length - 1] - times[0]);
+  const xOf = (t) => leftPad + ((t - times[0]) / span) * (width - leftPad - rightPad);
+  const yOf = (v) => top + (1 - (v - low) / (high - low)) * (height - top - bottom);
+  const line = points.map((r, i) => `${xOf(times[i]).toFixed(1)},${yOf(values[i]).toFixed(1)}`).join(" ");
+  const base = yOf(100);
+  const labels = [0, 0.33, 0.66, 1].map((part, idx, all) => {
+    const at = Math.round(part * (times.length - 1));
+    const anchor = idx === 0 ? "start" : idx === all.length - 1 ? "end" : "middle";
+    return `<text x="${xOf(times[at]).toFixed(1)}" y="${height - 6}" fill="currentColor" opacity="0.6" font-size="11" text-anchor="${anchor}">${hm(Math.round(times[at] / 1000))}</text>`;
+  }).join("");
+  return `<svg class="live-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Бумажный баланс Pinnacle CLV от 100 долларов">
+    <line x1="${leftPad}" y1="${base}" x2="${width - rightPad}" y2="${base}" stroke="currentColor" stroke-width="1" opacity="0.35" stroke-dasharray="4 4"></line>
+    <polyline points="${line}" fill="none" stroke="currentColor" stroke-width="2"></polyline>
+    <text x="4" y="${yOf(high) + 10}" fill="currentColor" opacity="0.6" font-size="11">${high.toFixed(2)}</text>
+    <text x="4" y="${yOf(low)}" fill="currentColor" opacity="0.6" font-size="11">${low.toFixed(2)}</text>
+    ${labels}
+  </svg>`;
+}
+
+function table(columns, rows, emptyMsg = "Пока пусто.") {
+  if (!rows.length) return `<p class="muted">${emptyMsg}</p>`;
+  const head = "<tr>" + columns.map((c) => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("") + "</tr>";
+  const body = rows.map((r) => "<tr>" + columns.map((c) => `<td class="${c.num ? "num" : ""}">${c.cell(r)}</td>`).join("") + "</tr>").join("");
+  return "<div style='overflow-x:auto'><table>" + head + body + "</table></div>";
+}
+
+function renderEdges(data) {
+  const all = data.liveEdges || [];
+  const filtered = activeSport === "all" ? all : all.filter((r) => r.sport === activeSport);
+  document.getElementById("edges-count").textContent = `показано ${filtered.length} из ${all.length}`;
+  const sportsPresent = ["all", ...Array.from(new Set(all.map((r) => r.sport)))];
+  document.getElementById("sport-filters").innerHTML = sportsPresent
+    .map((s) => `<button class="${s === activeSport ? "active" : ""}" data-sport="${s}">${SPORT_NAMES[s] || s}</button>`)
+    .join("");
+  document.querySelectorAll("#sport-filters button").forEach((btn) => {
+    btn.onclick = () => { activeSport = btn.dataset.sport; if (lastData) renderEdges(lastData); };
+  });
+  document.getElementById("edges").innerHTML = table([
+    { label: "Спорт / тип", cell: (r) => `${SPORT_NAMES[r.sport] || r.sport} · ${TYPE_NAMES[r.marketType] || r.marketType}${r.line != null ? ` (${r.line})` : ""}` },
+    { label: "Матч и сторона", cell: (r) => `<strong>${r.pick}</strong><div class="muted small">${r.title}</div>` },
+    { label: "Pinnacle Fair", num: true, cell: (r) => px(r.pinFair) },
+    { label: "Poly bid/ask", num: true, cell: (r) => `${px(r.bid)} / ${px(r.ask)}` },
+    { label: "Ask Edge", num: true, cell: (r) => cents(r.askEdge) },
+    { label: "Bid Edge", num: true, cell: (r) => cents(r.bidEdge) },
+    { label: "Steam 10м", num: true, cell: (r) => cents(r.steam10m) },
+    { label: "Ликвидность", num: true, cell: (r) => usd(r.liq) },
+    { label: "До старта", num: true, cell: (r) => untilStart(r.startTs) },
+  ], filtered.slice(0, 40));
+}
+
+async function paint() {
+  const data = await fetch("/api/pinnacle", { cache: "no-store" }).then((r) => r.json());
+  lastData = data;
+  const paper = data.paper || {};
+
+  const dot = data.online ? "ok" : "";
+  const ageText = data.ageSec == null ? "нет данных" : `${data.ageSec} с назад (${hms(data.lastTs)})`;
+  document.getElementById("status-bar").innerHTML = `
+    <span class="badge"><span class="dot ${dot}"></span>Сборщик Pinnacle CLV: ${data.online ? "онлайн" : "офлайн"} · обновлён ${ageText}</span>
+    <span class="badge">Бумажный счёт: старт 100 $, ставка ${money(paper.stake)}</span>
+    <span class="badge">Живые ордера: выключены</span>
+  `;
+
+  document.getElementById("equity-now").textContent = money(paper.equity);
+  document.getElementById("equity-chart").innerHTML = equityChart(paper.curve || []);
+
+  const totalPnl = Number(paper.equity || 100) - Number(paper.start || 100);
+  const paperStats = [
+    ["Свободно", money(paper.cash)],
+    ["Оценка счёта", money(paper.equity)],
+    ["Итоговый PnL", signedMoney(totalPnl)],
+    ["Закрыто / открыто", `${signedMoney(paper.closedPnl)} / ${signedMoney(paper.openPnl)}`],
+    ["Ставка (~2%)", money(paper.stake)],
+    ["Открыто ставок", String((paper.open || []).length)],
+    ["Победы / поражения", `${paper.wins || 0} / ${paper.losses || 0}`],
+    ["Средний CLV", cents(paper.avgClv)],
+  ];
+  document.getElementById("paper-stats").innerHTML = paperStats
+    .map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`)
+    .join("");
+
+  document.getElementById("open-bets-meta").textContent = `активно ${(paper.open || []).length}`;
+  document.getElementById("open-bets").innerHTML = table([
+    { label: "Спорт / триггер", cell: (r) => `${SPORT_NAMES[r.sport] || r.sport} · ${r.trigger === "steam_2c" ? "steam ≥ 2,5¢" : "value ≥ 3¢"}` },
+    { label: "Матч и исход", cell: (r) => `<strong>${r.pick}</strong><div class="muted small">${r.title}</div>` },
+    { label: "Вход (ask)", num: true, cell: (r) => px(r.entry_px) },
+    { label: "Pin при входе", num: true, cell: (r) => `${px(r.pin_fair_entry)} (${cents(r.edgeEntry)})` },
+    { label: "Ставка", num: true, cell: (r) => money(r.stake) },
+    { label: "Сейчас (mark)", num: true, cell: (r) => `${px(r.mark)} · ${signedMoney(r.pnl)}` },
+  ], paper.open || [], "Открытых бумажных ставок пока нет — ждём перекос ≥ 3 ¢ (или стим ≥ 2,5 ¢ + edge ≥ 2 ¢) при ликвидности ≥ 2 000 $.");
+
+  document.getElementById("closed-bets").innerHTML = table([
+    { label: "Спорт / триггер", cell: (r) => `${SPORT_NAMES[r.sport] || r.sport} · ${r.trigger === "steam_2c" ? "steam" : "value"}` },
+    { label: "Матч и исход", cell: (r) => `<strong>${r.pick}</strong> · ${r.title}` },
+    { label: "Вход / Close Pin", num: true, cell: (r) => `${px(r.entry_px)} / ${px(r.close_pin)}` },
+    { label: "CLV", num: true, cell: (r) => cents(r.clv) },
+    { label: "Ставка", num: true, cell: (r) => money(r.stake) },
+    { label: "Итог", num: true, cell: (r) => signedMoney(r.pnl) },
+  ], paper.closed || [], "Закрытых бумажных ставок ещё нет.");
+
+  const bt = data.backtest || {};
+  const needTotal = (bt.minConfirm || 30) * 3;
+  const done = bt.resolvedMatches || 0;
+  const pctDone = Math.min(100, Math.round((done / needTotal) * 100));
+  document.getElementById("bt-progress").style.width = `${pctDone}%`;
+  document.getElementById("bt-progress-label").textContent =
+    `закрыто ${done} из ~${needTotal} матчей (нужно n ≥ ${bt.minConfirm || 30} на проверочной трети)`;
+
+  if (!bt.ready) {
+    document.getElementById("backtest").innerHTML =
+      `<p class="muted">Закрытых матчей с исходом пока ${done}. Как только закроются первые 6+ матчей, здесь появится таблица 2/3 → 1/3 по всем 4 правилам с итоговым балансом от 100 $ при ставке 2 $.</p>`;
+  } else {
+    document.getElementById("backtest").innerHTML = table([
+      { label: "Правило", cell: (s) => s.name },
+      { label: "Подбор (2/3): n · CLV · ROI (lo)", num: true, cell: (s) => `${s.train.n} · ${pct(s.train.clv)} · ${pct(s.train.roi)} (${pct(s.train.roi_lo)})` },
+      { label: "Проверка (1/3): n · CLV · ROI (lo)", num: true, cell: (s) => `${s.test.n} · ${pct(s.test.clv)} · ${pct(s.test.roi)} (${pct(s.test.roi_lo)})` },
+      { label: "Баланс от 100 $ (проверка / все)", num: true, cell: (s) => `${money(s.bank100Test)} / ${money(s.bank100All)}` },
+      { label: "Статус", cell: (s) => `<strong class="${s.confirmed ? "up" : ""}">${s.status}</strong>` },
+    ], bt.strategies || []);
+  }
+
+  const topAsk = (data.liveEdges && data.liveEdges.length) ? data.liveEdges[0].askEdge : null;
+  const colStats = [
+    ["Всего рынков", Number(data.totalMatches || 0).toLocaleString("ru-RU")],
+    ["Активных pre-game", Number(data.activeMatches || 0).toLocaleString("ru-RU")],
+    ["Закрыто матчей", Number(data.resolvedMatches || 0).toLocaleString("ru-RU")],
+    ["Снимков в базе", Number(data.totalSnapshots || 0).toLocaleString("ru-RU")],
+    ["Макс. Ask Edge", cents(topAsk)],
+    ["Стим-движений (6ч)", String((data.steamMoves || []).length)],
+  ];
+  document.getElementById("collector-stats").innerHTML = colStats
+    .map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`)
+    .join("");
+
+  document.getElementById("sports").innerHTML = table([
+    { label: "Вид спорта", cell: (r) => SPORT_NAMES[r.sport] || r.sport },
+    { label: "Всего рынков", num: true, cell: (r) => String(r.total) },
+    { label: "Активных pre-game", num: true, cell: (r) => String(r.active) },
+    { label: "Закрыто с исходом", num: true, cell: (r) => String(r.resolved) },
+  ], data.bySport || []);
+
+  renderEdges(data);
+
+  document.getElementById("steam").innerHTML = table([
+    { label: "Время", cell: (r) => hms(r.ts) },
+    { label: "Спорт", cell: (r) => `${SPORT_NAMES[r.sport] || r.sport} · ${TYPE_NAMES[r.marketType] || r.marketType}` },
+    { label: "Матч и сторона", cell: (r) => `<strong>${r.pick}</strong> · ${r.title}` },
+    { label: "Стим 10м", num: true, cell: (r) => cents(r.steam10m) },
+    { label: "Pin Fair", num: true, cell: (r) => px(r.pinFair) },
+    { label: "Poly Ask", num: true, cell: (r) => px(r.ask) },
+    { label: "Ask Edge", num: true, cell: (r) => cents(r.askEdge) },
+    { label: "Ликвидность", num: true, cell: (r) => usd(r.liq) },
+  ], data.steamMoves || [], "За последние 6 часов резких сдвигов Pinnacle (≥ 1,5 ¢ за 10 мин) ещё не зафиксировано.");
+}
+
+paint().catch((e) => { document.getElementById("status-bar").textContent = String(e); });
+setInterval(() => { paint().catch(() => {}); }, 15000);
+</script>
+</body>
+</html>

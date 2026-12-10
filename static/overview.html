@@ -4,18 +4,23 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title data-i18n="Summary">Summary</title>
-  <link rel="stylesheet" href="/static/style.css?v=16">
+  <link rel="stylesheet" href="/static/style.css?v=19">
 </head>
 <body class="overview">
 <header>
   <div class="header-main">
     <h1 data-i18n="Summary">Summary</h1>
     <a class="overview-link" href="/" data-i18n="to markets">to markets</a>
+    <a class="overview-link" href="/copy">копирование</a>
+    <a class="overview-link" href="/momoney">окна</a>
+    <a class="overview-link" href="/pinnacle">pinnacle</a>
+    <a class="overview-link" href="/weather">погода</a>
+    <a class="overview-link" href="/barrier">барьеры</a>
   </div>
   <div id="board-note" class="muted small" data-i18n="loading…">loading…</div>
 </header>
 <main>
-  <p class="muted small overview-note" data-i18n="Accuracy is the share of recorded system forecasts whose side above 50% matched the outcome. It is the same number as System in Live, all time on the market page. The leader was chosen on the first two thirds of windows. It is confirmed only if the last third has at least 30 bets and the lower return bound is above zero. A plus only on the test is not a working rule.">Accuracy is the share of recorded system forecasts whose side above 50% matched the outcome. It is the same number as System in Live, all time on the market page. The leader was chosen on the first two thirds of windows. It is confirmed only if the last third has at least 30 bets and the lower return bound is above zero. A plus only on the test is not a working rule.</p>
+  <p class="muted small overview-note" data-i18n="Accuracy is the share of recorded system forecasts whose side above 50% matched the outcome. It is the same number as System in Live, all time on the market page. Status, fit and test next to the alert describe the rule that sends the signal. It is confirmed only if its own last third has at least 30 bets and the lower return bound is above zero. The fit leader is a separate selection and does not send the signal.">Accuracy is the share of recorded system forecasts whose side above 50% matched the outcome. It is the same number as System in Live, all time on the market page. Status, fit and test next to the alert describe the rule that sends the signal. It is confirmed only if its own last third has at least 30 bets and the lower return bound is above zero. The fit leader is a separate selection and does not send the signal.</p>
 
   <article class="card" id="auto-card">
     <div class="card-head">
@@ -32,28 +37,11 @@
   </article>
 
   <article class="card board-card">
-    <div class="table-plain board-scroll">
-      <table class="board">
-        <thead>
-          <tr>
-            <th class="words" data-i18n="Ticker">Ticker</th>
-            <th class="words" data-i18n="Interval">Interval</th>
-            <th class="words" data-i18n="Auto-bets">Auto-bets</th>
-            <th data-i18n="Accuracy">Accuracy</th>
-            <th><button type="button" id="sort-return" data-i18n="Past return" data-i18n-title="Sort by past return" title="Sort by past return">Past return</button></th>
-            <th data-i18n="Live result" data-i18n-title="Closed live fills of this market" title="Closed live fills of this market">Live result</th>
-            <th data-i18n="Confidence">Confidence</th>
-            <th data-i18n="Confident">Confident</th>
-            <th class="words" data-i18n="Status">Status</th>
-            <th data-i18n="Fit">Fit</th>
-            <th data-i18n="Test set">Test set</th>
-            <th class="words" data-i18n="Fit leader">Fit leader</th>
-            <th class="words" data-i18n="Alert">Alert</th>
-          </tr>
-        </thead>
-        <tbody id="board-body"></tbody>
-      </table>
+    <div class="card-head">
+      <h2 data-i18n="Accuracy and strategy summary">Accuracy and strategy summary</h2>
+      <button type="button" id="sort-return" data-i18n="Past return" data-i18n-title="Sort by past return" title="Sort by past return">Past return</button>
     </div>
+    <div id="board-cards" class="market-groups"></div>
   </article>
 
   <article class="card" id="indicator-card">
@@ -130,7 +118,7 @@
   </article>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
-<script src="/static/i18n.js?v=13"></script>
+<script src="/static/i18n.js?v=14"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const pct = (v, d = 0) => (v == null || Number.isNaN(Number(v)) ? "—" : `${(v * 100).toFixed(d)}%`);
@@ -163,10 +151,10 @@ function half(n, value, lo) {
   return `${n} · ${roiHtml(value)}<br><span class="muted">${tr("low {value}", {value: roiHtml(lo)})}</span>`;
 }
 
-function status(leader) {
-  if (!leader || !leader.label) return {text: tr("not calculated yet"), cls: "muted"};
-  if (leader.verified) return {text: tr("confirmed"), cls: "up"};
-  if ((leader.test_n || 0) < 30) return {text: tr("too few bets"), cls: "muted"};
+function alertStatus(watch) {
+  if (!watch || !watch.label) return {text: tr("not calculated yet"), cls: "muted"};
+  if (watch.verified) return {text: tr("confirmed"), cls: "up"};
+  if ((watch.test_n || 0) > 0 && watch.test_n < 30) return {text: tr("too few bets"), cls: "muted"};
   return {text: tr("on test"), cls: "wait"};
 }
 
@@ -288,32 +276,66 @@ function render(data) {
   renderBooks(rows);
   const sortButton = $("sort-return");
   if (sortButton) sortButton.textContent = returnDesc ? tr("Past return ↓") : tr("Past return ↑");
-  $("board-body").innerHTML = sorted.map((row) => {
-    const acc = row.accuracy || {};
-    const leader = row.leader || {};
-    const watch = row.watch || {};
-    const mark = status(leader);
-    const auto = autoState(row.auto);
-    const n = acc.n || 0;
-    const thin = acc.accuracy == null || n < 30;
-    const accCls = thin ? "muted" : (acc.accuracy >= 0.55 ? "up" : acc.accuracy < 0.5 ? "down" : "");
-    const href = marketHref(row);
-    return `<tr class="auto-${esc(auto.state)}">
-      <td class="words"><a href="${esc(href)}">${esc(row.asset)}</a></td>
-      <td class="words"><a href="${esc(href)}">${esc(row.frame_label || row.frame)}</a></td>
-      <td class="words"><span class="pill ${esc(auto.state)}">${esc(auto.text)}</span></td>
-      <td><span class="acc-num ${accCls}">${pct(acc.accuracy, 1)}</span><br><span class="muted">${n}</span></td>
-      <td>${returnCell(acc)}</td>
-      <td>${liveCell(row.live)}</td>
-      <td>${pct(acc.confidence)}</td>
-      <td>${pct(acc.confident_share)}</td>
-      <td class="words"><span class="pill ${esc(mark.cls)}">${esc(mark.text)}</span></td>
-      <td>${half(leader.train_n, leader.train_roi, leader.train_lo)}</td>
-      <td>${half(leader.test_n, leader.test_roi, leader.test_lo)}</td>
-      <td class="words rule">${esc(leader.label || tr("none"))}</td>
-      <td class="words rule">${esc(watch.label || "—")}</td>
-    </tr>`;
-  }).join("") || `<tr><td class="words" colspan="13">${tr("no data")}</td></tr>`;
+  $("board-cards").innerHTML = renderBoardCards(sorted);
+}
+
+function ruleBlock(title, label, trainN, trainRoi, trainLo, testN, testRoi, testLo) {
+  return `<section>
+    <span class="k">${esc(title)}</span>
+    <p class="rule">${esc(label || "—")}</p>
+    <div class="market-pair">
+      <div><span class="k">${esc(tr("Fit"))}</span>${half(trainN, trainRoi, trainLo)}</div>
+      <div><span class="k">${esc(tr("Test set"))}</span>${half(testN, testRoi, testLo)}</div>
+    </div>
+  </section>`;
+}
+
+function renderBoardCards(rows) {
+  if (!rows.length) return `<p class="muted">${tr("no data")}</p>`;
+  const groups = [];
+  const by = new Map();
+  rows.forEach((row) => {
+    if (!by.has(row.asset)) {
+      by.set(row.asset, []);
+      groups.push(row.asset);
+    }
+    by.get(row.asset).push(row);
+  });
+  return groups.map((asset) => {
+    const cards = by.get(asset).map((row) => {
+      const acc = row.accuracy || {};
+      const leader = row.leader || {};
+      const watch = row.watch || {};
+      const mark = alertStatus(watch);
+      const auto = autoState(row.auto);
+      const n = acc.n || 0;
+      const thin = acc.accuracy == null || n < 30;
+      const accCls = thin ? "muted" : (acc.accuracy >= 0.55 ? "up" : acc.accuracy < 0.5 ? "down" : "");
+      return `<article class="market-card auto-${esc(auto.state)}">
+        <header>
+          <a href="${esc(marketHref(row))}">${esc(row.frame_label || row.frame)}</a>
+          <span class="pill ${esc(auto.state)}">${esc(auto.text)}</span>
+          <span class="pill ${esc(mark.cls)}">${esc(mark.text)}</span>
+        </header>
+        <div class="market-stats">
+          <div class="market-stat market-acc">
+            <span class="k">${esc(tr("Accuracy"))}</span>
+            <b class="acc-num ${accCls}">${pct(acc.accuracy, 1)}</b>
+            <small class="muted">${n}</small>
+          </div>
+          <div class="market-stat"><span class="k">${esc(tr("Past return"))}</span>${returnCell(acc)}</div>
+          <div class="market-stat"><span class="k">${esc(tr("Live result"))}</span>${liveCell(row.live)}</div>
+          <div class="market-stat"><span class="k">${esc(tr("Confidence"))}</span>${pct(acc.confidence)}</div>
+          <div class="market-stat"><span class="k">${esc(tr("Confident"))}</span>${pct(acc.confident_share)}</div>
+        </div>
+        <div class="market-rules">
+          ${ruleBlock(tr("Alert"), watch.label, watch.train_n, watch.train_roi, watch.train_lo, watch.test_n, watch.test_roi, watch.test_lo)}
+          ${ruleBlock(tr("Fit leader"), leader.label || tr("none"), leader.train_n, leader.train_roi, leader.train_lo, leader.test_n, leader.test_roi, leader.test_lo)}
+        </div>
+      </article>`;
+    }).join("");
+    return `<section class="market-group"><h3>${esc(asset)}</h3><div class="market-cards">${cards}</div></section>`;
+  }).join("");
 }
 
 async function postAuto(body) {

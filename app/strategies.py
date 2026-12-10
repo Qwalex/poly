@@ -73,6 +73,11 @@ FROZEN_FRESH_FROM = int(datetime(2026, 11, 26, tzinfo=timezone.utc).timestamp())
 # идёт по нему, а не по замороженной связке. Другие режимы ETH проверку не прошли.
 ETH_CONFIRMED_TF = "eth-5m"
 ETH_CONFIRMED = ("model", 180, ("conf", 0.7))
+# SOL 5m: уведомление — модель на старте окна, уверенность от 55%. Так стоит сигнал на сервере.
+# Проверка: +2.9% на 519 ставках, нижняя граница −4.3%. verified ложь.
+# «Система, за 30 с» на проверке уже в минусе и ставок меньше: деплой не должен её вернуть.
+SOL_ALERT_TF = "sol-5m"
+SOL_ALERT = ("model", 0, ("conf", 0.55))
 
 
 def _duration(seconds: int) -> str:
@@ -140,6 +145,8 @@ def alert_rule_identity(tf) -> tuple[str, int, str, str]:
     key = getattr(tf, "key", "")
     if key == ETH_CONFIRMED_TF:
         method, entry, rule = ETH_CONFIRMED
+    elif key == SOL_ALERT_TF:
+        method, entry, rule = SOL_ALERT
     elif key == "1h" or str(key).endswith("-1h"):
         method, entry, rule = HOUR_METHOD, HOUR_ENTRY, HOUR_RULE
     else:
@@ -295,6 +302,31 @@ def _stats(bets: list[tuple[float, float, float]]) -> dict:
     }
 
 
+def stability_rank(stats: dict) -> tuple:
+    """Порядок лидера на подборе: ровнее край, а не выше доходность.
+
+    Мера — t-статистика ROI, среднее / (разброс / sqrt(n)). Связка с небольшим,
+    но повторяемым плюсом обходит связку с высоким ROI, который скачет от ставки
+    к ставке. При равной устойчивости выше та, где больше ставок. Одинаковая
+    доходность у всех ставок (разброс 0) идеально ровная: плюс выше любого шума,
+    минус — ниже. Проверка в этот ключ не входит.
+    """
+    n = stats.get("n") or 0
+    roi = stats.get("roi")
+    sd = stats.get("roi_sd")
+    if not isinstance(roi, (int, float)) or isinstance(roi, bool) or not math.isfinite(roi) or n < 2:
+        return (0, float("-inf"), 0)
+    if not isinstance(sd, (int, float)) or isinstance(sd, bool) or not math.isfinite(sd):
+        return (0, float("-inf"), 0)
+    if sd <= 0:
+        sign = 1 if roi > 0 else (-1 if roi < 0 else 0)
+        return (sign, float(roi), n)
+    t = roi * math.sqrt(n) / sd
+    if not math.isfinite(t):
+        return (0, float("-inf"), 0)
+    return (0, t, n)
+
+
 def _entry_rows(rows: list[dict], entries: tuple = ENTRIES) -> dict[int, list[dict]]:
     """Для каждого момента входа — первый тик каждого окна в [вход, вход + допуск)."""
     out: dict[int, list[dict]] = {e: [] for e in entries}
@@ -438,6 +470,34 @@ def _trend_passes(combo: dict, base_by: dict) -> bool:
     return tn >= bn * 0.8
 
 
+def _widest_rule(kind: str) -> tuple | None:
+    levels = [rule for rule in RULES if rule[0] == kind and rule[1] is not None]
+    if len(levels) < 2:
+        return None
+    return min(levels, key=lambda rule: rule[1])
+
+
+def _threshold_keeps(combo: dict, pool: dict) -> bool:
+    """Более жёсткий порог той же связки не входит в отбор, если на подборе оставляет меньше 80% ставок
+    самого широкого порога. Узкая уверенность с высоким ROI на малой выборке чаще случайность.
+    Сравнение только по подбору, проверка в отбор не входит."""
+    rule = tuple(combo["rule"])
+    kind = rule[0]
+    level = rule[1] if len(rule) > 1 else None
+    if kind not in ("conf", "value") or level is None:
+        return True
+    widest = _widest_rule(kind)
+    if widest is None or widest[1] == level:
+        return True
+    base = pool.get((combo["method"], combo["entry"], widest, trend_key(combo.get("trend"))))
+    if not base:
+        return True
+    broad = base["train"].get("n") or 0
+    if broad < MIN_BETS:
+        return True
+    return (combo["train"].get("n") or 0) >= broad * 0.8
+
+
 def edge_level(rows: list[dict], cut: int, method: str = "system") -> dict | None:
     """Минимальная уверенность на проверке, где средний край (выигрыш − ask) > 0 и ставок ≥ 30.
     Берётся первый тик окна в [−15, 0). Нет такого уровня — в совете остаётся 55%."""
@@ -506,11 +566,18 @@ def evaluate(rows: list[dict], context: dict[int, dict] | None = None, tf: Timef
                                "trend": None, "label": label(method, entry, rule),
                                "train": _stats(train), "test": _stats(test), "all": _stats(train + test)})
 
-    # По нижней границе суммарной прибыли: редкая стратегия с высоким ROI на малой выборке чаще
-    # оказывается случайностью, чем частая с умеренным. Тренд — только если проверка не хуже базы.
+    # Лидер — самый устойчивый край на подборе, не самый большой. Тренд — только если
+    # проверка не хуже базы. Жёсткий порог уверенности или края — только если на подборе
+    # ставок не меньше 80% широкого.
     base_by = {(c["method"], c["entry"], tuple(c["rule"])): c for c in combos if not c.get("trend")}
-    ranked = sorted((c for c in combos if c["train"]["n"] >= MIN_BETS and _trend_passes(c, base_by)),
-                    key=lambda c: c["train"]["n"] * c["train"]["roi_lo"], reverse=True)
+    pool = {(c["method"], c["entry"], tuple(c["rule"]), trend_key(c.get("trend"))): c for c in combos}
+    ranked = sorted((c for c in combos if c["train"]["n"] >= MIN_BETS
+                     and _trend_passes(c, base_by) and _threshold_keeps(c, pool)),
+                    key=lambda c: stability_rank(c["train"]), reverse=True)
+    # Пустая проверка не становится лидером: поток, который замолчал до отсечки,
+    # иначе остаётся первым, хотя на проверке ставить уже нечем.
+    if windows[-1] >= cut:
+        ranked = [c for c in ranked if (c["test"].get("n") or 0) > 0]
     result["top"] = ranked[:15]
     result["entry_compare"] = _entry_compare(combos, entries)
     result["edge_level"] = edge_level(rows, cut, "system")
@@ -577,12 +644,51 @@ def is_frozen(strategy: dict | None) -> bool:
             and rule_t == FROZEN_RULE and not strategy.get("trend"))
 
 
+def _pinned(method: str, entry: int, rule: tuple, source: str, *, tight: bool = False) -> dict:
+    out = {"method": method, "entry": entry, "rule": list(rule), "trend": None,
+           "label": label(method, entry, rule), "verified": False, "alert_source": source,
+           "test": {"n": 0, "wins": 0, "roi": None, "roi_lo": None}}
+    if tight:
+        out["tight"] = True
+    return out
+
+
+def score_pinned(rows: list[dict] | None, method: str, entry: int, rule: tuple, source: str,
+                 *, tight: bool = False) -> dict:
+    """Ставки заданной связки на той же отсечке, что и отбор. verified — только проверка этой связки."""
+    out = _pinned(method, entry, rule, source, tight=tight)
+    windows = sorted({r["start_ts"] for r in (rows or [])})
+    if len(windows) < 3:
+        return out
+    cut = windows[int(len(windows) * TRAIN_SHARE)]
+    picks = _entry_rows(rows or [], (entry,)).get(entry, [])
+    train, test = [], []
+    for start, bet in _bets(picks, method, rule):
+        (train if start < cut else test).append(bet)
+    out["train"] = _stats(train)
+    out["test"] = _stats(test)
+    out["verified"] = _verified(out["test"])
+    return out
+
+
 def confirmed_stub() -> dict:
-    """ETH 5m до пересчёта: уже подтверждённая связка, чтобы рестарт не ждал нового круга подбора."""
-    method, entry, rule = ETH_CONFIRMED
-    return {"method": method, "entry": entry, "rule": list(rule), "trend": None,
-            "label": label(method, entry, rule), "verified": True,
-            "alert_source": "leader", "test": {"n": 0, "wins": 0, "roi": None, "roi_lo": None}}
+    """ETH 5m до пересчёта. verified ложь, пока проверка этой связки не даст n ≥ 30 и roi_lo > 0."""
+    return _pinned(*ETH_CONFIRMED, "leader")
+
+
+def score_confirmed(rows: list[dict] | None) -> dict:
+    """Ставки ETH 5m на той же отсечке, что и отбор. Подтверждение — только проверка этой связки."""
+    return score_pinned(rows, *ETH_CONFIRMED, "leader")
+
+
+def sol_alert_stub() -> dict:
+    """SOL 5m до пересчёта. Модель на старте, уверенность от 55%. verified ложь, пока проверка не подтвердит."""
+    return _pinned(*SOL_ALERT, "sol", tight=True)
+
+
+def score_sol_alert(rows: list[dict] | None) -> dict:
+    """Ставки SOL 5m на той же отсечке, что и отбор. Подтверждение — только проверка этой связки."""
+    return score_pinned(rows, *SOL_ALERT, "sol", tight=True)
 
 
 def frozen_stub() -> dict:
@@ -849,7 +955,7 @@ def signal(strategy: dict, forecast: dict, up_ask: float | None, down_ask: float
 
     catch_up > 0: если тик перепрыгнул окно входа (prev_offset < entry ≤ offset), всё равно
     срабатываем, пока опоздание меньше catch_up секунд — иначе 1d/1h пропускают сигнал."""
-    if is_frozen(strategy):
+    if is_frozen(strategy) or strategy.get("tight"):
         catch_up = 0  # поздний тик берёт уже другую цену
     method, entry, rule = strategy["method"], strategy["entry"], tuple(strategy["rule"])
     trend = strategy.get("trend")
@@ -872,11 +978,10 @@ def _bets(picks: list[dict], method: str, rule: tuple, trend: dict | None = None
     """(окно, (выиграл 0/1, цена покупки, вероятность стороны)) для каждой ставки правила."""
     out = []
     key = trend_context_key(trend["tf"]) if trend else None
-    # Подбор идёт в рабочем потоке и иначе не отпускает процесс: пока он считает, API не отвечает.
+    # Один раз на связку, не на каждые 500 окон: частая пауза отдаёт процессор
+    # пачке чужих чтений, и подбор одного режима растягивается на десятки минут.
     time.sleep(0)
-    for n, r in enumerate(picks):
-        if n and n % 500 == 0:
-            time.sleep(0)
+    for r in picks:
         x = pick(_row_p(r, method), rule, r["up_ask"], r["down_ask"])
         if not x:
             continue
@@ -905,7 +1010,7 @@ def apply(advice: dict, strategy: dict, forecast: dict, up_ask: float | None, do
 
     catch_up совпадает с уведомлением: если тик перепрыгнул окно входа, ставка ещё возможна,
     пока опоздание меньше catch_up. Иначе экран говорит «не ставить», а звук — «купить»."""
-    if is_frozen(strategy):
+    if is_frozen(strategy) or strategy.get("tight"):
         catch_up = 0  # поздний тик берёт уже другую цену
     method, entry, rule = strategy["method"], strategy["entry"], tuple(strategy["rule"])
     trend = strategy.get("trend")
