@@ -851,11 +851,11 @@ def _self_check() -> None:
     windows = []
     for i in range(60):
         st = 1_700_000_000 + i * 300
-        # Искусственное окно: сбалансированный вход 0.48/0.52, пробой bid до 0.47, затем хедж по 0.44.
+        # Искусственное окно: сбалансированный вход 0.50/0.49 (берём сильную down@0.50 = ровно 4 ш.), пробой bid до 0.49, затем хедж up@0.44 (1.76$ = ровно 4 ш.).
         ticks = [
-            {"ts": st + 5.0, "up_bid": 0.48, "up_ask": 0.49, "down_bid": 0.51, "down_ask": 0.52, "btc_mid": 95000.0},
-            {"ts": st + 8.0, "up_bid": 0.47, "up_ask": 0.48, "down_bid": 0.52, "down_ask": 0.53, "btc_mid": 94999.0},
-            {"ts": st + 20.0, "up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.43, "down_ask": 0.44, "btc_mid": 95002.0},
+            {"ts": st + 5.0, "up_bid": 0.49, "up_ask": 0.50, "down_bid": 0.50, "down_ask": 0.51, "btc_mid": 95000.0},
+            {"ts": st + 8.0, "up_bid": 0.50, "up_ask": 0.51, "down_bid": 0.49, "down_ask": 0.50, "btc_mid": 94999.0},
+            {"ts": st + 20.0, "up_bid": 0.43, "up_ask": 0.44, "down_bid": 0.55, "down_ask": 0.56, "btc_mid": 95002.0},
         ]
         windows.append((st, "up" if i % 2 == 0 else "down", ticks))
     ev = evaluate_split(windows, 300, sim_maker_v2, use_btc_guard=False)

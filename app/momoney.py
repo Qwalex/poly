@@ -46,6 +46,7 @@ RESOLVE_INTERVAL = 10.0
 REST_FALLBACK_INTERVAL = 3.0
 
 TRADE_FRAMES = ("15m", "1h", "4h", "1d", "eth-15m")
+CORRELATED_15M = ("15m", "eth-15m")
 
 # Параметры входа по фреймам: (entry_lo, entry_hi, max_entry_elapsed_sec)
 FRAME_ENTRY = {
@@ -53,7 +54,7 @@ FRAME_ENTRY = {
     "1h": (0.42, 0.58, 3600.0 - MIN_LEFT * 60.0),
     "4h": (0.42, 0.58, 14400.0 - MIN_LEFT * 60.0),
     "1d": (0.42, 0.58, 86400.0 - MIN_LEFT * 60.0),
-    "eth-15m": (0.42, 0.58, 900.0 - MIN_LEFT * 60.0),
+    "eth-15m": (0.46, 0.54, 900.0 - MIN_LEFT * 60.0),
     "5m": (0.45, 0.55, 90.0),
 }
 
@@ -383,7 +384,8 @@ def next_actions(
                 result["cancel"].append((extra["id"], "дублирующая лимитка"))
             kept = kept[:1]
         if not kept and balanced and toxic is None and mins_left <= float(span) + 1e-9:
-            side = "up" if up_bid <= down_bid + 1e-9 else "down"
+            # Берём более сильную сторону (max bid), чтобы не вставать против уже идущего движения.
+            side = "up" if up_bid >= down_bid - 1e-9 else "down"
             limit_px = _cents(by_side[side]["bid"])
             stake = entry_stake(equity, cash)
             if stake is not None and lo - 1e-9 <= limit_px <= hi + 1e-9:
@@ -998,6 +1000,28 @@ class MoMoneyBook:
             )
         return {"kind": "add", "slot": slot}
 
+    def _has_unhedged_peer_conn(self, conn: sqlite3.Connection, frame: str) -> bool:
+        """Анти-корреляция BTC 15m <-> ETH 15m: не держать одновременно две неперекрытые 15m ноги."""
+        if frame not in CORRELATED_15M:
+            return False
+        peers = [p for p in CORRELATED_15M if p != frame]
+        for peer in peers:
+            if conn.execute(
+                """select 1 from positions
+                   where status = 'open' and frame = ?
+                   group by start_ts
+                   having count(distinct side) = 1
+                   limit 1""",
+                (peer,),
+            ).fetchone():
+                return True
+            if conn.execute(
+                "select 1 from paper_orders where status = 'open' and frame = ? and role = 'entry' limit 1",
+                (peer,),
+            ).fetchone():
+                return True
+        return False
+
     def _stop_sell_conn(self, conn: sqlite3.Connection, start_ts: int, frame: str, side: str, sell_px: float) -> float | None:
         row = conn.execute(
             """select * from positions
@@ -1174,6 +1198,7 @@ class MoMoneyBook:
 
             # 2. Решения мейкера: отмены, немедленный хедж, MERGE, новая лимитка.
             # Для отключённых фреймов (5m) новые входы запрещены; открытая нога (если осталась) ещё может дохеджиться.
+            peer_busy = False
             if frame not in TRADE_FRAMES and _invested(state) <= 1e-9:
                 for order in open_orders:
                     conn.execute(
@@ -1188,6 +1213,13 @@ class MoMoneyBook:
                 actions = next_actions(mins_left, book_quotes, cash, equity, state, open_orders, toxic, span, frame, now)
                 if frame not in TRADE_FRAMES and actions["place"] is not None and actions["place"].get("role") == "entry":
                     actions["place"] = None
+                if _invested(state) <= 1e-9 and self._has_unhedged_peer_conn(conn, frame):
+                    peer_busy = True
+                    if actions["place"] is not None and actions["place"].get("role") == "entry":
+                        actions["place"] = None
+                    for order in open_orders:
+                        if order.get("role") == "entry" and not any(oid == order["id"] for oid, _ in actions["cancel"]):
+                            actions["cancel"].append((order["id"], "анти-корреляция 15m: открыта нога на парном активе"))
                 for oid, reason in actions["cancel"]:
                     conn.execute(
                         """update paper_orders
@@ -1249,7 +1281,11 @@ class MoMoneyBook:
 
             # 3. Запись UI-тика (раз в 3–5 с или сразу при событии) и equity.
             if write_ui_tick or filled_any or events:
-                phase, note = explain(mins_left, book_quotes, cash, equity, state, open_orders, toxic, span, frame)
+                if peer_busy and _invested(state) <= 1e-9:
+                    phase = "ждём парный 15m"
+                    note = f"До конца {_clock(mins_left)}. Анти-корреляция: на парном 15m уже открыта неперекрытая нога."
+                else:
+                    phase, note = explain(mins_left, book_quotes, cash, equity, state, open_orders, toxic, span, frame)
                 up_ask = None if not book_quotes else book_quotes.get("up_ask")
                 down_ask = None if not book_quotes else book_quotes.get("down_ask")
                 conn.execute(
@@ -1765,13 +1801,13 @@ def _self_check() -> None:
     assert order_filled(lim, 0.47, 0.49, 101.0)       # bid < L пробит -> исполнение
     assert order_filled(lim, 0.48, 0.48, 101.0)       # ask <= L -> исполнение
 
-    # 3. Вход только в сбалансированном стакане 0,42–0,58, без одинокого аутсайдера 0,41 против 0,60.
+    # 3. Вход только в сбалансированном стакане 0,42–0,58, выбирается более сильная сторона (max bid).
     bal_q = {"up_bid": 0.47, "up_ask": 0.48, "down_bid": 0.52, "down_ask": 0.53}
     skew_q = {"up_bid": 0.59, "up_ask": 0.60, "down_bid": 0.40, "down_ask": 0.41}
     assert is_balanced(**bal_q)
     assert not is_balanced(**skew_q)
     act_bal = next_actions(4.5, bal_q, 100, 100, _empty_state(), [], None, 5)
-    assert act_bal["place"] is not None and act_bal["place"]["side"] == "up" and act_bal["place"]["limit_px"] == 0.47
+    assert act_bal["place"] is not None and act_bal["place"]["side"] == "down" and act_bal["place"]["limit_px"] == 0.52
     assert act_bal["place"]["stake"] == 2.0
     act_skew = next_actions(4.5, skew_q, 100, 100, _empty_state(), [], None, 5)
     assert act_skew["place"] is None
@@ -1875,18 +1911,30 @@ def _self_check() -> None:
 
     win = {"up_token": "UM", "down_token": "DM", "condition_id": "cm", "slug": "btc-updown-15m-m"}
     r1 = book.apply_tick(w_start, w_start + 900, "15m", 15.0, w_start + 10.0, win, bal_q, None, write_ui_tick=True)
-    assert any("place entry up" in e for e in r1["events"])
+    assert any("place entry down" in e for e in r1["events"])
     assert len(book.open_orders(w_start, "15m")) == 1
-    # Тик через 2 с: up_bid падает ниже 0.47 -> лимитка исполняется, сразу ставится хедж-лимитка на down.
-    q_fill = {"up_bid": 0.46, "up_ask": 0.47, "down_bid": 0.53, "down_ask": 0.54}
+    # Пока у 15m есть открытая входная лимитка, анти-корреляция не пускает eth-15m!
+    win_eth = {"up_token": "UE", "down_token": "DE", "condition_id": "ce", "slug": "eth-updown-15m-m"}
+    r_eth_blk = book.apply_tick(w_start, w_start + 900, "eth-15m", 15.0, w_start + 11.0, win_eth, bal_q, None)
+    assert len(book.open_orders(w_start, "eth-15m")) == 0
+    # Тик через 2 с: down_bid падает ниже 0.52 -> лимитка исполняется, сразу ставится хедж-лимитка на up.
+    q_fill = {"up_bid": 0.48, "up_ask": 0.49, "down_bid": 0.51, "down_ask": 0.52}
     r2 = book.apply_tick(w_start, w_start + 900, "15m", 15.0, w_start + 12.0, win, q_fill, None)
-    assert r2["filled"] and any("place hedge down" in e for e in r2["events"])
-    # Тик через 5 с: down_ask падает до 0.45 -> немедленный хедж по ask и виртуальный MERGE!
-    q_done = {"up_bid": 0.54, "up_ask": 0.55, "down_bid": 0.44, "down_ask": 0.45}
+    assert r2["filled"] and any("place hedge up" in e for e in r2["events"])
+    # Тик через 5 с: up_ask падает до 0.43 -> немедленный хедж по ask и виртуальный MERGE!
+    q_done = {"up_bid": 0.42, "up_ask": 0.43, "down_bid": 0.56, "down_ask": 0.57}
     r3 = book.apply_tick(w_start, w_start + 900, "15m", 15.0, w_start + 17.0, win, q_done, None)
     assert r3["filled"] and any("merge" in e for e in r3["events"])
     assert window_lock(book.window_state(w_start, "15m")) > 0
     assert len(book.open_orders(w_start, "15m")) == 0
+    # После закрытия пары 15m (уже заперта, не односторонняя!) eth-15m разблокирован (при сбалансированном 0,46–0,54).
+    # Но при наличии незакрытой односторонней позиции shared (U15) проверим после её закрытия:
+    assert book.settle("U15", "U15")
+    r_eth_ok = book.apply_tick(w_start, w_start + 900, "eth-15m", 15.0, w_start + 18.0, win_eth, bal_q, None)
+    assert any("place entry down" in e for e in r_eth_ok["events"])
+    # Снимем ордер eth-15m перед следующим тестом
+    with book._lock, book._connect() as conn:
+        conn.execute("update paper_orders set status = 'cancelled' where frame = 'eth-15m'")
 
     # 12. Проверка ступенчатого хеджа 0,96 -> 0,99 и стоп-продажи односторонней ноги (15m).
     held_late = _empty_state()
@@ -1906,11 +1954,11 @@ def _self_check() -> None:
     w_ss = 1_700_002_100
     win_ss = {"up_token": "USS", "down_token": "DSS", "condition_id": "css", "slug": "btc-updown-15m-ss"}
     book.apply_tick(w_ss, w_ss + 900, "15m", 15.0, w_ss + 5.0, win_ss, bal_q, None)
-    book.apply_tick(w_ss, w_ss + 900, "15m", 15.0, w_ss + 8.0, win_ss, q_fill, None)  # вход up @ 0.47
+    book.apply_tick(w_ss, w_ss + 900, "15m", 15.0, w_ss + 8.0, win_ss, q_fill, None)  # вход down @ 0.52
     cash_before_ss = book.cash()
-    q_up_drop = {"up_bid": 0.24, "up_ask": 0.25, "down_bid": 0.75, "down_ask": 0.76}
-    r_ss = book.apply_tick(w_ss, w_ss + 900, "15m", 15.0, w_ss + 30.0, win_ss, q_up_drop, None)
-    assert any("stop-sell up @0.24" in e for e in r_ss["events"])
+    q_dn_drop = {"up_bid": 0.75, "up_ask": 0.76, "down_bid": 0.24, "down_ask": 0.25}
+    r_ss = book.apply_tick(w_ss, w_ss + 900, "15m", 15.0, w_ss + 30.0, win_ss, q_dn_drop, None)
+    assert any("stop-sell down @0.24" in e for e in r_ss["events"])
     assert book.cash() > cash_before_ss + 0.5
     assert book.window_state(w_ss, "15m")["stopped"]
     r_ss_again = book.apply_tick(w_ss, w_ss + 900, "15m", 15.0, w_ss + 40.0, win_ss, bal_q, None)
