@@ -10,17 +10,27 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from collections import deque
 
 log = logging.getLogger("momoney.feeds")
 
+MAX_CLOB_PING_MS = float(os.environ.get("MOMONEY_MAX_CLOB_PING_MS", "250"))
+MAX_SPOT_PING_MS = float(os.environ.get("MOMONEY_MAX_SPOT_PING_MS", "250"))
+PING_GUARD_ENABLED = os.environ.get("MOMONEY_PING_GUARD", "0").strip() == "1"
+PING_INTERVAL_SEC = 10.0
+PING_TIMEOUT_SEC = 5.0
+
 DERIBIT_URL = "wss://www.deribit.com/ws/api/v2"
 BITSTAMP_URL = "wss://ws.bitstamp.net"
+KRAKEN_URL = "wss://ws.kraken.com/v2"
 BINANCE_URLS = (
-    "wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker/ethusdt@bookTicker",
-    "wss://data-stream.binance.vision/stream?streams=btcusdt@bookTicker/ethusdt@bookTicker",
+    "wss://stream.binance.com:9443/stream?streams=btcusdt@bookTicker/ethusdt@bookTicker/solusdt@bookTicker/xrpusdt@bookTicker",
+    "wss://data-stream.binance.vision/stream?streams=btcusdt@bookTicker/ethusdt@bookTicker/solusdt@bookTicker/xrpusdt@bookTicker",
 )
+MIN_SIGMA_BY_COIN = {"btc": 1.0, "eth": 0.05, "sol": 0.01, "xrp": 0.0005}
+SPOT_STEP_BY_COIN = {"btc": 5.0, "eth": 0.30, "sol": 0.05, "xrp": 0.002}
 CLOB_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 WS_STALE = 3.0
 TICK_KEEP = 48 * 3600
@@ -60,6 +70,14 @@ def _top(levels, want_max: bool) -> float | None:
     return max(prices) if want_max else min(prices)
 
 
+def _coin_from_text(text: str) -> str | None:
+    low = str(text or "").lower()
+    for coin in ("btc", "eth", "sol", "xrp"):
+        if coin in low:
+            return coin
+    return None
+
+
 def parse_binance_tick(raw: str) -> tuple[str, float] | None:
     """(coin, mid) из Binance bookTicker (одиночный или combined stream)."""
     try:
@@ -76,8 +94,7 @@ def parse_binance_tick(raw: str) -> tuple[str, float] | None:
     ask = _num(payload.get("a"))
     if bid is None or ask is None or bid <= 0 or ask <= 0:
         return None
-    sym = str(payload.get("s") or "").lower()
-    coin = "eth" if (sym.startswith("eth") or stream.startswith("eth")) else "btc"
+    coin = _coin_from_text(str(payload.get("s") or "") or stream) or "btc"
     return coin, (bid + ask) / 2.0
 
 
@@ -113,8 +130,41 @@ def parse_deribit_tick(raw: str) -> tuple[str, float] | None:
     return coin, (bid + ask) / 2.0
 
 
+def parse_kraken_tick(raw: str) -> list[tuple[str, float]]:
+    """Список (coin, mid) из Kraken WS v2 channel=ticker (event_trigger=bbo)."""
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(payload, dict) or payload.get("channel") != "ticker":
+        return []
+    rows = payload.get("data")
+    if not isinstance(rows, list):
+        return []
+    out: list[tuple[str, float]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("symbol") or "").upper()
+        if sym.startswith("BTC/"):
+            coin = "btc"
+        elif sym.startswith("ETH/"):
+            coin = "eth"
+        elif sym.startswith("SOL/"):
+            coin = "sol"
+        elif sym.startswith("XRP/"):
+            coin = "xrp"
+        else:
+            continue
+        bid = _num(item.get("bid"))
+        ask = _num(item.get("ask"))
+        if bid is not None and ask is not None and bid > 0 and ask > 0:
+            out.append((coin, (bid + ask) / 2.0))
+    return out
+
+
 def parse_bitstamp_tick(raw: str) -> tuple[str, float] | None:
-    """(coin, price/mid) из Bitstamp live_trades_{btc,eth}usd (или order_book)."""
+    """(coin, price/mid) из Bitstamp live_trades_{btc,eth,sol,xrp}usd (или order_book)."""
     try:
         payload = json.loads(raw)
     except (TypeError, ValueError):
@@ -126,11 +176,8 @@ def parse_bitstamp_tick(raw: str) -> tuple[str, float] | None:
     data = payload.get("data") or {}
     if not isinstance(data, dict):
         return None
-    if "eth" in channel:
-        coin = "eth"
-    elif "btc" in channel:
-        coin = "btc"
-    else:
+    coin = _coin_from_text(channel)
+    if coin is None:
         return None
     if event == "trade":
         px = _num(data.get("price"))
@@ -150,6 +197,8 @@ def parse_bitstamp_tick(raw: str) -> tuple[str, float] | None:
 
 def parse_clob(raw: str) -> list[dict]:
     """Снимки книги и price_change в общий вид {asset_id, bid, ask, last}."""
+    if not raw or raw[0] not in "{[":
+        return []
     try:
         payload = json.loads(raw)
     except (TypeError, ValueError):
@@ -209,6 +258,86 @@ class _Book:
         self.at = at
 
 
+class PingStats:
+    """Кольцевой буфер RTT-замеров WebSocket (последний час + min/max за всё время)."""
+
+    def __init__(self, maxlen: int = 360) -> None:
+        self._samples: deque[float] = deque(maxlen=maxlen)
+        self.last_ms: float | None = None
+        self.last_at: float = 0.0
+        self.all_min_ms: float | None = None
+        self.all_max_ms: float | None = None
+        self.timeouts: int = 0
+
+    def record(self, rtt_ms: float, now: float | None = None) -> None:
+        val = max(0.1, float(rtt_ms))
+        self._samples.append(val)
+        self.last_ms = val
+        self.last_at = time.time() if now is None else now
+        if self.all_min_ms is None or val < self.all_min_ms:
+            self.all_min_ms = val
+        if self.all_max_ms is None or val > self.all_max_ms:
+            self.all_max_ms = val
+
+    def record_timeout(self, now: float | None = None) -> None:
+        self.timeouts += 1
+        self.last_ms = PING_TIMEOUT_SEC * 1000.0
+        self.last_at = time.time() if now is None else now
+        if self.all_max_ms is None or self.last_ms > self.all_max_ms:
+            self.all_max_ms = self.last_ms
+
+    def summary(self, limit_ms: float | None = None) -> dict:
+        if not self._samples:
+            return {
+                "last": None if self.last_ms is None else round(self.last_ms, 1),
+                "min": None,
+                "max": None,
+                "p50": None,
+                "p95": None,
+                "allMin": None if self.all_min_ms is None else round(self.all_min_ms, 1),
+                "allMax": None if self.all_max_ms is None else round(self.all_max_ms, 1),
+                "n": 0,
+                "timeouts": self.timeouts,
+                "bad": bool(limit_ms is not None and self.last_ms is not None and self.last_ms > limit_ms),
+            }
+        arr = sorted(self._samples)
+        n = len(arr)
+        p50 = arr[n // 2]
+        p95 = arr[min(n - 1, int(n * 0.95))]
+        return {
+            "last": None if self.last_ms is None else round(self.last_ms, 1),
+            "min": round(arr[0], 1),
+            "max": round(arr[-1], 1),
+            "p50": round(p50, 1),
+            "p95": round(p95, 1),
+            "allMin": None if self.all_min_ms is None else round(self.all_min_ms, 1),
+            "allMax": None if self.all_max_ms is None else round(self.all_max_ms, 1),
+            "n": n,
+            "timeouts": self.timeouts,
+            "bad": bool(limit_ms is not None and self.last_ms is not None and self.last_ms > limit_ms),
+        }
+
+
+async def _ws_ping_loop(ws, stats: PingStats, interval: float = PING_INTERVAL_SEC) -> None:
+    """Измеряет RTT через стандартный WebSocket ping/pong фрейм без торможения основного цикла."""
+    try:
+        while True:
+            t0 = time.monotonic()
+            try:
+                waiter = await ws.ping()
+                await asyncio.wait_for(waiter, timeout=PING_TIMEOUT_SEC)
+                stats.record((time.monotonic() - t0) * 1000.0)
+            except asyncio.TimeoutError:
+                stats.record_timeout()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+            await asyncio.sleep(interval)
+    except asyncio.CancelledError:
+        return
+
+
 class _SpotFeedBase:
     """Общий секундный буфер середин BTC/ETH, d_3s и sigma_1s для любой спот/перп биржи."""
 
@@ -216,11 +345,11 @@ class _SpotFeedBase:
         self._wake = wake
         self.name = name
         self.connected = False
+        self.ping = PingStats()
         self._mids: dict[str, float] = {}
         self._ats: dict[str, float] = {}
         self._seconds: dict[str, deque[tuple[int, float]]] = {
-            "btc": deque(maxlen=180),
-            "eth": deque(maxlen=180),
+            coin: deque(maxlen=180) for coin in ("btc", "eth", "sol", "xrp")
         }
         self._last_wake: float = 0.0
         self._task: asyncio.Task | None = None
@@ -260,7 +389,7 @@ class _SpotFeedBase:
             buf[-1] = (second, mid)
         else:
             buf.append((second, mid))
-        jump = 0.2 if coin == "eth" else 2.0
+        jump = SPOT_STEP_BY_COIN.get(coin, 2.0) * 0.4
         if (now - self._last_wake >= 0.2) or (prev is not None and abs(mid - prev) >= jump):
             self._last_wake = now
             self._wake.set()
@@ -327,12 +456,16 @@ class DeribitTickerFeed(_SpotFeedBase):
                     await ws.send(sub)
                     self.connected = True
                     log.info("deribit ws подключен (BTC-PERPETUAL + ETH-PERPETUAL)")
-                    async for raw in ws:
-                        tick = parse_deribit_tick(raw if isinstance(raw, str) else raw.decode())
-                        if tick is None:
-                            continue
-                        coin, mid = tick
-                        self._remember(coin, mid, time.time())
+                    ping_task = asyncio.create_task(_ws_ping_loop(ws, self.ping))
+                    try:
+                        async for raw in ws:
+                            tick = parse_deribit_tick(raw if isinstance(raw, str) else raw.decode())
+                            if tick is None:
+                                continue
+                            coin, mid = tick
+                            self._remember(coin, mid, time.time())
+                    finally:
+                        ping_task.cancel()
             except asyncio.CancelledError:
                 self.connected = False
                 raise
@@ -354,6 +487,8 @@ class BitstampTickerFeed(_SpotFeedBase):
         subs = (
             json.dumps({"event": "bts:subscribe", "data": {"channel": "live_trades_btcusd"}}),
             json.dumps({"event": "bts:subscribe", "data": {"channel": "live_trades_ethusd"}}),
+            json.dumps({"event": "bts:subscribe", "data": {"channel": "live_trades_solusd"}}),
+            json.dumps({"event": "bts:subscribe", "data": {"channel": "live_trades_xrpusd"}}),
         )
         while True:
             try:
@@ -361,19 +496,66 @@ class BitstampTickerFeed(_SpotFeedBase):
                     for msg in subs:
                         await ws.send(msg)
                     self.connected = True
-                    log.info("bitstamp ws подключен (live_trades BTC/USD + ETH/USD)")
-                    async for raw in ws:
-                        tick = parse_bitstamp_tick(raw if isinstance(raw, str) else raw.decode())
-                        if tick is None:
-                            continue
-                        coin, mid = tick
-                        self._remember(coin, mid, time.time())
+                    log.info("bitstamp ws подключен (live_trades BTC/ETH/SOL/XRP USD)")
+                    ping_task = asyncio.create_task(_ws_ping_loop(ws, self.ping))
+                    try:
+                        async for raw in ws:
+                            tick = parse_bitstamp_tick(raw if isinstance(raw, str) else raw.decode())
+                            if tick is None:
+                                continue
+                            coin, mid = tick
+                            self._remember(coin, mid, time.time())
+                    finally:
+                        ping_task.cancel()
             except asyncio.CancelledError:
                 self.connected = False
                 raise
             except Exception as exc:
                 self.connected = False
                 log.info("bitstamp ws прервался: %s", type(exc).__name__)
+                await asyncio.sleep(2)
+
+
+class KrakenTickerFeed(_SpotFeedBase):
+    """Быстрый европейский WS Kraken v2 (~40 мс): BBO по BTC/ETH/SOL/XRP USD."""
+
+    def __init__(self, wake: asyncio.Event) -> None:
+        super().__init__(wake, "kraken")
+
+    async def _run(self) -> None:
+        import websockets
+
+        sub = json.dumps({
+            "method": "subscribe",
+            "params": {
+                "channel": "ticker",
+                "event_trigger": "bbo",
+                "symbol": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD"],
+            },
+        })
+        while True:
+            try:
+                async with websockets.connect(KRAKEN_URL, ping_interval=20, ping_timeout=20, open_timeout=10) as ws:
+                    await ws.send(sub)
+                    self.connected = True
+                    log.info("kraken ws подключен (BBO BTC/ETH/SOL/XRP USD)")
+                    ping_task = asyncio.create_task(_ws_ping_loop(ws, self.ping))
+                    try:
+                        async for raw in ws:
+                            ticks = parse_kraken_tick(raw if isinstance(raw, str) else raw.decode())
+                            if not ticks:
+                                continue
+                            now = time.time()
+                            for coin, mid in ticks:
+                                self._remember(coin, mid, now)
+                    finally:
+                        ping_task.cancel()
+            except asyncio.CancelledError:
+                self.connected = False
+                raise
+            except Exception as exc:
+                self.connected = False
+                log.info("kraken ws прервался: %s", type(exc).__name__)
                 await asyncio.sleep(2)
 
 
@@ -393,13 +575,17 @@ class BinanceTickerFeed(_SpotFeedBase):
                 async with websockets.connect(url, ping_interval=20, ping_timeout=20, open_timeout=10) as ws:
                     self.connected = True
                     index = 0
-                    log.info("binance ws подключен (BTCUSDT + ETHUSDT)")
-                    async for raw in ws:
-                        tick = parse_binance_tick(raw if isinstance(raw, str) else raw.decode())
-                        if tick is None:
-                            continue
-                        coin, mid = tick
-                        self._remember(coin, mid, time.time())
+                    log.info("binance ws подключен (BTC/ETH/SOL/XRP USDT)")
+                    ping_task = asyncio.create_task(_ws_ping_loop(ws, self.ping))
+                    try:
+                        async for raw in ws:
+                            tick = parse_binance_tick(raw if isinstance(raw, str) else raw.decode())
+                            if tick is None:
+                                continue
+                            coin, mid = tick
+                            self._remember(coin, mid, time.time())
+                    finally:
+                        ping_task.cancel()
             except asyncio.CancelledError:
                 self.connected = False
                 raise
@@ -429,9 +615,11 @@ def toxic_side(d_3s: float | None, sigma_1s: float | None, mult: float = 1.5, mi
 class ClobMarketFeed:
     """Стакан текущих токенов активных окон. При смене окна подписка обновляется."""
 
-    def __init__(self, wake: asyncio.Event) -> None:
+    def __init__(self, wake: asyncio.Event | None = None, name: str = "clob") -> None:
         self._wake = wake
+        self.name = name
         self.connected = False
+        self.ping = PingStats()
         self._books: dict[str, _Book] = {}
         self._want: tuple[str, ...] = ()
         self._resub = False
@@ -447,7 +635,8 @@ class ClobMarketFeed:
         if fresh != self._want:
             self._want = fresh
             self._resub = True
-            self._wake.set()
+            if self._wake is not None:
+                self._wake.set()
 
     def quote(self, asset_id: str, now: float | None = None) -> dict | None:
         book = self._books.get(asset_id)
@@ -465,7 +654,7 @@ class ClobMarketFeed:
         return max(0.0, time.time() - latest)
 
     def _apply(self, updates: list[dict], now: float) -> None:
-        changed = False
+        bbo_changed = False
         for item in updates:
             asset = item["asset_id"]
             prev = self._books.get(asset)
@@ -478,9 +667,10 @@ class ClobMarketFeed:
                 bid = prev.bid if prev else None
             if ask is not None and (ask <= 0 or ask >= 1):
                 ask = prev.ask if prev else None
+            if prev is None or prev.bid != bid or prev.ask != ask:
+                bbo_changed = True
             self._books[asset] = _Book(bid, ask, last, now)
-            changed = True
-        if changed:
+        if bbo_changed and self._wake is not None:
             self._wake.set()
 
     async def _run(self) -> None:
@@ -498,15 +688,21 @@ class ClobMarketFeed:
                     self._resub = False
                     self._books.clear()
                     await ws.send(json.dumps({"assets_ids": list(subscribed), "type": "market"}))
-                    log.info("clob ws подключен (%d токенов)", len(subscribed))
-                    ping_at = time.time()
+                    log.info("%s ws подключен (%d токенов)", self.name, len(subscribed))
+                    ping_sent_mono: float | None = None
+                    ping_at = 0.0
                     while True:
                         if self._resub and self._want != subscribed:
                             reopen_fast = True
                             break
-                        if time.time() - ping_at >= 10:
+                        mono_now = time.monotonic()
+                        if ping_sent_mono is not None and mono_now - ping_sent_mono > PING_TIMEOUT_SEC:
+                            self.ping.record_timeout()
+                            ping_sent_mono = None
+                        if ping_sent_mono is None and (ping_at <= 0.0 or mono_now - ping_at >= PING_INTERVAL_SEC):
                             await ws.send("PING")
-                            ping_at = time.time()
+                            ping_sent_mono = time.monotonic()
+                            ping_at = ping_sent_mono
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
                         except asyncio.TimeoutError:
@@ -516,6 +712,9 @@ class ClobMarketFeed:
                         now_rx = time.time()
                         self._last_rx = now_rx
                         if raw in ("PONG", "pong"):
+                            if ping_sent_mono is not None:
+                                self.ping.record((time.monotonic() - ping_sent_mono) * 1000.0, now_rx)
+                                ping_sent_mono = None
                             continue
                         self._apply(parse_clob(raw), now_rx)
             except asyncio.CancelledError:
@@ -523,7 +722,7 @@ class ClobMarketFeed:
                 raise
             except Exception as exc:
                 self.connected = False
-                log.info("clob ws прервался: %s", type(exc).__name__)
+                log.info("%s ws прервался: %s", self.name, type(exc).__name__)
                 await asyncio.sleep(2)
                 continue
             if not reopen_fast:
@@ -536,8 +735,11 @@ class FeedHub:
         self.wake = asyncio.Event()
         self.bitstamp = BitstampTickerFeed(self.wake)
         self.deribit = DeribitTickerFeed(self.wake)
+        self.kraken = KrakenTickerFeed(self.wake)
         self.binance = BinanceTickerFeed(self.wake)
-        self.clob = ClobMarketFeed(self.wake)
+        # Приоритетный торговый сокет (только торгуемые 1h/4h/1d токены) и изолированный фоновый (ws_ticks 5m/15m).
+        self.clob = ClobMarketFeed(self.wake, name="clob")
+        self.clob_bg = ClobMarketFeed(None, name="clob_bg")
         self.started = False
 
     def start(self) -> None:
@@ -546,22 +748,42 @@ class FeedHub:
         self.started = True
         self.bitstamp.start()
         self.deribit.start()
+        self.kraken.start()
         self.binance.start()
         self.clob.start()
+        self.clob_bg.start()
+
+    def clob_quote(self, asset_id: str, now: float | None = None) -> dict | None:
+        q = self.clob.quote(asset_id, now)
+        if q is not None:
+            return q
+        return self.clob_bg.quote(asset_id, now)
+
+    def sigma_1s(self, coin: str = "btc") -> float | None:
+        """Реально измеренная σ₁с по самому свежему спот-фиду (или None на холодном старте)."""
+        for feed in self._ordered_spots():
+            if self._is_spot_fresh(feed, coin):
+                sig = feed.sigma_1s(coin)
+                if sig is not None and sig > 0:
+                    return float(sig)
+        sig = self.binance.sigma_1s(coin)
+        if sig is not None and sig > 0:
+            return float(sig)
+        return None
 
     def _ordered_spots(self) -> tuple[_SpotFeedBase, ...]:
-        # Приоритет: Deribit LD4 (~28 мс, частые котировки) -> Bitstamp USD (~20 мс, сделки) -> Binance (~125 мс).
-        return (self.deribit, self.bitstamp, self.binance)
+        # Приоритет: Deribit LD4 (~35 мс) -> Kraken BBO (~40 мс, есть SOL/XRP) -> Bitstamp (~28 мс) -> Binance (~330 мс).
+        return (self.deribit, self.kraken, self.bitstamp, self.binance)
 
     def _is_spot_fresh(self, feed: _SpotFeedBase, coin: str) -> bool:
         max_age = 30.0 if feed is self.bitstamp else 5.0
         return feed.is_fresh(coin, max_age=max_age)
 
     def spot_mid(self, coin: str = "btc") -> float | None:
-        for feed in (self.bitstamp, self.deribit, self.binance):
+        for feed in (self.kraken, self.bitstamp, self.deribit, self.binance):
             if self._is_spot_fresh(feed, coin):
                 return feed.mid_for(coin)
-        for feed in (self.bitstamp, self.deribit, self.binance):
+        for feed in (self.kraken, self.bitstamp, self.deribit, self.binance):
             val = feed.mid_for(coin)
             if val is not None:
                 return val
@@ -577,7 +799,7 @@ class FeedHub:
 
     def toxic(self, coin: str = "btc") -> str | None:
         """Срабатывает, как только ЛЮБОЙ живой быстрый фид (Deribit / Bitstamp / Binance) фиксирует резкий импульс."""
-        min_sig = 0.05 if coin == "eth" else 1.0
+        min_sig = MIN_SIGMA_BY_COIN.get(coin, 1.0)
         for feed in self._ordered_spots():
             if not self._is_spot_fresh(feed, coin):
                 continue
@@ -586,18 +808,57 @@ class FeedHub:
                 return side
         return None
 
+    def current_pings(self) -> dict[str, float | None]:
+        """Текущие RTT (мс) по всем WS-фидам и лучший быстрый европейский спот."""
+        fast = [
+            f.ping.last_ms
+            for f in (self.bitstamp, self.deribit, self.kraken)
+            if f.connected and f.ping.last_ms is not None
+        ]
+        return {
+            "clob_ms": None if self.clob.ping.last_ms is None else round(self.clob.ping.last_ms, 1),
+            "bitstamp_ms": None if self.bitstamp.ping.last_ms is None else round(self.bitstamp.ping.last_ms, 1),
+            "deribit_ms": None if self.deribit.ping.last_ms is None else round(self.deribit.ping.last_ms, 1),
+            "kraken_ms": None if self.kraken.ping.last_ms is None else round(self.kraken.ping.last_ms, 1),
+            "binance_ms": None if self.binance.ping.last_ms is None else round(self.binance.ping.last_ms, 1),
+            "spot_ms": round(min(fast), 1) if fast else None,
+        }
+
+    def ping_alert_reason(self) -> str | None:
+        """Возвращает описание скачка пинга выше порога (независимо от того, включена ли блокировка)."""
+        clob_ms = self.clob.ping.last_ms
+        if clob_ms is not None and clob_ms > MAX_CLOB_PING_MS:
+            return f"CLOB {clob_ms:.0f} мс > {MAX_CLOB_PING_MS:.0f} мс"
+        fast_pings = [
+            f.ping.last_ms
+            for f in (self.bitstamp, self.deribit, self.kraken)
+            if f.connected and f.ping.last_ms is not None
+        ]
+        if fast_pings and min(fast_pings) > MAX_SPOT_PING_MS:
+            return f"спот {min(fast_pings):.0f} мс > {MAX_SPOT_PING_MS:.0f} мс"
+        return None
+
+    def bad_ping_reason(self) -> str | None:
+        """Возвращает причину блокировки новых входов при высоком пинге (только если включён PING_GUARD_ENABLED)."""
+        if not PING_GUARD_ENABLED:
+            return None
+        return self.ping_alert_reason()
+
     def status(self) -> dict:
         clob_age = self.clob.age()
         clob_rx_age = None if self.clob._last_rx <= 0 else max(0.0, time.time() - self.clob._last_rx)
+        clob_bg_rx_age = None if self.clob_bg._last_rx <= 0 else max(0.0, time.time() - self.clob_bg._last_rx)
         d3, sig = self.impulse("btc")
         btc = self.spot_mid("btc")
         eth = self.spot_mid("eth")
-        source = next((f.name for f in (self.bitstamp, self.deribit, self.binance) if self._is_spot_fresh(f, "btc")), None)
+        source = next((f.name for f in (self.kraken, self.bitstamp, self.deribit, self.binance) if self._is_spot_fresh(f, "btc")), None)
         return {
             "bitstamp": self._is_spot_fresh(self.bitstamp, "btc"),
             "deribit": self._is_spot_fresh(self.deribit, "btc"),
+            "kraken": self._is_spot_fresh(self.kraken, "btc"),
             "binance": self._is_spot_fresh(self.binance, "btc"),
             "clob": bool(self.clob.connected and clob_rx_age is not None and clob_rx_age <= 15.0),
+            "clob_bg": bool(self.clob_bg.connected and clob_bg_rx_age is not None and clob_bg_rx_age <= 15.0),
             "source": source,
             "btc": None if btc is None else round(btc, 2),
             "eth": None if eth is None else round(eth, 2),
@@ -606,6 +867,18 @@ class FeedHub:
             "toxic": self.toxic("btc"),
             "eth_toxic": self.toxic("eth"),
             "clob_age": None if clob_age is None else round(clob_age, 1),
+            "pings": {
+                "clob": self.clob.ping.summary(MAX_CLOB_PING_MS),
+                "clob_bg": self.clob_bg.ping.summary(None),
+                "bitstamp": self.bitstamp.ping.summary(MAX_SPOT_PING_MS),
+                "deribit": self.deribit.ping.summary(MAX_SPOT_PING_MS),
+                "kraken": self.kraken.ping.summary(MAX_SPOT_PING_MS),
+                "binance": self.binance.ping.summary(None),
+            },
+            "ping_bad": self.bad_ping_reason(),
+            "ping_alert": self.ping_alert_reason(),
+            "ping_guard_enabled": PING_GUARD_ENABLED,
+            "ping_limit_ms": {"clob": MAX_CLOB_PING_MS, "spot": MAX_SPOT_PING_MS},
         }
 
 
@@ -613,12 +886,14 @@ hub = FeedHub()
 
 
 def consider_tick(memory: dict, frame: str, now: float, up_bid, up_ask, down_bid, down_ask, spot) -> dict | None:
-    """Строка ws_ticks, если стакан сдвинулся на 1 цент, спот на порог или прошла 1 секунда."""
+    """Строка ws_ticks, если стакан сдвинулся на 1 цент, спот на порог или прошло время шага."""
     key = frame
     prev = memory.get(key)
     moved = prev is None
-    spot_step = 0.30 if str(frame).startswith("eth-") else 5.0
-    time_step = 5.0 if str(frame) in ("4h", "1d") else 1.0
+    text = str(frame)
+    coin = text.split("-", 1)[0] if "-" in text else "btc"
+    spot_step = SPOT_STEP_BY_COIN.get(coin, 5.0)
+    time_step = 5.0 if text.endswith(("4h", "1d")) else (2.0 if text.endswith("1h") else 1.0)
     if prev is not None:
         then, pub, pua, pdb, pda, pspot = prev
         if now - then >= time_step:

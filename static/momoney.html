@@ -6,6 +6,7 @@
   <title>Демо окон</title>
   <link rel="stylesheet" href="/static/style.css?v=19">
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/perf.js?v=1"></script>
   <style>
     .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 16px 0; }
     .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
@@ -20,13 +21,7 @@
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     .up { color: var(--up); }
     .down { color: var(--down); }
-    .live-prices { display: flex; gap: 24px; margin: 8px 0; }
-    .live-prices strong { font-size: 28px; font-variant-numeric: tabular-nums; }
-    .live-chart { width: 100%; height: 140px; display: block; }
-    .lives { display: grid; gap: 12px; }
-    @media (min-width: 1100px) { .lives { grid-template-columns: 1fr 1fr; } }
     main { padding: 8px 24px 40px; }
-    .order-pill { margin-top: 6px; padding: 6px 10px; border-radius: 8px; border: 1px dashed var(--border); font-size: 13px; }
 
     /* TradingView-style equity chart toolbar & container */
     .tv-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
@@ -70,15 +65,16 @@
     <h1>Демо окон</h1>
     <a class="overview-link" href="/">к рынкам</a>
     <a class="overview-link" href="/copy">копирование</a>
+    <a class="overview-link" href="/live">реал</a>
+    <a class="overview-link" href="/pfair">p_fair+</a>
     <a class="overview-link" href="/pinnacle">pinnacle</a>
     <a class="overview-link" href="/weather">погода</a>
     <a class="overview-link" href="/barrier">барьеры</a>
   </div>
-  <div class="muted small">Самостоятельная бумажная мейкер-стратегия на 100 $ (BTC 15m/1h/4h/1d — 0,42–0,58; ETH 15m — 0,46–0,54; вход в сильную сторону max bid + анти-корреляция BTC/ETH 15m; 5m только сбор ws_ticks). Не связана с копированием. Потоки Bitstamp/Deribit/Binance WS и CLOB WS, ступенчатый хедж 0,96 → 0,99, стоп-продажа в bid ≤ 0,25 и виртуальный MERGE. Живые ордера не отправляются.</div>
+  <div class="muted small">Бумажная стратегия <strong>fair_maker</strong> на минимальном банке <strong>35 $</strong> (торгуются 4 часовых рынка: BTC/ETH/SOL/XRP 1h; 5m/15m/4h/1d — фоновый сбор ws_ticks на отдельном CLOB WS сокете). Двусторонние мейкер-лимитки min(bid, p_fair − 0,03) с каузальной калибровкой IV, FOK-снайп (подтверждение 60 мс), жёсткий резерв кэша под хедж, каскад 0,94 → 0,98, глубокий стоп bid ≤ 0,12 (30 с) и виртуальный MERGE. Живые ордера не отправляются.</div>
 </header>
 <main>
   <div class="feed-bar" id="feeds"></div>
-  <div class="lives" id="lives"></div>
   <article class="card">
     <div class="card-head">
       <h2>Баланс (TradingView)</h2>
@@ -86,16 +82,28 @@
     </div>
     <div class="tv-toolbar">
       <div class="tv-group" id="tv-ranges">
+        <span class="muted small" style="margin:0 4px 0 0">Окно:</span>
         <button class="tv-btn" data-range="900">15м</button>
         <button class="tv-btn" data-range="3600">1ч</button>
-        <button class="tv-btn" data-range="21600">6ч</button>
+        <button class="tv-btn" data-range="14400">4ч</button>
         <button class="tv-btn" data-range="86400">24ч</button>
+        <button class="tv-btn" data-range="259200">3д</button>
+        <button class="tv-btn" data-range="604800">7д</button>
         <button class="tv-btn active" data-range="all">Всё</button>
       </div>
+      <div class="tv-group" id="tv-tf">
+        <span class="muted small" style="margin:0 4px 0 0">ТФ:</span>
+        <button class="tv-btn active" data-tf="60">1м</button>
+        <button class="tv-btn" data-tf="300">5м</button>
+        <button class="tv-btn" data-tf="900">15м</button>
+        <button class="tv-btn" data-tf="3600">1ч</button>
+        <button class="tv-btn" data-tf="14400">4ч</button>
+        <button class="tv-btn" data-tf="86400">1д</button>
+      </div>
       <div class="tv-group" id="tv-modes">
-        <button class="tv-btn active" data-mode="baseline">Область (±100$)</button>
+        <button class="tv-btn active" data-mode="baseline">Область (±35$)</button>
         <button class="tv-btn" data-mode="line">Линия</button>
-        <button class="tv-btn" data-mode="candles">Свечи 5м</button>
+        <button class="tv-btn" data-mode="candles">Свечи</button>
         <button class="tv-btn active" id="tv-markers-btn">Сделки</button>
         <button class="tv-btn" id="tv-fit-btn">Авто</button>
       </div>
@@ -110,9 +118,17 @@
     </div>
   </article>
   <section class="copy-stats" id="stats"></section>
+  <section class="copy-stats" id="perf-stats"></section>
   <article class="card">
     <div class="card-head"><h2>Разбивка профита (закрытые окна)</h2></div>
     <div id="split"></div>
+  </article>
+  <article class="card">
+    <div class="card-head">
+      <h2>Пинг CLOB × результат окон</h2>
+      <span class="muted small" id="ping-summary"></span>
+    </div>
+    <div id="ping-analysis"></div>
   </article>
   <article class="card">
     <div class="card-head"><h2>Виртуальные лимитные ордера</h2></div>
@@ -143,46 +159,6 @@ const when = (ts) => ts ? new Date(ts * 1000).toLocaleString("ru-RU", { hour: "2
 const hm = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }) : "—";
 const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
 const px = (value) => value == null ? "—" : Number(value).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const left = (mins) => {
-  const total = Math.max(0, Math.round(Number(mins) * 60));
-  const minutes = Math.floor(total / 60);
-  const seconds = total % 60;
-  return minutes ? `${minutes} мин ${String(seconds).padStart(2, "0")} с` : `${seconds} с`;
-};
-
-function chart(live, ticks) {
-  const width = 640;
-  const height = 140;
-  const leftPad = 28;
-  const rightPad = 8;
-  const top = 8;
-  const bottom = 22;
-  const span = Math.max(1, live.end_ts - live.start_ts);
-  const xOf = (minsLeft) => leftPad + ((span - Math.max(0, minsLeft) * 60) / span) * (width - leftPad - rightPad);
-  const yOf = (price) => top + (1 - Math.min(1, Math.max(0, price))) * (height - top - bottom);
-  const line = (key) => ticks
-    .filter((row) => row[key] != null && row.mins_left != null)
-    .map((row) => `${xOf(row.mins_left).toFixed(1)},${yOf(row[key]).toFixed(1)}`)
-    .join(" ");
-  const nowX = xOf(live.mins_left);
-  const bandTop = yOf(0.58);
-  const bandBottom = yOf(0.42);
-  const name = String(live.frame || "").endsWith("1d")
-    ? "дневного"
-    : String(live.frame || "").endsWith("4h")
-    ? "четырёхчасового"
-    : String(live.frame || "").endsWith("1h")
-    ? "часового"
-    : String(live.frame || "").endsWith("15m") ? "пятнадцатиминутного" : "пятиминутного";
-  return `<svg class="live-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Цены Up и Down внутри ${name} окна">
-    <rect x="${leftPad}" y="${bandTop}" width="${width - leftPad - rightPad}" height="${Math.max(0, bandBottom - bandTop)}" fill="currentColor" opacity="0.08"></rect>
-    <line x1="${nowX}" y1="${top}" x2="${nowX}" y2="${height - bottom}" stroke="currentColor" stroke-width="1" opacity="0.45"></line>
-    <polyline points="${line("up_ask")}" fill="none" stroke="var(--up)" stroke-width="2"></polyline>
-    <polyline points="${line("down_ask")}" fill="none" stroke="var(--down)" stroke-width="2"></polyline>
-    <text x="${leftPad}" y="${height - 6}" fill="currentColor" opacity="0.6" font-size="11">${hm(live.start_ts)}</text>
-    <text x="${width - rightPad}" y="${height - 6}" fill="currentColor" opacity="0.6" font-size="11" text-anchor="end">${hm(live.end_ts)}</text>
-  </svg>`;
-}
 
 /* ---------- Interactive TradingView Lightweight Charts equity widget ---------- */
 const tvState = {
@@ -191,9 +167,10 @@ const tvState = {
   baseLine: null,
   mode: "baseline",
   range: "all",
+  tfSec: 60,
   showMarkers: true,
   fittedOnce: false,
-  startCash: 100,
+  startCash: 35,
   lastPoints: [],
   lastMarkers: [],
   hovering: false,
@@ -349,7 +326,7 @@ function createSeries() {
     lineWidth: 1,
     lineStyle: LightweightCharts.LineStyle.Dashed,
     axisLabelVisible: true,
-    title: "Старт 100 $",
+    title: `Старт ${tvState.startCash} $`,
   });
 }
 
@@ -436,6 +413,38 @@ function applyRange(forceFit = false) {
   ts.setVisibleRange({ from, to: lastTime + Math.max(15, Math.floor(sec * 0.04)) });
 }
 
+function buildLineAgg(points, stepSec) {
+  if (stepSec <= 60) return points;
+  const buckets = new Map();
+  for (const pt of points) {
+    const bucket = Math.floor(pt.time / stepSec) * stepSec;
+    buckets.set(bucket, pt.value);
+  }
+  return Array.from(buckets.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([time, value]) => ({ time, value }));
+}
+
+function seriesForState(points) {
+  if (tvState.mode === "candles") return buildCandles(points, tvState.tfSec);
+  return buildLineAgg(points, tvState.tfSec);
+}
+
+function calcMaxDrawdown(points) {
+  let peak = tvState.startCash;
+  let maxDd = 0;
+  let maxDdPct = 0;
+  for (const p of points) {
+    if (p.value > peak) peak = p.value;
+    const dd = peak - p.value;
+    if (dd > maxDd) {
+      maxDd = dd;
+      maxDdPct = peak > 0 ? (dd / peak) * 100 : 0;
+    }
+  }
+  return { maxDd, maxDdPct };
+}
+
 function updateEquityChart(rawPoints, rawMarkers, startCash) {
   tvState.startCash = Number(startCash || 100);
   const points = normalizePoints(rawPoints);
@@ -445,7 +454,8 @@ function updateEquityChart(rawPoints, rawMarkers, startCash) {
   const meta = document.getElementById("tv-ohlc-meta");
   if (points.length) {
     const vals = points.map((p) => p.value);
-    meta.textContent = `Мин: ${Math.min(...vals).toFixed(2)} $ · Макс: ${Math.max(...vals).toFixed(2)} $ · Точек: ${points.length}`;
+    const { maxDd, maxDdPct } = calcMaxDrawdown(points);
+    meta.textContent = `Мин: ${Math.min(...vals).toFixed(2)} $ · Макс: ${Math.max(...vals).toFixed(2)} $ · MaxDD: −${maxDd.toFixed(2)} $ (−${maxDdPct.toFixed(2)}%) · Точек: ${points.length}`;
   } else {
     meta.textContent = "";
   }
@@ -459,7 +469,7 @@ function updateEquityChart(rawPoints, rawMarkers, startCash) {
   initTvChart();
   if (!tvState.series) return;
 
-  const data = tvState.mode === "candles" ? buildCandles(points, 300) : points;
+  const data = seriesForState(points);
   tvState.series.setData(data);
   tvState.series.setMarkers(buildMarkers(tvState.lastMarkers, data));
 
@@ -475,6 +485,14 @@ function updateEquityChart(rawPoints, rawMarkers, startCash) {
   }
 }
 
+function redrawFromCache() {
+  if (!tvState.series) return;
+  const data = seriesForState(tvState.lastPoints);
+  tvState.series.setData(data);
+  tvState.series.setMarkers(buildMarkers(tvState.lastMarkers, data));
+  applyRange(true);
+}
+
 document.getElementById("tv-ranges").addEventListener("click", (ev) => {
   const btn = ev.target.closest("button[data-range]");
   if (!btn) return;
@@ -483,21 +501,28 @@ document.getElementById("tv-ranges").addEventListener("click", (ev) => {
   applyRange(true);
 });
 
+document.getElementById("tv-tf").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-tf]");
+  if (!btn) return;
+  tvState.tfSec = Number(btn.dataset.tf);
+  document.querySelectorAll("#tv-tf .tv-btn").forEach((b) => b.classList.toggle("active", b === btn));
+  redrawFromCache();
+});
+
 document.getElementById("tv-modes").addEventListener("click", (ev) => {
   const modeBtn = ev.target.closest("button[data-mode]");
   if (modeBtn) {
     tvState.mode = modeBtn.dataset.mode;
     document.querySelectorAll("#tv-modes button[data-mode]").forEach((b) => b.classList.toggle("active", b === modeBtn));
     createSeries();
-    updateEquityChart(tvState.lastPoints.map((p) => ({ observed_at: new Date((p.time - TZ_OFFSET_SEC) * 1000).toISOString(), equity: p.value })), tvState.lastMarkers, tvState.startCash);
-    applyRange(true);
+    redrawFromCache();
     return;
   }
   if (ev.target.id === "tv-markers-btn") {
     tvState.showMarkers = !tvState.showMarkers;
     ev.target.classList.toggle("active", tvState.showMarkers);
     if (tvState.series) {
-      const data = tvState.mode === "candles" ? buildCandles(tvState.lastPoints, 300) : tvState.lastPoints;
+      const data = seriesForState(tvState.lastPoints);
       tvState.series.setMarkers(buildMarkers(tvState.lastMarkers, data));
     }
     return;
@@ -516,12 +541,35 @@ function table(columns, rows) {
   return "<div style='overflow-x:auto'><table>" + head + body + "</table></div>";
 }
 
-function renderFeeds(feeds, wsTicks, wsByFrame) {
+function fmtPing(p) {
+  if (!p || p.last == null) return "";
+  const cur = Math.round(p.last);
+  if (p.min == null || p.max == null) return ` ${cur} мс`;
+  const mn = Math.round(p.min);
+  const mx = Math.round(p.max);
+  const p95 = p.p95 == null ? "" : `, p95 ${Math.round(p.p95)}`;
+  return ` ${cur} мс (${mn}–${mx}${p95})`;
+}
+
+function renderFeeds(feeds, wsTicks, wsByFrame, fairMap) {
   const f = feeds || {};
-  const bsDot = f.bitstamp ? "ok" : "";
-  const dbDot = f.deribit ? "ok" : "";
-  const binDot = f.binance ? "ok" : "";
-  const clobDot = f.clob ? "ok" : "";
+  const pings = f.pings || {};
+  const dotFor = (alive, key) => {
+    if (!alive) return "";
+    return pings[key] && pings[key].bad ? "warn" : "ok";
+  };
+  const bsDot = dotFor(f.bitstamp, "bitstamp");
+  const dbDot = dotFor(f.deribit, "deribit");
+  const krDot = dotFor(f.kraken, "kraken");
+  const binDot = dotFor(f.binance, "binance");
+  const clobDot = dotFor(f.clob, "clob");
+  const clobBgDot = f.clob_bg ? "ok" : "";
+  const fairParts = ["1h", "eth-1h", "sol-1h", "xrp-1h"]
+    .filter((k) => fairMap && fairMap[k] && fairMap[k].p_up != null)
+    .map((k) => `${k} ${Math.round(fairMap[k].p_up * 100)}%`);
+  const fairBadge = fairParts.length
+    ? `<span class="badge"><span class="dot ok"></span>fair_maker p_up: ${fairParts.join(" · ")}</span>`
+    : `<span class="badge"><span class="dot warn"></span>fair_maker: ждём p_fair</span>`;
   const btcText = f.btc == null ? "—" : Number(f.btc).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) + " $";
   const ethText = f.eth == null ? "—" : Number(f.eth).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) + " $";
   const d3Text = f.d_btc_3s == null ? "" : ` (3с: ${f.d_btc_3s >= 0 ? "+" : ""}${f.d_btc_3s} $, σ₁с: ${f.sigma_1s ?? "—"})`;
@@ -531,43 +579,58 @@ function renderFeeds(feeds, wsTicks, wsByFrame) {
   const toxBadge = toxParts.length
     ? `<span class="badge"><span class="dot warn"></span>Токсичный поток: ${toxParts.join(", ")}</span>`
     : `<span class="badge"><span class="dot ok"></span>Потоки BTC/ETH спокойны</span>`;
+  const lim = f.ping_limit_ms || { clob: 250, spot: 250 };
+  const pingGuardBadge = f.ping_guard_enabled
+    ? (f.ping_bad
+        ? `<span class="badge"><span class="dot warn"></span>Пауза по пингу: ${f.ping_bad} (входы сняты, хеджи активны)</span>`
+        : `<span class="badge"><span class="dot ok"></span>Пинг-лимит: CLOB/спот ≤ ${Math.round(lim.clob || 250)} мс · норма</span>`)
+    : (f.ping_alert
+        ? `<span class="badge"><span class="dot warn"></span>Скачок пинга: ${f.ping_alert} (режим сбора, блок выкл.)</span>`
+        : `<span class="badge"><span class="dot ok"></span>Сбор пинга (блок выкл., ориентир ${Math.round(lim.clob || 250)} мс)</span>`);
   const by = wsByFrame || {};
   const nowSec = Date.now() / 1000;
   const w5 = by["5m"];
   const dot5 = w5 && (nowSec - Number(w5.last_ts || 0)) <= 10 ? "ok" : "";
-  const parts = ["15m", "1h", "4h", "1d", "eth-15m"]
+  const parts = ["15m", "1h", "4h", "1d", "eth-1h", "sol-1h", "xrp-1h", "eth-15m"]
     .filter((k) => by[k])
     .map((k) => `${k}: ${by[k].windows} ок.`);
+  const bgAltCount = Object.keys(by).filter((k) => /^(eth|sol|xrp)-/.test(k)).length;
+  const bgAltNote = bgAltCount ? ` · альты(фон): ${bgAltCount} рынков` : "";
   const bg5Badge = w5
     ? `<span class="badge"><span class="dot ${dot5}"></span>5m фон (ws_ticks): ${w5.windows} ок. (${Number(w5.rows).toLocaleString("ru-RU")})</span>`
     : `<span class="badge"><span class="dot"></span>5m фон: нет тиков</span>`;
   return `
-    <span class="badge"><span class="dot ${bsDot}"></span>Bitstamp WS (~20мс)</span>
-    <span class="badge"><span class="dot ${dbDot}"></span>Deribit WS (~28мс)</span>
-    <span class="badge"><span class="dot ${binDot}"></span>Binance WS</span>
-    <span class="badge"><span class="dot ${clobDot}"></span>CLOB WS</span>
+    <span class="badge"><span class="dot ${bsDot}"></span>Bitstamp WS${fmtPing(pings.bitstamp)}</span>
+    <span class="badge"><span class="dot ${dbDot}"></span>Deribit WS${fmtPing(pings.deribit)}</span>
+    <span class="badge"><span class="dot ${krDot}"></span>Kraken WS${fmtPing(pings.kraken)}</span>
+    <span class="badge"><span class="dot ${binDot}"></span>Binance WS${fmtPing(pings.binance)}</span>
+    <span class="badge"><span class="dot ${clobDot}"></span>CLOB WS (торги)${fmtPing(pings.clob)}</span>
+    <span class="badge"><span class="dot ${clobBgDot}"></span>CLOB фон${fmtPing(pings.clob_bg)}</span>
+    ${fairBadge}
+    ${pingGuardBadge}
     <span class="badge">BTC ${btcText}${d3Text} · ETH ${ethText}</span>
     ${toxBadge}
     ${bg5Badge}
-    <span class="badge">ws_ticks: ${Number(wsTicks || 0).toLocaleString("ru-RU")}${parts.length ? " · " + parts.join(" · ") : ""}</span>
+    <span class="badge">ws_ticks: ${Number(wsTicks || 0).toLocaleString("ru-RU")}${parts.length ? " · " + parts.join(" · ") : ""}${bgAltNote}</span>
   `;
 }
 
 async function paint() {
   const data = await fetch("/api/momoney", { cache: "no-store" }).then((response) => response.json());
-  document.getElementById("feeds").innerHTML = renderFeeds(data.feeds, data.wsTicks, data.wsByFrame);
+  document.getElementById("feeds").innerHTML = renderFeeds(data.feeds, data.wsTicks, data.wsByFrame, data.fair);
   const split = data.split || {};
   const stats = [
     ["Свободно", money(data.cash)],
+    ["Резерв хеджа", money(data.hedgeReserve)],
     ["Оценка счёта", money(data.equity)],
-    ["Лот входа (~2%)", money(data.mainStake)],
-    ["Мин. хедж", money(data.hedgeStake)],
+    ["Лот входа (≥5 ш.)", money(data.mainStake)],
     ["Открыто позиций", String((data.open || []).length)],
     ["Активных лимиток", String((data.orders || []).length)],
   ];
   document.getElementById("stats").innerHTML = stats.map(([name, value]) => `<article><span class="muted small">${name}</span><strong>${value}</strong></article>`).join("");
+  if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", data.perf);
   document.getElementById("equity-now").textContent = money(data.equity);
-  updateEquityChart(data.curve || [], data.markers || [], data.start || 100);
+  updateEquityChart(data.curve || [], data.markers || [], data.start || 35);
 
   const frameName = (frame) => ({
     "5m": "Биткоин 5 минут",
@@ -577,10 +640,19 @@ async function paint() {
     "1d": "Биткоин 1 день",
     "eth-5m": "Эфир 5 минут",
     "eth-15m": "Эфир 15 минут",
+    "eth-1h": "Эфир 1 час",
+    "eth-4h": "Эфир 4 часа",
+    "eth-1d": "Эфир 1 день",
     "sol-5m": "Solana 5 минут",
     "sol-15m": "Solana 15 минут",
+    "sol-1h": "Solana 1 час",
+    "sol-4h": "Solana 4 часа",
+    "sol-1d": "Solana 1 день",
     "xrp-5m": "XRP 5 минут",
     "xrp-15m": "XRP 15 минут",
+    "xrp-1h": "XRP 1 час",
+    "xrp-4h": "XRP 4 часа",
+    "xrp-1d": "XRP 1 день",
   }[frame] || frame);
 
   const splitRows = [
@@ -595,23 +667,18 @@ async function paint() {
     { label: "Направленный остаток", num: true, cell: (r) => signed(r.dirPnl) },
   ], splitRows);
 
-  const windowCard = (item) => {
-    const live = item.live;
-    const head = `<div class="card-head"><h2>${item.label}</h2><span class="muted small">${live ? live.phase : ""}</span></div>`;
-    const profit = `<p>Профит <strong class="${tone(item.pnl)}">${signed(item.pnl)}</strong>. Закрыто ${signed(item.closedPnl)}, открыто ${signed(item.openPnl)}.</p>`;
-    const orderHtml = (item.orders || []).length
-      ? item.orders.map((o) => `<div class="order-pill">Лимитка <strong>${o.role === "hedge" ? "хедж" : "вход"}</strong> · ${o.side.toUpperCase()} по <strong>${px(o.limit_px)}</strong> (${Number(o.shares).toFixed(2)} ш., выставлена ${hms(o.placed_at)})</div>`).join("")
-      : "";
-    const body = live
-      ? `${profit}<p>Окно ${hm(live.start_ts)}–${hm(live.end_ts)}. До конца ${left(live.mins_left)}.</p>
-         <div class="live-prices"><span>Up <strong class="up">${px(live.up_ask)}</strong></span><span>Down <strong class="down">${px(live.down_ask)}</strong></span></div>
-         ${chart(live, item.ticks || [])}
-         ${orderHtml}
-         <p class="live-note">${live.note || ""}</p>`
-      : `${profit}<p class="muted">Окно ещё не прочитано.</p>`;
-    return `<article class="card">${head}<div>${body}</div></article>`;
-  };
-  document.getElementById("lives").innerHTML = (data.windows || []).map(windowCard).join("");
+  const pa = data.pingAnalysis || {};
+  const fmt24 = (label, s) => s ? `${label} 24ч: ${Math.round(s.min)}–${Math.round(s.max)} мс (p50 ${Math.round(s.p50)}, p95 ${Math.round(s.p95)})` : `${label} 24ч: сбор…`;
+  document.getElementById("ping-summary").textContent = `${fmt24("CLOB", pa.clob24h)} · ${fmt24("Спот", pa.spot24h)} · срезов: ${pa.logCount || 0}`;
+  document.getElementById("ping-analysis").innerHTML = table([
+    { label: "Пинг CLOB при входе", cell: (r) => r.label },
+    { label: "Окон (n)", num: true, cell: (r) => String(r.n || 0) },
+    { label: "Замки", num: true, cell: (r) => r.n ? `${r.paired} (${Math.round((r.paired / r.n) * 100)}%)` : "0" },
+    { label: "Односторонние", num: true, cell: (r) => String(r.oneSided || 0) },
+    { label: "Оборот", num: true, cell: (r) => money(r.stake) },
+    { label: "PnL", num: true, cell: (r) => signed(r.pnl) },
+    { label: "ROI", num: true, cell: (r) => r.roi == null ? "—" : `${r.roi >= 0 ? "+" : ""}${r.roi.toFixed(2)}%` },
+  ], pa.buckets || []);
 
   document.getElementById("orders").innerHTML = table([
     { label: "Рынок", cell: (r) => frameName(r.frame) },
@@ -644,8 +711,19 @@ async function paint() {
   ], data.closed || []);
 }
 
-paint().catch((error) => { document.getElementById("stats").textContent = String(error); });
-setInterval(() => { paint().catch(() => {}); }, 5000);
+let painting = false;
+async function safePaint() {
+  if (painting) return;
+  painting = true;
+  try {
+    await paint();
+  } finally {
+    painting = false;
+  }
+}
+
+safePaint().catch((error) => { document.getElementById("stats").textContent = String(error); });
+setInterval(() => { safePaint().catch(() => {}); }, 5000);
 </script>
 </body>
 </html>

@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Реальная торговля Polymarket ($20 · wangyou1288)</title>
+  <link rel="stylesheet" href="/static/style.css?v=19">
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/perf.js?v=1"></script>
+  <style>
+    .live-banner {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      margin: 10px 0 14px; padding: 10px 14px; border-radius: 10px;
+      border: 1px solid var(--line, #2a3340); background: rgba(255,255,255,0.03);
+    }
+    .live-banner.on { border-color: rgba(46, 204, 113, 0.55); background: rgba(46, 204, 113, 0.08); }
+    .live-banner.off { border-color: rgba(243, 156, 18, 0.55); background: rgba(243, 156, 18, 0.08); }
+    .live-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; background: #f39c12; }
+    .live-banner.on .live-dot { background: #2ecc71; box-shadow: 0 0 8px rgba(46,204,113,0.8); }
+    .live-btn {
+      padding: 6px 12px; border-radius: 7px; border: 1px solid var(--line, #334);
+      background: rgba(255,255,255,0.06); color: inherit; cursor: pointer; font-size: 13px;
+    }
+    .live-btn:hover { background: rgba(255,255,255,0.12); }
+    .live-btn.danger { border-color: rgba(231, 76, 60, 0.6); color: #ff8a7a; }
+    .live-btn.primary { border-color: rgba(46, 204, 113, 0.6); color: #6ee7a0; }
+    .tv-wrap { position: relative; height: 280px; width: 100%; }
+    .tv-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+    .tv-group { display: flex; gap: 6px; }
+    .tv-btn {
+      padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line, #2b3441);
+      background: transparent; color: inherit; cursor: pointer; font-size: 12px;
+    }
+    .tv-btn.active { background: rgba(74, 163, 255, 0.2); border-color: #4aa3ff; }
+    .tv-hud { position: absolute; top: 8px; left: 10px; z-index: 5; font-size: 12px; pointer-events: none; }
+    .err-box {
+      margin-top: 8px; padding: 8px 12px; border-radius: 8px;
+      border: 1px solid rgba(231, 76, 60, 0.5); background: rgba(231, 76, 60, 0.12);
+      color: #ff9c90; font-size: 12px; display: none;
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body class="overview">
+<header>
+  <div class="header-main">
+    <h1>Реальная торговля</h1>
+    <a class="overview-link" href="/">к рынкам</a>
+    <a class="overview-link" href="/overview">сводка</a>
+    <a class="overview-link" href="/copy">копирование</a>
+    <a class="overview-link" href="/momoney">окна</a>
+    <a class="overview-link" href="/pinnacle">pinnacle</a>
+    <a class="overview-link" href="/weather">погода</a>
+    <a class="overview-link" href="/barrier">барьеры</a>
+  </div>
+  <div class="muted small">Живое копирование на реальном кошельке Polymarket CLOB V2 (отдельная база live_copy.sqlite). Жёсткий потолок бюджета эксперимента — 20 $ (динамические процентные ставки от текущего equity — сложный процент работает автоматически), торгуется только белый список (wangyou1288). Рыночные BUY (FAK), мин. ставка 1,05 $, макс. 20 % на позицию, 30 % / 2 поз. на событие, слиппедж ≤ 3 ¢, коридор 0,03–0,90.</div>
+</header>
+<main>
+  <div class="live-banner off" id="live-banner">
+    <span class="live-dot"></span>
+    <strong id="live-status-text">Загрузка…</strong>
+    <span class="badge" id="leader-badge"></span>
+    <span class="badge" id="wallet-badge"></span>
+    <span style="flex:1"></span>
+    <button class="live-btn" id="btn-refresh">Обновить баланс</button>
+    <button class="live-btn" id="btn-toggle">…</button>
+  </div>
+  <div class="err-box" id="err-box"></div>
+
+  <article class="card">
+    <div class="card-head">
+      <h2>Баланс реальной стратегии <span class="muted small" id="budget-label"></span></h2>
+      <span class="muted small" id="equity-now"></span>
+    </div>
+    <div class="tv-toolbar">
+      <div class="tv-group" id="tv-ranges">
+        <button class="tv-btn" data-range="6h">6ч</button>
+        <button class="tv-btn" data-range="24h">24ч</button>
+        <button class="tv-btn" data-range="7d">7д</button>
+        <button class="tv-btn active" data-range="all">Всё</button>
+      </div>
+      <div class="tv-group">
+        <button class="tv-btn" id="tv-fit">Сброс зума</button>
+      </div>
+    </div>
+    <div class="tv-wrap">
+      <div class="tv-hud" id="tv-hud"></div>
+      <div id="equity" style="width:100%;height:100%"></div>
+    </div>
+  </article>
+
+  <section class="copy-stats" id="stats"></section>
+  <section class="copy-stats" id="perf-stats"></section>
+
+  <article class="card">
+    <div class="card-head"><h2>Открытые реальные позиции</h2><span class="muted small" id="open-meta"></span></div>
+    <div id="open"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Журнал реальных ордеров CLOB</h2><span class="muted small" id="counts"></span></div>
+    <div id="orders"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Закрытые позиции</h2><span class="muted small" id="closed-meta"></span></div>
+    <div id="closed"></div>
+  </article>
+</main>
+<script>
+const money = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " $";
+const tone = (v) => v > 0 ? "up" : v < 0 ? "down" : "";
+const signed = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $</span>`;
+};
+const px = (v) => v == null ? "—" : `${(Number(v) * 100).toFixed(1)}¢`;
+const whenIso = (s) => s ? new Date(s).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+const shortId = (s) => !s ? "—" : (s.length > 14 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s);
+
+function table(cols, rows, emptyText = "Пока пусто.") {
+  if (!rows || !rows.length) return `<p class="muted small">${emptyText}</p>`;
+  const head = cols.map((c) => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("");
+  const body = rows.map((r) => `<tr>${cols.map((c) => `<td class="${c.num ? "num" : ""}">${c.cell(r)}</td>`).join("")}</tr>`).join("");
+  return `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+let tvChart = null, tvSeries = null, tvRange = "all", tvInited = false, tvPoints = [];
+let currentEnabled = false;
+
+function ensureTvChart() {
+  if (tvChart || !window.LightweightCharts) return;
+  const el = document.getElementById("equity");
+  tvChart = LightweightCharts.createChart(el, {
+    width: el.clientWidth,
+    height: el.clientHeight,
+    layout: { background: { color: "transparent" }, textColor: "#9aa4b2" },
+    grid: { vertLines: { color: "rgba(255,255,255,0.05)" }, horzLines: { color: "rgba(255,255,255,0.05)" } },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: "rgba(255,255,255,0.1)" },
+    rightPriceScale: { borderColor: "rgba(255,255,255,0.1)" },
+  });
+  tvSeries = tvChart.addBaselineSeries({
+    baseValue: { type: "price", price: 10 },
+    topLineColor: "#2ecc71",
+    topFillColor1: "rgba(46, 204, 113, 0.25)",
+    topFillColor2: "rgba(46, 204, 113, 0.02)",
+    bottomLineColor: "#e74c3c",
+    bottomFillColor1: "rgba(231, 76, 60, 0.02)",
+    bottomFillColor2: "rgba(231, 76, 60, 0.25)",
+    lineWidth: 2,
+  });
+  tvChart.subscribeCrosshairMove((param) => {
+    const hud = document.getElementById("tv-hud");
+    if (!param || !param.time || !param.seriesData) { hud.textContent = ""; return; }
+    const val = param.seriesData.get(tvSeries);
+    if (!val) { hud.textContent = ""; return; }
+    const dt = new Date(param.time * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    hud.textContent = `${dt} · ${money(val.value)}`;
+  });
+  new ResizeObserver(() => {
+    if (tvChart && el.clientWidth > 0) tvChart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+  }).observe(el);
+}
+
+function applyTvRange(range) {
+  tvRange = range;
+  if (!tvChart || !tvPoints.length) return;
+  if (range === "all") { tvChart.timeScale().fitContent(); return; }
+  const sec = range === "6h" ? 21600 : range === "24h" ? 86400 : 604800;
+  const to = tvPoints[tvPoints.length - 1].time;
+  tvChart.timeScale().setVisibleRange({ from: Math.max(tvPoints[0].time, to - sec), to });
+}
+
+function updateTvChart(curve, baseVal) {
+  ensureTvChart();
+  if (!tvSeries) return;
+  tvSeries.applyOptions({ baseValue: { type: "price", price: Number(baseVal || 10) } });
+  const map = new Map();
+  for (const pt of (curve || [])) {
+    const ts = Math.floor(new Date(pt.observed_at).getTime() / 1000);
+    if (Number.isFinite(ts) && Number.isFinite(Number(pt.equity))) map.set(ts, Number(pt.equity));
+  }
+  tvPoints = Array.from(map.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
+  if (tvPoints.length) {
+    tvSeries.setData(tvPoints);
+    if (!tvInited) { tvInited = true; applyTvRange(tvRange); }
+  }
+}
+
+document.getElementById("tv-ranges").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-range]");
+  if (!btn) return;
+  document.querySelectorAll("#tv-ranges .tv-btn").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  applyTvRange(btn.dataset.range);
+});
+document.getElementById("tv-fit").addEventListener("click", () => {
+  tvRange = "all";
+  document.querySelectorAll("#tv-ranges .tv-btn").forEach((b) => b.classList.toggle("active", b.dataset.range === "all"));
+  if (tvChart) tvChart.timeScale().fitContent();
+});
+
+document.getElementById("btn-toggle").addEventListener("click", async () => {
+  const next = !currentEnabled;
+  const label = next ? "Включить реальную торговлю ордерами на Polymarket?" : "Поставить реальную торговлю на паузу?";
+  if (!confirm(label)) return;
+  await fetch("/api/live-copy/toggle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: next }),
+  });
+  await paint();
+});
+
+document.getElementById("btn-refresh").addEventListener("click", async () => {
+  const btn = document.getElementById("btn-refresh");
+  btn.disabled = true;
+  btn.textContent = "Обновляю…";
+  try {
+    await fetch("/api/live-copy/refresh", { method: "POST" });
+    await paint();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Обновить баланс";
+  }
+});
+
+async function paint() {
+  const data = await fetch("/api/live-copy", { cache: "no-store" }).then((r) => r.json());
+  currentEnabled = Boolean(data.enabled);
+  const banner = document.getElementById("live-banner");
+  banner.className = `live-banner ${currentEnabled ? "on" : "off"}`;
+  document.getElementById("live-status-text").textContent = currentEnabled
+    ? "РЕАЛЬНАЯ ТОРГОВЛЯ: ВКЛЮЧЕНА"
+    : "РЕАЛЬНАЯ ТОРГОВЛЯ: НА ПАУЗЕ";
+
+  const ldr = data.leader || {};
+  const profileUrl = ldr.wallet ? `https://polymarket.com/profile/${ldr.wallet}` : "#";
+  document.getElementById("leader-badge").innerHTML = `Лидер: <a href="${profileUrl}" target="_blank" rel="noreferrer"><strong>${ldr.userName || "—"}</strong></a> (${ldr.slot || ""})`;
+  const wb = data.walletBalance == null ? "не проверен" : money(data.walletBalance);
+  document.getElementById("wallet-badge").innerHTML = `Кошелёк Polymarket: <strong>${wb}</strong>` + (data.walletCheckedAt ? ` <span class="muted small">(${whenIso(data.walletCheckedAt)})</span>` : "");
+
+  const toggleBtn = document.getElementById("btn-toggle");
+  toggleBtn.textContent = currentEnabled ? "Поставить на паузу" : "Включить торговлю";
+  toggleBtn.className = `live-btn ${currentEnabled ? "danger" : "primary"}`;
+
+  const errBox = document.getElementById("err-box");
+  if (data.lastError) {
+    errBox.style.display = "block";
+    errBox.textContent = `Последнее сообщение биржи: ${data.lastError}`;
+  } else {
+    errBox.style.display = "none";
+  }
+
+  document.getElementById("budget-label").textContent = `(лимит эксперимента ${money(data.budget)})`;
+  document.getElementById("equity-now").textContent = money(data.equity);
+  updateTvChart(data.curve || [], data.budget || 10);
+
+  const stats = [
+    ["Кошелёк Polymarket (USDC)", money(data.walletBalance)],
+    ["Лимит эксперимента", money(data.budget)],
+    ["Баланс стратегии (Equity)", money(data.equity)],
+    ["Свободно / в позициях", `${money(data.cash)} / ${money(data.openStake)}`],
+    ["Итоговый PnL", signed(data.totalPnl)],
+    ["Открыто / Закрыто (W/L)", `${(data.open || []).length} / ${(data.wins || 0) + (data.losses || 0)} (${data.wins || 0}/${data.losses || 0})`],
+  ];
+  document.getElementById("stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
+  if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", data.perf);
+
+  document.getElementById("open-meta").textContent = `открыто ${(data.open || []).length}`;
+  document.getElementById("open").innerHTML = table([
+    { label: "Рынок", cell: (r) => `${r.title || r.token_id}<div class="muted small">${r.outcome || ""} · <span class="mono">${shortId(r.order_id)}</span></div>` },
+    { label: "Цена входа", num: true, cell: (r) => px(r.price) },
+    { label: "Сейчас (mark)", num: true, cell: (r) => px(r.mark ?? r.price) },
+    { label: "Акции", num: true, cell: (r) => Number(r.shares).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) },
+    { label: "Потрачено", num: true, cell: (r) => money(r.stake) },
+    { label: "Текущий PnL", num: true, cell: (r) => signed(r.pnl) },
+  ], data.open || [], "Открытых реальных позиций пока нет — ждём следующий вход wangyou1288.");
+
+  const counts = data.counts || {};
+  document.getElementById("counts").textContent = Object.entries(counts).map(([k, n]) => `${k}: ${n}`).join(" · ") || "ордеров пока нет";
+  document.getElementById("orders").innerHTML = table([
+    { label: "Время", cell: (r) => whenIso(r.traded_at || r.created_at) },
+    { label: "Статус", cell: (r) => `<strong>${r.decision}</strong><div class="muted small">${r.reason || ""}</div>` },
+    { label: "Рынок", cell: (r) => `${r.title || r.token_id || "—"}<div class="muted small">${r.outcome || ""}</div>` },
+    { label: "Лидер → Ask → Факт", num: true, cell: (r) => `${px(r.leader_price)} → ${px(r.ask_price)} → ${px(r.fill_price)}` },
+    { label: "Сумма", num: true, cell: (r) => r.stake == null ? "—" : money(r.stake) },
+    { label: "Order ID", cell: (r) => `<span class="mono">${shortId(r.order_id)}</span>` },
+  ], data.orders || [], "Журнал реальных ордеров пока пуст — новые сигналы от wangyou1288 появятся здесь автоматически.");
+
+  document.getElementById("closed-meta").textContent = `побед ${data.wins || 0} / поражений ${data.losses || 0}`;
+  document.getElementById("closed").innerHTML = table([
+    { label: "Закрыто", cell: (r) => whenIso(r.closed_at) },
+    { label: "Рынок", cell: (r) => `${r.title || r.token_id} <span class="muted small">${r.outcome || ""}</span>` },
+    { label: "Вход / Выход", num: true, cell: (r) => `${px(r.price)} / ${px(r.close_price)}` },
+    { label: "Ставка", num: true, cell: (r) => money(r.stake) },
+    { label: "Итог", num: true, cell: (r) => signed(r.pnl) },
+    { label: "Причина", cell: (r) => r.close_reason || "—" },
+  ], data.closed || [], "Закрытых реальных позиций пока нет.");
+}
+
+paint().catch((e) => { document.getElementById("stats").textContent = String(e); });
+setInterval(() => { paint().catch(() => {}); }, 8000);
+</script>
+</body>
+</html>

@@ -1,0 +1,869 @@
+"""Реальная (живая) копитрейдинг-торговля на Polymarket CLOB V2 по белому списку лидеров.
+
+Изолирована от бумажных баз (собственная БД live_copy.sqlite).
+Жёсткие предохранители:
+- Торгует ТОЛЬКО белый список (по умолчанию wangyou1288, paper-4).
+- Жёсткий потолок бюджета эксперимента (по умолчанию $10.00), даже если на кошельке больше USDC.
+- Идемпотентность по dedupe_key (сначала запись-резерв в SQLite, затем ордер на биржу).
+- Только рыночный BUY (FAK) с защитой от слиппеджа (<= 3¢ от цены лидера, лимит ask + 1¢).
+- Рубильник ВКЛ / ПАУЗА через API и дашборд /live.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+try:
+    from app.copytrade import (
+        CLOB_BASE,
+        _cents,
+        _is_hft_market,
+        calc_taker_fee,
+        estimate_taker_fee_rate,
+        fetch_clob_quotes,
+    )
+    from app.perf_metrics import compute_perf
+except ImportError:
+    from copytrade import (
+        CLOB_BASE,
+        _cents,
+        _is_hft_market,
+        calc_taker_fee,
+        estimate_taker_fee_rate,
+        fetch_clob_quotes,
+    )
+    from perf_metrics import compute_perf
+
+
+def _is_valid_price(p: float | None) -> bool:
+    return p is not None and math.isfinite(p) and 0.0 < p < 1.0
+
+GAMMA_BASE = "https://gamma-api.polymarket.com"
+
+
+def fetch_market_resolution(condition_id: str) -> dict[str, float] | None:
+    """Возвращает {token_id: 1.0/0.0} если рынок решён на Gamma/CLOB, иначе None."""
+    if not condition_id:
+        return None
+    try:
+        r = httpx.get(f"{CLOB_BASE}/markets/{condition_id}", timeout=8.0)
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        if not isinstance(data, dict) or not data.get("closed"):
+            return None
+        tokens = data.get("tokens") or []
+        out: dict[str, float] = {}
+        has_winner = False
+        for t in tokens:
+            tid = str(t.get("token_id") or "").strip()
+            if not tid:
+                continue
+            win = bool(t.get("winner"))
+            if win:
+                has_winner = True
+            out[tid] = 1.0 if win else 0.0
+        return out if (out and has_winner) else None
+    except Exception:
+        return None
+
+log = logging.getLogger("app.live_copy")
+
+DEFAULT_LEADER_WALLET = "0x92839e2d4f467ae41dc141913585afad1d474277"
+DEFAULT_LEADER_NAME = "wangyou1288"
+DEFAULT_LEADER_SLOT = "paper-4"
+DEFAULT_BUDGET = 20.0
+MIN_STAKE = 1.05          # $1.00 минимум CLOB V2 + буфер $0.05 на комиссию/округление
+ACCUM_FLOOR = 0.75        # на $10 округляем долю >= $0.75 до MIN_STAKE, чтобы не пропускать входы
+MAX_POS_SHARE = 0.20      # макс. 20% бюджета ($2.00) на один токен
+MAX_EVENT_POSITIONS = 2   # макс. 2 позиции на одно событие
+MAX_EVENT_SHARE = 0.30    # макс. 30% бюджета ($3.00) на одно событие
+BUY_MIN_PX = 0.03
+BUY_MAX_PX = 0.90
+MAX_SLIPPAGE = 0.03       # макс. слиппедж относительно цены лидера
+ORDER_SLIPPAGE = 0.01     # допуск выше лучшего ask при отправке FAK
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED: set[str] = set()
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+_EXCHANGE_LOCK = threading.Lock()
+_EXCHANGE_SINGLETON = None
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _INIT_LOCK:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def db_path() -> Path:
+    raw = os.environ.get("LIVE_COPY_DB")
+    if raw:
+        return Path(raw)
+    data = Path(os.environ.get("POLY_DATA_DIR") or (Path(__file__).resolve().parent.parent / "data"))
+    return data / "live_copy.sqlite"
+
+
+def get_exchange():
+    global _EXCHANGE_SINGLETON
+    with _EXCHANGE_LOCK:
+        if _EXCHANGE_SINGLETON is None:
+            from app.trading import Exchange
+            _EXCHANGE_SINGLETON = Exchange()
+        return _EXCHANGE_SINGLETON
+
+
+class LiveCopyBook:
+    """Изолированная книга реальной торговли по одному (или списку) проверенному лидеру."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or db_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = _lock_for(self.path)
+        key = str(self.path.resolve())
+        with _INIT_LOCK:
+            need_init = key not in _INITIALIZED
+        if need_init:
+            self._init()
+            with _INIT_LOCK:
+                _INITIALIZED.add(key)
+
+    def _connect(self, readonly: bool = False) -> sqlite3.Connection:
+        if readonly and self.path.exists():
+            conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=10)
+        else:
+            conn = sqlite3.connect(self.path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("pragma busy_timeout=10000")
+        return conn
+
+    def _init(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("pragma journal_mode=wal")
+            conn.execute("pragma synchronous=normal")
+            conn.executescript(
+                """
+                create table if not exists config (
+                  id integer primary key check (id = 1),
+                  enabled integer not null default 1,
+                  budget real not null default 10.0,
+                  leader_wallet text not null,
+                  leader_name text not null,
+                  leader_slot text not null default '',
+                  started_at text not null,
+                  wallet_balance real,
+                  wallet_allowance real,
+                  wallet_checked_at text,
+                  last_error text not null default ''
+                );
+                create table if not exists positions (
+                  token_id text primary key,
+                  condition_id text not null default '',
+                  title text not null default '',
+                  outcome text not null default '',
+                  event_slug text not null default '',
+                  shares real not null,
+                  price real not null,
+                  stake real not null,
+                  fee real not null default 0,
+                  opened_at text not null,
+                  status text not null,
+                  closed_at text,
+                  close_price real,
+                  pnl real,
+                  close_reason text not null default '',
+                  mark real,
+                  order_id text not null default ''
+                );
+                create table if not exists orders (
+                  id integer primary key autoincrement,
+                  dedupe_key text not null unique,
+                  created_at text not null,
+                  traded_at text,
+                  side text not null default '',
+                  token_id text not null default '',
+                  condition_id text not null default '',
+                  title text not null default '',
+                  outcome text not null default '',
+                  leader_price real,
+                  ask_price real,
+                  fill_price real,
+                  stake real,
+                  shares real,
+                  order_id text not null default '',
+                  decision text not null,
+                  reason text not null default ''
+                );
+                create table if not exists follows (
+                  token_id text primary key,
+                  leader_usdc real not null,
+                  copied_usdc real not null,
+                  leader_shares real not null default 0
+                );
+                create table if not exists equity_snapshots (
+                  id integer primary key autoincrement,
+                  observed_at text not null,
+                  cash real not null,
+                  equity real not null,
+                  wallet_balance real
+                );
+                create index if not exists live_orders_created_idx on orders(created_at desc);
+                """
+            )
+            now = _now()
+            conn.execute(
+                """insert or ignore into config (
+                     id, enabled, budget, leader_wallet, leader_name, leader_slot, started_at
+                   ) values (1, 1, ?, ?, ?, ?, ?)""",
+                (DEFAULT_BUDGET, DEFAULT_LEADER_WALLET, DEFAULT_LEADER_NAME, DEFAULT_LEADER_SLOT, now),
+            )
+            if conn.execute("select count(*) from equity_snapshots").fetchone()[0] == 0:
+                cfg = conn.execute("select budget, started_at from config where id = 1").fetchone()
+                b = float(cfg["budget"])
+                conn.execute(
+                    "insert into equity_snapshots (observed_at, cash, equity, wallet_balance) values (?, ?, ?, null)",
+                    (cfg["started_at"], b, b),
+                )
+
+    def _cfg(self, conn: sqlite3.Connection) -> dict:
+        row = conn.execute("select * from config where id = 1").fetchone()
+        return dict(row)
+
+    def _account(self, conn: sqlite3.Connection, budget: float) -> tuple[float, float, float, float]:
+        """Возвращает (cash, equity, open_cost, open_val) внутри выделенного бюджета."""
+        cl = conn.execute(
+            "select coalesce(sum(pnl), 0) as p from positions where status = 'closed'"
+        ).fetchone()
+        closed_pnl = float(cl["p"] or 0.0)
+        open_cost = 0.0
+        open_val = 0.0
+        for r in conn.execute("select shares, price, mark, stake, coalesce(fee, 0) as fee from positions where status = 'open'"):
+            open_cost += float(r["stake"]) + float(r["fee"])
+            mk = float(r["mark"]) if r["mark"] is not None else float(r["price"])
+            open_val += float(r["shares"]) * mk
+        cash = max(0.0, budget + closed_pnl - open_cost)
+        equity = max(0.0, cash + open_val)
+        return cash, equity, open_cost, open_val
+
+    def _record_snapshot(self, conn: sqlite3.Connection) -> None:
+        cfg = self._cfg(conn)
+        cash, equity, _, _ = self._account(conn, float(cfg["budget"]))
+        conn.execute(
+            "insert into equity_snapshots (observed_at, cash, equity, wallet_balance) values (?, ?, ?, ?)",
+            (_now(), round(cash, 4), round(equity, 4), cfg.get("wallet_balance")),
+        )
+
+    def set_enabled(self, enabled: bool) -> dict:
+        with self._lock, self._connect() as conn:
+            conn.execute("update config set enabled = ? where id = 1", (1 if enabled else 0,))
+        return self.summary()
+
+    def refresh_wallet(self, exchange: Any | None = None) -> dict:
+        """Обновляет реальный баланс USDC и allowance кошелька Polymarket (ордер не ставит)."""
+        ex = exchange or get_exchange()
+        info = ex.balance_now()
+        now = _now()
+        with self._lock, self._connect() as conn:
+            if info.get("ok"):
+                conn.execute(
+                    "update config set wallet_balance = ?, wallet_allowance = ?, wallet_checked_at = ?, last_error = '' where id = 1",
+                    (float(info["balance"]), float(info.get("allowance") or 0.0), now),
+                )
+            else:
+                conn.execute(
+                    "update config set wallet_checked_at = ?, last_error = ? where id = 1",
+                    (now, str(info.get("message") or "wallet check failed")[:300]),
+                )
+        return info
+
+    def apply(
+        self,
+        commands: list[dict],
+        quotes: dict[str, dict] | None = None,
+        exchange: Any | None = None,
+    ) -> list[dict]:
+        """Обрабатывает команды от worker: исполняет живые BUY только для разрешённого лидера."""
+        results: list[dict] = []
+        with self._lock, self._connect() as conn:
+            cfg = self._cfg(conn)
+            target_wallet = str(cfg["leader_wallet"] or "").strip().lower()
+            matching = [c for c in commands if str(c.get("wallet") or "").strip().lower() == target_wallet]
+        if not matching:
+            return results
+
+        if quotes is None:
+            tokens = [str(c.get("tokenId") or c.get("token_id") or "").strip() for c in matching]
+            quotes = fetch_clob_quotes([t for t in tokens if t])
+
+        ex = exchange
+        for cmd in matching:
+            res = self._handle_one(cmd, quotes=quotes, exchange=ex)
+            results.append(res)
+        return results
+
+    def _handle_one(self, command: dict, quotes: dict[str, dict], exchange: Any | None = None) -> dict:
+        key = str(command.get("dedupeKey") or command.get("dedupe_key") or "").strip()
+        if not key:
+            return {"decision": "no_key", "duplicate": False}
+
+        side = str(command.get("side") or "").upper()
+        token = str(command.get("tokenId") or command.get("token_id") or "").strip()
+        condition = str(command.get("conditionId") or command.get("condition_id") or "").strip()
+        title = str(command.get("title") or "").strip()
+        outcome = str(command.get("outcome") or "").strip()
+        event_slug = str(command.get("eventSlug") or command.get("event_slug") or "").strip()
+        traded_at = command.get("tradedAt") or command.get("traded_at") or _now()
+        try:
+            leader_price = float(command.get("price")) if command.get("price") is not None else None
+        except (TypeError, ValueError):
+            leader_price = None
+        try:
+            portfolio = float(command.get("portfolioUsdc") or command.get("portfolio_usdc") or 0)
+        except (TypeError, ValueError):
+            portfolio = 0.0
+        try:
+            his = float(command.get("usdcSize") or command.get("usdc_size") or 0)
+        except (TypeError, ValueError):
+            his = 0.0
+        try:
+            his_shares = float(command.get("size") or 0)
+        except (TypeError, ValueError):
+            his_shares = 0.0
+        if his <= 0 and his_shares > 0 and leader_price and _is_valid_price(leader_price):
+            his = his_shares * leader_price
+
+        # Фаза 1: проверка фильтров и резерв строки в SQLite под блокировкой
+        plan: dict | None = None
+        with self._lock, self._connect() as conn:
+            if conn.execute("select 1 from orders where dedupe_key = ?", (key,)).fetchone():
+                return {"dedupeKey": key, "decision": "duplicate", "duplicate": True}
+
+            cfg = self._cfg(conn)
+            budget = float(cfg["budget"])
+            q = quotes.get(token) if token else None
+            ask_px = q.get("ask") if q else None
+
+            def _log_skip(decision: str, reason: str) -> dict:
+                conn.execute(
+                    """insert into orders (
+                         dedupe_key, created_at, traded_at, side, token_id, condition_id, title, outcome,
+                         leader_price, ask_price, decision, reason
+                       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (key, _now(), str(traded_at), side, token, condition, title, outcome, leader_price, ask_px, decision, reason),
+                )
+                return {"dedupeKey": key, "decision": decision, "reason": reason, "duplicate": False}
+
+            if not int(cfg["enabled"]):
+                return _log_skip("paused", "реальная торговля на паузе")
+            if command.get("isCombo") or command.get("is_combo"):
+                return _log_skip("combo", "комбо пропущено")
+            if _is_hft_market(title, event_slug):
+                return _log_skip("hft_skip", "5m/15m HFT пропущено")
+            if not token:
+                return _log_skip("no_token", "нет token_id")
+            if side == "SELL":
+                return _log_skip("sell_hold", "продажа пропущена (держим до резолва на малом бюджете)")
+            if side != "BUY":
+                return _log_skip("bad_side", f"неизвестная сторона {side}")
+            if not _is_valid_price(leader_price):
+                return _log_skip("bad_price", "цена лидера вне (0, 1)")
+            if ask_px is None or not _is_valid_price(ask_px):
+                return _log_skip("no_quote", "нет живого ask в стакане CLOB")
+            if ask_px < BUY_MIN_PX or ask_px > BUY_MAX_PX:
+                return _log_skip("edge_price", f"цена ask {ask_px:.3f} вне 0.03–0.90")
+            if ask_px - leader_price > MAX_SLIPPAGE + 1e-9:
+                return _log_skip("slippage_skip", f"слиппедж +{(ask_px - leader_price)*100:.1f}¢ > 3¢")
+            if portfolio <= 0 or his <= 0:
+                return _log_skip("no_size", "нет размера сделки лидера")
+
+            cash, equity, _, _ = self._account(conn, budget)
+            if cash + 1e-9 < MIN_STAKE:
+                return _log_skip("no_cash", f"свободный остаток бюджета {cash:.2f} $ < {MIN_STAKE:.2f} $")
+
+            open_row = conn.execute(
+                "select status, shares, stake, coalesce(fee, 0) as fee from positions where token_id = ?", (token,)
+            ).fetchone()
+            is_open = open_row is not None and open_row["status"] == "open"
+            already_stake = float(open_row["stake"]) if is_open else 0.0
+
+            max_pos = _cents(max(MIN_STAKE, equity * MAX_POS_SHARE))
+            room_pos = max(0.0, max_pos - already_stake)
+            if room_pos + 1e-9 < MIN_STAKE:
+                return _log_skip("pos_cap", f"лимит на позицию ({max_pos:.2f} $)")
+
+            room_event = room_pos
+            if event_slug:
+                ev = conn.execute(
+                    """select count(*) as cnt, coalesce(sum(stake), 0) as s
+                       from positions where status = 'open' and event_slug = ? and token_id <> ?""",
+                    (event_slug, token),
+                ).fetchone()
+                ev_cnt, ev_stake = int(ev["cnt"] or 0), float(ev["s"] or 0.0)
+                if not is_open and ev_cnt >= MAX_EVENT_POSITIONS:
+                    return _log_skip("event_cap", f"уже {ev_cnt} позиций в этом событии")
+                max_event = _cents(max(MIN_STAKE, equity * MAX_EVENT_SHARE))
+                room_event = max(0.0, max_event - (ev_stake + already_stake))
+                if room_event + 1e-9 < MIN_STAKE:
+                    return _log_skip("event_cap", f"лимит на событие ({max_event:.2f} $)")
+
+            frow = conn.execute(
+                "select leader_usdc, copied_usdc, leader_shares from follows where token_id = ?", (token,)
+            ).fetchone()
+            leader_usdc = (float(frow["leader_usdc"]) if frow else 0.0) + his
+            copied = float(frow["copied_usdc"]) if frow else 0.0
+            leader_shares = (float(frow["leader_shares"]) if frow else 0.0) + his_shares
+            pending = max(0.0, leader_usdc - copied)
+            desired = pending / portfolio * equity if portfolio > 0 else 0.0
+            if desired < ACCUM_FLOOR:
+                conn.execute(
+                    """insert into follows (token_id, leader_usdc, copied_usdc, leader_shares)
+                       values (?, ?, ?, ?)
+                       on conflict(token_id) do update set
+                         leader_usdc = excluded.leader_usdc,
+                         copied_usdc = excluded.copied_usdc,
+                         leader_shares = excluded.leader_shares""",
+                    (token, leader_usdc, copied, leader_shares),
+                )
+                return _log_skip("accum", f"накопленная доля {desired:.2f} $ < {ACCUM_FLOOR:.2f} $")
+
+            cap_room = min(cash, room_pos, room_event)
+            stake = _cents(min(max(desired, MIN_STAKE), cap_room))
+            if stake + 1e-9 < MIN_STAKE:
+                return _log_skip("no_cash", f"недостаточно свободного лимита ({cap_room:.2f} $)")
+
+            # Резервируем dedupe_key ДО сетевого вызова на биржу!
+            conn.execute(
+                """insert into orders (
+                     dedupe_key, created_at, traded_at, side, token_id, condition_id, title, outcome,
+                     leader_price, ask_price, stake, decision, reason
+                   ) values (?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, 'sending', 'отправка ордера на Polymarket CLOB')""",
+                (key, _now(), str(traded_at), token, condition, title, outcome, leader_price, ask_px, stake),
+            )
+            plan = {
+                "token": token,
+                "condition": condition,
+                "title": title,
+                "outcome": outcome,
+                "event_slug": event_slug,
+                "ask_px": ask_px,
+                "stake": stake,
+                "leader_usdc": leader_usdc,
+                "copied": copied,
+                "leader_shares": leader_shares,
+                "portfolio": portfolio,
+                "equity": equity,
+            }
+
+        # Фаза 2: реальный вызов Polymarket CLOB (вне блокировки SQLite)
+        ex = exchange or get_exchange()
+        order_id = ""
+        fill_price = None
+        filled_usd = 0.0
+        filled_shares = 0.0
+        decision = "rejected"
+        reason = ""
+        wallet_bal = None
+        wallet_allow = None
+
+        try:
+            prev = ex.preview(plan["token"], plan["ask_px"], ORDER_SLIPPAGE, plan["stake"])
+            wallet_bal = prev.get("balance")
+            wallet_allow = prev.get("allowance")
+            if prev.get("skip"):
+                decision = "skipped"
+                reason = str(prev["skip"])
+            else:
+                res = ex.post(prev)
+                order_id = str(res.get("order_id") or "")
+                filled_usd = float(res.get("filled_usd") or 0.0)
+                filled_shares = float(res.get("shares") or 0.0)
+                fill_price = float(res["fill_price"]) if res.get("fill_price") is not None else None
+                # На спортивных/киберспортивных рынках Polymarket матчинг идёт с задержкой 3-5с (status='delayed').
+                # Если order_id есть, но post() вернул 0 — перепроверяем реальный филл в get_trades().
+                if filled_usd <= 0 and order_id:
+                    found = self._confirm_order_fill(ex, order_id, attempts=3, pause_s=2.5)
+                    if found:
+                        filled_shares, fill_price, filled_usd = found
+                if filled_usd > 0 and (fill_price is None or fill_price <= 0):
+                    fill_price = plan["ask_px"]
+                if filled_usd > 0 and filled_shares <= 0 and fill_price:
+                    filled_shares = filled_usd / fill_price
+                if filled_usd > 0:
+                    decision = "filled"
+                    reason = f"исполнено {filled_usd:.2f} $ @ {fill_price:.3f}"
+                else:
+                    decision = str(res.get("status") or "rejected")
+                    reason = str(res.get("reason") or "ордер не исполнен")
+        except Exception as exc:
+            decision = "error"
+            reason = str(exc)[:280]
+            log.warning("live_copy order error for %s: %s", plan["token"][:12], reason)
+
+        # Фаза 3: фиксация результата в SQLite
+        with self._lock, self._connect() as conn:
+            if wallet_bal is not None:
+                conn.execute(
+                    "update config set wallet_balance = ?, wallet_allowance = ?, wallet_checked_at = ?, last_error = ? where id = 1",
+                    (float(wallet_bal), float(wallet_allow or 0.0), _now(), "" if decision == "filled" else reason[:280]),
+                )
+            elif decision == "error":
+                conn.execute("update config set last_error = ? where id = 1", (reason[:280],))
+
+            conn.execute(
+                """update orders
+                   set fill_price = ?, stake = ?, shares = ?, order_id = ?, decision = ?, reason = ?
+                   where dedupe_key = ?""",
+                (
+                    fill_price,
+                    round(filled_usd, 4) if filled_usd > 0 else plan["stake"],
+                    round(filled_shares, 6) if filled_shares > 0 else None,
+                    order_id,
+                    decision,
+                    reason,
+                    key,
+                ),
+            )
+
+            if decision == "filled" and filled_usd > 0 and filled_shares > 0 and fill_price:
+                fee_rate = estimate_taker_fee_rate(plan["title"], plan["event_slug"])
+                est_fee = calc_taker_fee(filled_usd, fill_price, fee_rate)
+                covered = min(plan["leader_usdc"] - plan["copied"], filled_usd / max(plan["equity"], 1e-6) * plan["portfolio"])
+                conn.execute(
+                    """insert into follows (token_id, leader_usdc, copied_usdc, leader_shares)
+                       values (?, ?, ?, ?)
+                       on conflict(token_id) do update set
+                         leader_usdc = excluded.leader_usdc,
+                         copied_usdc = excluded.copied_usdc,
+                         leader_shares = excluded.leader_shares""",
+                    (plan["token"], plan["leader_usdc"], plan["copied"] + covered, plan["leader_shares"]),
+                )
+                existing = conn.execute("select * from positions where token_id = ?", (plan["token"],)).fetchone()
+                if existing is None or existing["status"] != "open":
+                    conn.execute(
+                        """insert or replace into positions (
+                             token_id, condition_id, title, outcome, event_slug,
+                             shares, price, stake, fee, opened_at, status,
+                             closed_at, close_price, pnl, close_reason, mark, order_id
+                           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', null, null, null, '', ?, ?)""",
+                        (
+                            plan["token"], plan["condition"], plan["title"], plan["outcome"], plan["event_slug"],
+                            filled_shares, fill_price, filled_usd, est_fee, _now(), fill_price, order_id,
+                        ),
+                    )
+                else:
+                    tot_sh = float(existing["shares"]) + filled_shares
+                    tot_st = float(existing["stake"]) + filled_usd
+                    tot_fee = float(existing["fee"] or 0.0) + est_fee
+                    conn.execute(
+                        """update positions
+                           set shares = ?, stake = ?, fee = ?, price = ?, mark = ?, order_id = ?
+                           where token_id = ? and status = 'open'""",
+                        (tot_sh, tot_st, tot_fee, tot_st / tot_sh, fill_price, order_id or existing["order_id"], plan["token"]),
+                    )
+                self._record_snapshot(conn)
+
+        return {
+            "dedupeKey": key,
+            "decision": decision,
+            "reason": reason,
+            "orderId": order_id,
+            "fillPrice": fill_price,
+            "stake": round(filled_usd, 4) if filled_usd > 0 else None,
+            "shares": round(filled_shares, 4) if filled_shares > 0 else None,
+            "duplicate": False,
+        }
+
+    def _confirm_order_fill(
+        self,
+        ex: Any,
+        order_id: str,
+        attempts: int = 1,
+        pause_s: float = 0.0,
+    ) -> tuple[float, float, float] | None:
+        """Ищет реальный исполненный трейд по taker_order_id через CLOB get_trades()."""
+        if not order_id or not hasattr(ex, "_ensure"):
+            return None
+        oid = order_id.strip().lower()
+        for i in range(max(1, attempts)):
+            if pause_s > 0 and i > 0:
+                time.sleep(pause_s)
+            elif pause_s > 0 and i == 0:
+                time.sleep(min(pause_s, 3.0))
+            try:
+                cl = ex._ensure()
+                trades = cl.get_trades() if hasattr(cl, "get_trades") else []
+            except Exception:
+                continue
+            if not isinstance(trades, list):
+                continue
+            tot_sh = 0.0
+            tot_usd = 0.0
+            for t in trades[:100]:
+                if not isinstance(t, dict):
+                    continue
+                if str(t.get("taker_order_id") or "").strip().lower() != oid:
+                    continue
+                st = str(t.get("status") or "").upper()
+                if st in ("FAILED", "CANCELLED"):
+                    continue
+                try:
+                    sh = float(t.get("size") or 0.0)
+                    px = float(t.get("price") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if sh > 0 and 0 < px < 1:
+                    tot_sh += sh
+                    tot_usd += sh * px
+            if tot_sh > 0 and tot_usd > 0:
+                return tot_sh, tot_usd / tot_sh, tot_usd
+        return None
+
+    def reconcile_orders(self, exchange: Any | None = None) -> int:
+        """Сверяет недавние ордера с order_id против get_trades(), чтобы подтянуть delayed-филлы."""
+        with self._lock, self._connect(readonly=True) as conn:
+            suspect = [
+                dict(r)
+                for r in conn.execute(
+                    """select * from orders
+                       where order_id <> '' and decision in ('rejected', 'unconfirmed', 'sending')
+                       order by id desc limit 10"""
+                ).fetchall()
+            ]
+        if not suspect:
+            return 0
+        ex = exchange or get_exchange()
+        recovered = 0
+        for row in suspect:
+            found = self._confirm_order_fill(ex, row["order_id"], attempts=1, pause_s=0.0)
+            if not found:
+                continue
+            sh, px, usd = found
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    """update orders
+                       set fill_price = ?, stake = ?, shares = ?, decision = 'filled',
+                           reason = ?
+                       where id = ?""",
+                    (px, round(usd, 4), round(sh, 6), f"подтверждено по CLOB trades: {usd:.2f} $ @ {px:.3f}", row["id"]),
+                )
+                existing = conn.execute("select * from positions where token_id = ?", (row["token_id"],)).fetchone()
+                if existing is None or existing["status"] != "open":
+                    conn.execute(
+                        """insert or replace into positions (
+                             token_id, condition_id, title, outcome, event_slug,
+                             shares, price, stake, fee, opened_at, status,
+                             closed_at, close_price, pnl, close_reason, mark, order_id
+                           ) values (?, ?, ?, ?, '', ?, ?, ?, 0.0, ?, 'open', null, null, null, '', ?, ?)""",
+                        (
+                            row["token_id"], row["condition_id"], row["title"], row["outcome"],
+                            sh, px, usd, row["created_at"] or _now(), px, row["order_id"],
+                        ),
+                    )
+                self._record_snapshot(conn)
+                recovered += 1
+        return recovered
+
+    def settle(self) -> int:
+        """Сверяет delayed-ордера, обновляет mark-to-market и закрывает решённые рынки."""
+        try:
+            self.reconcile_orders()
+        except Exception:
+            log.info("live_copy reconcile_orders skipped")
+        with self._lock, self._connect(readonly=True) as conn:
+            opened = [dict(r) for r in conn.execute("select * from positions where status = 'open'").fetchall()]
+        if not opened:
+            return 0
+
+        quotes = fetch_clob_quotes([r["token_id"] for r in opened])
+        resolutions: dict[str, dict | None] = {}
+        for r in opened:
+            cid = r.get("condition_id") or ""
+            if cid and cid not in resolutions:
+                resolutions[cid] = fetch_market_resolution(cid)
+
+        settled = 0
+        with self._lock, self._connect() as conn:
+            for r in opened:
+                tok = r["token_id"]
+                cid = r.get("condition_id") or ""
+                res = resolutions.get(cid)
+                if res and tok in res:
+                    payout_px = float(res[tok])
+                    proceeds = float(r["shares"]) * payout_px
+                    pnl = proceeds - float(r["stake"]) - float(r.get("fee") or 0.0)
+                    reason = "resolved_win" if payout_px >= 0.5 else "resolved_loss"
+                    conn.execute(
+                        """update positions
+                           set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?
+                           where token_id = ? and status = 'open'""",
+                        (_now(), payout_px, pnl, reason, payout_px, tok),
+                    )
+                    conn.execute("delete from follows where token_id = ?", (tok,))
+                    settled += 1
+                    continue
+                q = quotes.get(tok)
+                if q:
+                    mk = q.get("bid") if q.get("bid") is not None else q.get("ask")
+                    if mk is not None and _is_valid_price(mk):
+                        conn.execute(
+                            "update positions set mark = ? where token_id = ? and status = 'open'",
+                            (float(mk), tok),
+                        )
+            self._record_snapshot(conn)
+        return settled
+
+    def summary(self) -> dict:
+        with self._connect(readonly=True) as conn:
+            cfg = self._cfg(conn)
+            budget = float(cfg["budget"])
+            started = cfg["started_at"]
+            opened = [dict(r) for r in conn.execute("select * from positions where status = 'open' order by opened_at desc").fetchall()]
+            closed_all = [dict(r) for r in conn.execute("select * from positions where status = 'closed' order by closed_at desc").fetchall()]
+            recent = [dict(r) for r in conn.execute("select * from orders order by id desc limit 50").fetchall()]
+            counts = {
+                r["decision"]: int(r["n"])
+                for r in conn.execute("select decision, count(*) as n from orders group by decision")
+            }
+            snaps = conn.execute("select observed_at, equity from equity_snapshots order by id asc").fetchall()
+
+        open_cost = 0.0
+        open_val = 0.0
+        open_pnl = 0.0
+        for item in opened:
+            mk = float(item["mark"]) if item["mark"] is not None else float(item["price"])
+            val = float(item["shares"]) * mk
+            fee = float(item.get("fee") or 0.0)
+            unr = val - float(item["stake"]) - fee
+            item["value"] = round(val, 4)
+            item["pnl"] = round(unr, 4)
+            open_cost += float(item["stake"]) + fee
+            open_val += val
+            open_pnl += unr
+
+        closed_pnl = sum(float(r.get("pnl") or 0.0) for r in closed_all)
+        wins = sum(1 for r in closed_all if float(r.get("pnl") or 0.0) > 0)
+        losses = len(closed_all) - wins
+        cash = max(0.0, budget + closed_pnl - open_cost)
+        equity = max(0.0, cash + open_val)
+
+        curve = [{"observed_at": r["observed_at"], "equity": round(float(r["equity"]), 2)} for r in snaps]
+        if not curve:
+            curve = [{"observed_at": started, "equity": round(budget, 2)}]
+        curve.append({"observed_at": _now(), "equity": round(equity, 2)})
+
+        return {
+            "enabled": bool(int(cfg["enabled"])),
+            "budget": round(budget, 2),
+            "start": round(budget, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "openStake": round(open_cost, 2),
+            "openPnl": round(open_pnl, 2),
+            "closedPnl": round(closed_pnl, 2),
+            "totalPnl": round(equity - budget, 2),
+            "wins": wins,
+            "losses": losses,
+            "walletBalance": cfg.get("wallet_balance"),
+            "walletAllowance": cfg.get("wallet_allowance"),
+            "walletCheckedAt": cfg.get("wallet_checked_at"),
+            "lastError": cfg.get("last_error") or "",
+            "leader": {
+                "wallet": cfg["leader_wallet"],
+                "userName": cfg["leader_name"],
+                "slot": cfg["leader_slot"],
+            },
+            "limits": {
+                "minStake": MIN_STAKE,
+                "maxPosShare": MAX_POS_SHARE,
+                "maxEventShare": MAX_EVENT_SHARE,
+                "maxEventPositions": MAX_EVENT_POSITIONS,
+                "maxSlippage": MAX_SLIPPAGE,
+                "buyMinPx": BUY_MIN_PX,
+                "buyMaxPx": BUY_MAX_PX,
+            },
+            "perf": compute_perf(budget, equity - budget, started),
+            "counts": counts,
+            "open": opened,
+            "closed": closed_all[:30],
+            "orders": recent,
+            "curve": curve,
+        }
+
+
+def _self_check() -> None:
+    import tempfile
+
+    class MockExchange:
+        def __init__(self) -> None:
+            self.posts = 0
+
+        def balance_now(self) -> dict:
+            return {"ok": True, "balance": 34.35, "allowance": 1_000_000.0, "message": "ok"}
+
+        def preview(self, token: str, ask: float, slippage: float, stake: float) -> dict:
+            return {"token": token, "stake": stake, "limit": ask + slippage, "balance": 34.35, "allowance": 1_000_000.0, "skip": None}
+
+        def post(self, preview: dict) -> dict:
+            self.posts += 1
+            px = preview["limit"] - 0.01
+            st = preview["stake"]
+            return {"status": "filled", "order_id": f"ord-{self.posts}", "filled_usd": st, "shares": st / px, "fill_price": px}
+
+    folder = Path(tempfile.mkdtemp())
+    book = LiveCopyBook(folder / "live.sqlite")
+    ex = MockExchange()
+    book.refresh_wallet(exchange=ex)
+    s0 = book.summary()
+    assert s0["enabled"] is True and s0["budget"] == 20.0 and s0["walletBalance"] == 34.35
+
+    cmd = {
+        "dedupeKey": "tx-1",
+        "wallet": DEFAULT_LEADER_WALLET,
+        "tokenId": "tok-live-1",
+        "conditionId": "cond-1",
+        "side": "BUY",
+        "price": 0.68,
+        "title": "Will X happen?",
+        "outcome": "Yes",
+        "eventSlug": "ev-1",
+        "portfolioUsdc": 10000.0,
+        "usdcSize": 1500.0,
+        "size": 2205.88,
+    }
+    # 1. Чужой лидер игнорируется
+    assert book.apply([{**cmd, "dedupeKey": "tx-other", "wallet": "0x0000"}], quotes={"tok-live-1": {"ask": 0.69}}, exchange=ex) == []
+    # 2. Живая покупка wangyou1288
+    r1 = book.apply([cmd], quotes={"tok-live-1": {"ask": 0.69}}, exchange=ex)[0]
+    assert r1["decision"] == "filled" and r1["orderId"] == "ord-1" and ex.posts == 1
+    # 3. Повтор того же dedupeKey НЕ отправляет второй ордер
+    r_dup = book.apply([cmd], quotes={"tok-live-1": {"ask": 0.69}}, exchange=ex)[0]
+    assert r_dup["duplicate"] is True and ex.posts == 1
+    # 4. Пауза блокирует новые ордера
+    book.set_enabled(False)
+    r_pause = book.apply([{**cmd, "dedupeKey": "tx-2", "tokenId": "tok-live-2"}], quotes={"tok-live-2": {"ask": 0.50}}, exchange=ex)[0]
+    assert r_pause["decision"] == "paused" and ex.posts == 1
+    s1 = book.summary()
+    assert len(s1["open"]) == 1 and s1["cash"] < 20.0 and s1["perf"]["roiPct"] is not None
+    print("live_copy ok")
+
+
+if __name__ == "__main__":
+    _self_check()

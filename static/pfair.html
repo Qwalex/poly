@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>p_fair+ (эксперимент 35 $)</title>
+  <link rel="stylesheet" href="/static/style.css?v=19">
+  <script src="/static/perf.js?v=1"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 14px 0; }
+    .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .copy-stats strong { display: block; font-size: 21px; font-variant-numeric: tabular-nums; }
+    .feed-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 14px; font-size: 12px; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #888; }
+    .dot.ok { background: #2ea043; }
+    .dot.warn { background: #d29922; }
+    .dot.bad { background: #f85149; }
+    .ab-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin: 12px 0; }
+    .ab-box { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .ab-box h3 { margin: 0 0 6px; font-size: 13px; color: var(--muted); font-weight: 600; }
+    .ab-row { display: flex; justify-content: space-between; font-size: 13px; padding: 2px 0; font-variant-numeric: tabular-nums; }
+    .tv-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .tv-group { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    .tv-btn {
+      background: transparent; color: var(--muted); border: 1px solid var(--border);
+      border-radius: 6px; padding: 4px 9px; font-size: 12px; cursor: pointer;
+    }
+    .tv-btn:hover { color: var(--text); border-color: var(--text); }
+    .tv-btn.active { background: #2962ff; border-color: #2962ff; color: #fff; }
+    .tv-wrap { position: relative; width: 100%; height: 340px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #131722; }
+    .tv-hud {
+      position: absolute; top: 10px; left: 12px; z-index: 5; pointer-events: none;
+      display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px;
+      font-variant-numeric: tabular-nums; background: rgba(19, 23, 34, 0.78);
+      padding: 4px 10px; border-radius: 6px; font-size: 13px;
+    }
+    .tv-hud strong { font-size: 18px; }
+    .tv-hint { font-size: 11px; color: var(--muted); margin-top: 6px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    .pill-tag { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+<header>
+  <div class="header-main">
+    <h1>p_fair+ (35 $)</h1>
+    <a class="overview-link" href="/">к рынкам</a>
+    <a class="overview-link" href="/overview">обзор</a>
+    <a class="overview-link" href="/copy">копирование</a>
+    <a class="overview-link" href="/live">реал</a>
+    <a class="overview-link" href="/momoney">окна</a>
+    <a class="overview-link" href="/pinnacle">pinnacle</a>
+    <a class="overview-link" href="/weather">погода</a>
+    <a class="overview-link" href="/barrier">барьеры</a>
+  </div>
+  <div class="muted small">Изолированный A/B-тест идей из <code>p_fair_ideas.md</code> (своя БД <code>pfair.sqlite</code>, банк <strong>35 $</strong>, рынки <strong>BTC/ETH/SOL/XRP 1h</strong>; базовый <code>/momoney</code> не затронут): мгновенный страйк <code>spot_at_start</code> в :00:00, кросс-импульс BTC → альты, анти-корреляция <code>≤ 2</code> нехеджированных ног, симуляция on-chain <code>MERGE</code> (газ 0,002 $) и толстые хвосты <code>Student-t (df=5, T+30с)</code>. Живые ордера не отправляются.</div>
+</header>
+<main>
+  <div class="feed-bar" id="feeds"></div>
+
+  <article class="card">
+    <div class="card-head">
+      <h2>Баланс p_fair+ (TradingView)</h2>
+      <span class="muted small" id="equity-now"></span>
+    </div>
+    <div class="tv-toolbar">
+      <div class="tv-group" id="tv-ranges">
+        <span class="muted small" style="margin:0 4px 0 0">Окно:</span>
+        <button class="tv-btn" data-range="900">15м</button>
+        <button class="tv-btn" data-range="3600">1ч</button>
+        <button class="tv-btn" data-range="14400">4ч</button>
+        <button class="tv-btn" data-range="86400">24ч</button>
+        <button class="tv-btn" data-range="259200">3д</button>
+        <button class="tv-btn" data-range="604800">7д</button>
+        <button class="tv-btn active" data-range="all">Всё</button>
+      </div>
+      <div class="tv-group" id="tv-tf">
+        <span class="muted small" style="margin:0 4px 0 0">ТФ:</span>
+        <button class="tv-btn active" data-tf="60">1м</button>
+        <button class="tv-btn" data-tf="300">5м</button>
+        <button class="tv-btn" data-tf="900">15м</button>
+        <button class="tv-btn" data-tf="3600">1ч</button>
+        <button class="tv-btn" data-tf="14400">4ч</button>
+        <button class="tv-btn" data-tf="86400">1д</button>
+      </div>
+      <div class="tv-group" id="tv-modes">
+        <button class="tv-btn active" data-mode="baseline">Область (±35$)</button>
+        <button class="tv-btn" data-mode="line">Линия</button>
+        <button class="tv-btn" data-mode="candles">Свечи</button>
+        <button class="tv-btn active" id="tv-markers-btn">Сделки</button>
+        <button class="tv-btn" id="tv-fit-btn">Авто</button>
+      </div>
+    </div>
+    <div class="tv-wrap" id="equity-wrap">
+      <div class="tv-hud" id="tv-hud"></div>
+      <div id="equity" style="width:100%;height:100%;"></div>
+    </div>
+    <div class="tv-hint">
+      <span>Колесо мыши — масштаб · Зажать и тянуть — прокрутка · Шкала цены справа — растянуть Y · Двойной клик — автоподгонка</span>
+      <span id="tv-ohlc-meta"></span>
+    </div>
+  </article>
+
+  <section class="copy-stats" id="stats"></section>
+  <section class="copy-stats" id="perf-stats"></section>
+  <section class="ab-grid" id="ab-compare"></section>
+
+  <article class="card">
+    <div class="card-head"><h2>Разбивка по рынкам (4×1h, единый баланс 35 $)</h2></div>
+    <div id="markets"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Телеметрия идей p_fair_ideas.md</h2></div>
+    <div id="ideas-log"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Виртуальные лимитные ордера</h2></div>
+    <div id="orders"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Открытые позиции</h2></div>
+    <div id="open"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Закрытые сделки (MERGE / стопы / резолвы)</h2></div>
+    <div id="closed"></div>
+  </article>
+</main>
+<script>
+const money = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " $";
+const tone = (v) => v > 0 ? "up" : v < 0 ? "down" : "";
+const signed = (v) => {
+  const n = Number(v || 0);
+  const t = Math.abs(n).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " $";
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${t}</span>`;
+};
+const hm = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }) : "—";
+const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+const px = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const tvState = {
+  chart: null, series: null, baseLine: null,
+  mode: "baseline", range: "all", tfSec: 60,
+  showMarkers: true, fittedOnce: false, startCash: 35,
+  lastPoints: [], lastMarkers: [], hovering: false,
+};
+
+function parseSec(iso) {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+function buildOhlc(points, tfSec) {
+  const buckets = new Map();
+  for (const p of points) {
+    const t = parseSec(p.observed_at);
+    const v = Number(p.equity);
+    if (t == null || !Number.isFinite(v)) continue;
+    const b = Math.floor(t / tfSec) * tfSec;
+    const cur = buckets.get(b);
+    if (!cur) buckets.set(b, { time: b, open: v, high: v, low: v, close: v });
+    else {
+      if (v > cur.high) cur.high = v;
+      if (v < cur.low) cur.low = v;
+      cur.close = v;
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+}
+
+function buildLine(points) {
+  const map = new Map();
+  for (const p of points) {
+    const t = parseSec(p.observed_at);
+    const v = Number(p.equity);
+    if (t != null && Number.isFinite(v)) map.set(t, v);
+  }
+  return Array.from(map.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
+}
+
+function fmtTime(sec) {
+  return new Date(sec * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function setHud(val, delta, extra) {
+  const el = document.getElementById("tv-hud");
+  if (!el) return;
+  const cls = delta > 0 ? "up" : delta < 0 ? "down" : "";
+  const sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
+  el.innerHTML = `
+    <strong>${money(val)}</strong>
+    <span class="${cls}">${sign}${Math.abs(delta).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $ (${sign}${((Math.abs(delta) / Math.max(tvState.startCash, 1)) * 100).toFixed(2)}%)</span>
+    ${extra ? `<span class="muted">${extra}</span>` : ""}
+  `;
+}
+
+function initTvChart() {
+  if (tvState.chart || !window.LightweightCharts) return;
+  const host = document.getElementById("equity");
+  const chart = LightweightCharts.createChart(host, {
+    width: host.clientWidth || 800, height: 340,
+    layout: { background: { type: "solid", color: "#131722" }, textColor: "#b2b5be", fontSize: 12 },
+    grid: { vertLines: { color: "rgba(42, 46, 57, 0.5)" }, horzLines: { color: "rgba(42, 46, 57, 0.5)" } },
+    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+    rightPriceScale: { borderColor: "#2a2e39", scaleMargins: { top: 0.12, bottom: 0.12 } },
+    timeScale: { borderColor: "#2a2e39", timeVisible: true, secondsVisible: false, rightOffset: 6 },
+    handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
+    handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
+    localization: { locale: "ru-RU", priceFormatter: (p) => p.toFixed(2) + " $" },
+  });
+  tvState.chart = chart;
+  createSeries();
+  chart.subscribeCrosshairMove((param) => {
+    if (!param || !param.time || !tvState.series) {
+      tvState.hovering = false;
+      if (tvState.lastPoints.length) {
+        const last = Number(tvState.lastPoints[tvState.lastPoints.length - 1].equity);
+        setHud(last, last - tvState.startCash, "сейчас");
+      }
+      return;
+    }
+    const d = param.seriesData.get(tvState.series);
+    if (!d) return;
+    tvState.hovering = true;
+    const val = d.close != null ? d.close : d.value;
+    if (val != null) {
+      const ohlc = d.open != null ? `O ${d.open.toFixed(2)} · H ${d.high.toFixed(2)} · L ${d.low.toFixed(2)} · C ${d.close.toFixed(2)} · ` : "";
+      setHud(val, val - tvState.startCash, ohlc + fmtTime(Number(param.time)));
+    }
+  });
+  host.addEventListener("dblclick", () => chart.timeScale().fitContent());
+  new ResizeObserver(() => {
+    if (tvState.chart && host.clientWidth > 0) tvState.chart.applyOptions({ width: host.clientWidth });
+  }).observe(host);
+}
+
+function createSeries() {
+  if (!tvState.chart) return;
+  if (tvState.series) tvState.chart.removeSeries(tvState.series);
+  if (tvState.mode === "candles") {
+    tvState.series = tvState.chart.addCandlestickSeries({
+      upColor: "#26a69a", downColor: "#ef5350", borderVisible: false, wickUpColor: "#26a69a", wickDownColor: "#ef5350",
+    });
+  } else if (tvState.mode === "line") {
+    tvState.series = tvState.chart.addAreaSeries({
+      lineColor: "#2962ff", topColor: "rgba(41, 98, 255, 0.30)", bottomColor: "rgba(41, 98, 255, 0.02)", lineWidth: 2,
+    });
+  } else {
+    tvState.series = tvState.chart.addBaselineSeries({
+      baseValue: { type: "price", price: tvState.startCash },
+      topLineColor: "#26a69a", topFillColor1: "rgba(38, 166, 154, 0.28)", topFillColor2: "rgba(38, 166, 154, 0.03)",
+      bottomLineColor: "#ef5350", bottomFillColor1: "rgba(239, 83, 80, 0.03)", bottomFillColor2: "rgba(239, 83, 80, 0.28)",
+      lineWidth: 2,
+    });
+  }
+  tvState.baseLine = tvState.series.createPriceLine({
+    price: tvState.startCash, color: "rgba(178, 181, 190, 0.45)", lineWidth: 1,
+    lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "старт",
+  });
+}
+
+function buildMarkers(rawMarkers, seriesData) {
+  if (!tvState.showMarkers || !rawMarkers.length || !seriesData.length) return [];
+  const times = seriesData.map((d) => d.time);
+  const byTime = new Map();
+  for (const m of rawMarkers) {
+    const t = parseSec(m.observed_at);
+    if (t == null) continue;
+    let lo = 0, hi = times.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (times[mid] < t) lo = mid + 1; else hi = mid;
+    }
+    const snap = times[lo];
+    const prev = byTime.get(snap);
+    const pnl = Number(m.pnl || 0);
+    if (!prev) byTime.set(snap, { time: snap, pnl, count: 1, paired: m.paired });
+    else { prev.pnl += pnl; prev.count += 1; prev.paired = prev.paired && m.paired; }
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.time - b.time).map((g) => ({
+    time: g.time,
+    position: g.pnl >= 0 ? "belowBar" : "aboveBar",
+    color: g.pnl >= 0 ? "#26a69a" : "#ef5350",
+    shape: g.pnl >= 0 ? "arrowUp" : "arrowDown",
+    text: `${g.pnl >= 0 ? "+" : ""}${g.pnl.toFixed(2)}$`,
+  }));
+}
+
+function seriesForState(points) {
+  if (tvState.mode === "candles") return buildOhlc(points, tvState.tfSec);
+  if (tvState.tfSec > 60) return buildOhlc(points, tvState.tfSec).map((c) => ({ time: c.time, value: c.close }));
+  return buildLine(points);
+}
+
+function applyRange(force) {
+  if (!tvState.chart || !tvState.lastPoints.length) return;
+  if (!force && tvState.fittedOnce) return;
+  if (tvState.range === "all") tvState.chart.timeScale().fitContent();
+  else {
+    const sec = Number(tvState.range);
+    const lastT = parseSec(tvState.lastPoints[tvState.lastPoints.length - 1].observed_at);
+    if (lastT != null && sec > 0) tvState.chart.timeScale().setVisibleRange({ from: lastT - sec, to: lastT + Math.max(60, Math.round(sec * 0.05)) });
+  }
+  tvState.fittedOnce = true;
+}
+
+function updateEquityChart(points, markers, startCash) {
+  tvState.startCash = Number(startCash || 35);
+  tvState.lastPoints = points || [];
+  tvState.lastMarkers = markers || [];
+  initTvChart();
+  if (!tvState.chart || !tvState.series) return;
+  const data = seriesForState(tvState.lastPoints);
+  if (!data.length) return;
+  tvState.series.setData(data);
+  tvState.series.setMarkers(buildMarkers(tvState.lastMarkers, data));
+  applyRange(false);
+  if (!tvState.hovering) {
+    const last = Number(tvState.lastPoints[tvState.lastPoints.length - 1].equity);
+    setHud(last, last - tvState.startCash, "сейчас");
+  }
+  document.getElementById("tv-ohlc-meta").textContent = `точек: ${tvState.lastPoints.length} · сделок: ${tvState.lastMarkers.length}`;
+}
+
+function redrawFromCache() {
+  if (!tvState.series) return;
+  const data = seriesForState(tvState.lastPoints);
+  tvState.series.setData(data);
+  tvState.series.setMarkers(buildMarkers(tvState.lastMarkers, data));
+  applyRange(true);
+}
+
+document.getElementById("tv-ranges").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-range]");
+  if (!btn) return;
+  tvState.range = btn.dataset.range;
+  document.querySelectorAll("#tv-ranges .tv-btn").forEach((b) => b.classList.toggle("active", b === btn));
+  applyRange(true);
+});
+document.getElementById("tv-tf").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-tf]");
+  if (!btn) return;
+  tvState.tfSec = Number(btn.dataset.tf);
+  document.querySelectorAll("#tv-tf .tv-btn").forEach((b) => b.classList.toggle("active", b === btn));
+  redrawFromCache();
+});
+document.getElementById("tv-modes").addEventListener("click", (ev) => {
+  const modeBtn = ev.target.closest("button[data-mode]");
+  if (modeBtn) {
+    tvState.mode = modeBtn.dataset.mode;
+    document.querySelectorAll("#tv-modes button[data-mode]").forEach((b) => b.classList.toggle("active", b === modeBtn));
+    createSeries();
+    redrawFromCache();
+    return;
+  }
+  if (ev.target.id === "tv-markers-btn") {
+    tvState.showMarkers = !tvState.showMarkers;
+    ev.target.classList.toggle("active", tvState.showMarkers);
+    redrawFromCache();
+    return;
+  }
+  if (ev.target.id === "tv-fit-btn") {
+    tvState.range = "all";
+    document.querySelectorAll("#tv-ranges .tv-btn").forEach((b) => b.classList.toggle("active", b.dataset.range === "all"));
+    if (tvState.chart) tvState.chart.timeScale().fitContent();
+  }
+});
+
+function table(columns, rows) {
+  if (!rows.length) return "<p class='muted'>Пока пусто.</p>";
+  const head = "<tr>" + columns.map((c) => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("") + "</tr>";
+  const body = rows.map((r) => "<tr>" + columns.map((c) => `<td class="${c.num ? "num" : ""}">${c.cell(r)}</td>`).join("") + "</tr>").join("");
+  return "<div style='overflow-x:auto'><table>" + head + body + "</table></div>";
+}
+
+function fmtPing(p) {
+  if (!p || p.last == null) return "";
+  return ` ${Math.round(p.last)} мс (p50 ${Math.round(p.p50 || p.last)})`;
+}
+
+function renderFeeds(data) {
+  const f = data.feeds || {};
+  const pings = f.pings || {};
+  const fair = data.fair || {};
+  const cfg = data.config || {};
+  const parts = ["1h", "eth-1h", "sol-1h", "xrp-1h"]
+    .filter((k) => fair[k] && fair[k].p_up != null)
+    .map((k) => {
+      const src = fair[k].strikeSource === "spot_at_start" ? "spot" : "gamma";
+      return `${k} ${Math.round(fair[k].p_up * 100)}% (${src})`;
+    });
+  const btcTox = (data.meta || {}).btcToxic;
+  return `
+    <span class="badge"><span class="dot ${f.clob ? (pings.clob && pings.clob.bad ? "warn" : "ok") : ""}"></span>CLOB WS${fmtPing(pings.clob)}</span>
+    <span class="badge"><span class="dot ${f.deribit ? "ok" : ""}"></span>Deribit${fmtPing(pings.deribit)}</span>
+    <span class="badge"><span class="dot ${f.kraken ? "ok" : ""}"></span>Kraken${fmtPing(pings.kraken)}</span>
+    <span class="badge"><span class="dot ${btcTox ? "warn" : "ok"}"></span>BTC импульс: ${btcTox ? `токсик ${btcTox}` : "спокойно"}</span>
+    <span class="badge"><span class="dot ok"></span>Модель: ${cfg.useStudentT ? `Student-t(df=${cfg.studentTDf}, T+${cfg.twapPadSec}с)` : "Normal"}</span>
+    <span class="badge"><span class="dot ${parts.length ? "ok" : "warn"}"></span>p_fair+: ${parts.length ? parts.join(" · ") : "прогрев IV…"}</span>
+  `;
+}
+
+const ideaLabels = {
+  spot_start_entry: "1.1 Вход по spot_at_start",
+  btc_lead_cancel: "1.2 Снятие по BTC-импульсу",
+  anti_corr_block: "1.3 Блок анти-корреляции (≥2)",
+  instant_merge: "1.4 Мгновенный on-chain MERGE",
+};
+
+const frameName = (fr) => ({
+  "1h": "Биткоин 1 час", "eth-1h": "Эфир 1 час", "sol-1h": "Solana 1 час", "xrp-1h": "XRP 1 час",
+}[fr] || fr);
+
+async function paint() {
+  const res = await fetch("/api/pfair", { cache: "no-store" });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const data = await res.json();
+
+  document.getElementById("feeds").innerHTML = renderFeeds(data);
+  document.getElementById("equity-now").textContent = money(data.equity);
+  updateEquityChart(data.curve || [], data.markers || [], data.start || 35);
+
+  const stats = [
+    ["Свободно", money(data.cash)],
+    ["Резерв хеджа", money(data.hedgeReserve)],
+    ["Оценка счёта", money(data.equity)],
+    ["Нехеджир. слоты", `${data.unhedgedCount || 0} / ${data.maxUnhedged || 2}`],
+    ["Открыто позиций", String((data.open || []).length)],
+    ["Активных лимиток", String((data.orders || []).length)],
+  ];
+  document.getElementById("stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
+  if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", data.perf);
+
+  const sp = data.split || {};
+  const b = data.baseline;
+  const counts = (data.ideas || {}).counts || {};
+  document.getElementById("ab-compare").innerHTML = `
+    <div class="ab-box">
+      <h3>p_fair+ (этот счёт, 35 $)</h3>
+      <div class="ab-row"><span>Оценка / PnL</span><span>${money(data.equity)} (${signed(data.equity - (data.start || 35))})</span></div>
+      <div class="ab-row"><span>Закрытые пары / стопы</span><span>${sp.pairedCount || 0} (${signed(sp.pairedPnl)}) / ${sp.oneSidedCount || 0} (${signed(sp.oneSidedPnl)})</span></div>
+      <div class="ab-row"><span>Слоты / on-chain MERGE</span><span>${data.unhedgedCount || 0}/${data.maxUnhedged || 2} · мерджей: ${counts.instant_merge || 0}</span></div>
+    </div>
+    <div class="ab-box">
+      <h3>/momoney (база, read-only)</h3>
+      ${b ? `
+        <div class="ab-row"><span>Оценка / PnL</span><span>${money(b.equity)} (${signed(b.pnl)})</span></div>
+        <div class="ab-row"><span>Закрытые пары / стопы</span><span>${b.pairedCount} / ${b.oneSidedCount} (${signed(b.closedPnl)})</span></div>
+        <div class="ab-row"><span>Открытых ног</span><span>${b.openPositions}</span></div>
+      ` : `<div class="muted small">База /momoney недоступна</div>`}
+    </div>
+    <div class="ab-box">
+      <h3>Срабатывания идей (всего)</h3>
+      <div class="ab-row"><span>1.1 spot_at_start входы</span><strong>${counts.spot_start_entry || 0}</strong></div>
+      <div class="ab-row"><span>1.2 BTC→альты отмены</span><strong>${counts.btc_lead_cancel || 0}</strong></div>
+      <div class="ab-row"><span>1.3 Анти-корр блоки (≥2)</span><strong>${counts.anti_corr_block || 0}</strong></div>
+      <div class="ab-row"><span>1.4 Мгновенные MERGE</span><strong>${counts.instant_merge || 0}</strong></div>
+    </div>
+  `;
+
+  const byFr = sp.byFrame || {};
+  const mRows = (data.markets || []).map((m) => ({
+    ...m,
+    paired: (byFr[m.frame] || {}).pairedCount || 0,
+    oneSided: (byFr[m.frame] || {}).oneSidedCount || 0,
+  }));
+  document.getElementById("markets").innerHTML = table([
+    { label: "Рынок", cell: (r) => r.label },
+    { label: "p_fair Up", num: true, cell: (r) => r.fair ? `${(r.fair.p_up * 100).toFixed(1)}%` : "—" },
+    { label: "Страйк / источник", cell: (r) => r.fair ? `${r.fair.strike} <span class="pill-tag">${r.fair.strikeSource === "spot_at_start" ? "spot" : "gamma"}</span>` : "—" },
+    { label: "Пары / 1-ст.", num: true, cell: (r) => `${r.paired} / ${r.oneSided}` },
+    { label: "Закрыто", num: true, cell: (r) => signed(r.closedPnl) },
+    { label: "В рынке", num: true, cell: (r) => signed(r.openPnl) },
+    { label: "Итого PnL", num: true, cell: (r) => signed(r.pnl) },
+  ], mRows);
+
+  document.getElementById("ideas-log").innerHTML = table([
+    { label: "Время", cell: (r) => hms(r.ts) },
+    { label: "Рынок", cell: (r) => frameName(r.frame) },
+    { label: "Идея", cell: (r) => ideaLabels[r.idea] || r.idea },
+    { label: "Деталь", cell: (r) => r.detail || "—" },
+  ], (data.ideas || {}).recent || []);
+
+  document.getElementById("orders").innerHTML = table([
+    { label: "Рынок", cell: (r) => frameName(r.frame) },
+    { label: "Окно", cell: (r) => hm(r.start_ts) },
+    { label: "Роль / сторона", cell: (r) => `${r.role === "hedge" ? "хедж" : "вход"} · ${r.side}` },
+    { label: "Лимит", num: true, cell: (r) => px(r.limit_px) },
+    { label: "Шары", num: true, cell: (r) => Number(r.shares).toFixed(2) },
+    { label: "Поставлена", cell: (r) => hms(r.placed_at) },
+  ], data.orders || []);
+
+  document.getElementById("open").innerHTML = table([
+    { label: "Рынок", cell: (r) => frameName(r.frame) },
+    { label: "Сторона", cell: (r) => `${r.side} · ${r.role}` },
+    { label: "Цена", num: true, cell: (r) => Number(r.price).toLocaleString("ru-RU", { maximumFractionDigits: 3 }) },
+    { label: "Ставка", num: true, cell: (r) => money(r.stake) },
+    { label: "Сейчас", num: true, cell: (r) => signed(r.pnl) },
+  ], data.open || []);
+
+  document.getElementById("closed").innerHTML = table([
+    { label: "Рынок", cell: (r) => frameName(r.frame) },
+    { label: "Сторона", cell: (r) => `${r.side} · ${r.role}` },
+    { label: "Итог", num: true, cell: (r) => signed(r.pnl) },
+    { label: "Причина", cell: (r) => r.close_reason || "—" },
+  ], data.closed || []);
+}
+
+let painting = false;
+async function safePaint() {
+  if (painting) return;
+  painting = true;
+  try { await paint(); } finally { painting = false; }
+}
+safePaint().catch((e) => { document.getElementById("stats").textContent = String(e); });
+setInterval(() => { safePaint().catch(() => {}); }, 5000);
+</script>
+</body>
+</html>

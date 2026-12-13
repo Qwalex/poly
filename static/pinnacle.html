@@ -3,8 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Pinnacle ↔ Polymarket CLV (100 $)</title>
+  <title>Pinnacle ↔ Polymarket CLV (50 $)</title>
   <link rel="stylesheet" href="/static/style.css?v=19">
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/perf.js?v=1"></script>
   <style>
     .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin: 16px 0; }
     .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
@@ -19,7 +21,13 @@
     .progress-wrap { margin: 8px 0 12px; }
     .progress-bar { height: 8px; border-radius: 999px; background: var(--border); overflow: hidden; }
     .progress-fill { height: 100%; background: var(--up); transition: width 0.3s; }
-    .live-chart { width: 100%; height: 140px; display: block; }
+    .tv-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .tv-group { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .tv-btn { background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+    .tv-btn.active { background: #263042; color: #e6e8ec; border-color: var(--accent); }
+    .tv-wrap { position: relative; width: 100%; height: 280px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #131722; }
+    .tv-hud { position: absolute; top: 10px; left: 12px; z-index: 5; pointer-events: none; display: flex; gap: 10px; align-items: baseline; background: rgba(19,23,34,0.78); padding: 4px 10px; border-radius: 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
+    .tv-hud strong { font-size: 18px; }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
@@ -31,24 +39,37 @@
 <body>
 <header>
   <div class="header-main">
-    <h1>Pinnacle ↔ Polymarket (100 $)</h1>
+    <h1>Pinnacle ↔ Polymarket (50 $)</h1>
     <a class="overview-link" href="/">к рынкам</a>
+    <a class="overview-link" href="/overview">сводка</a>
     <a class="overview-link" href="/momoney">окна momoney</a>
+    <a class="overview-link" href="/pfair">p_fair+</a>
     <a class="overview-link" href="/copy">копирование</a>
+    <a class="overview-link" href="/live">реал</a>
     <a class="overview-link" href="/weather">погода</a>
     <a class="overview-link" href="/barrier">барьеры</a>
   </div>
-  <div class="muted small">Отдельный бумажный счёт на 100 $ (ставка ~2 % ≈ 2 $, макс. 1 ставка на матч Pinnacle, вход при Ask Edge ≥ 3 ¢ или Steam ≥ 2,5 ¢ и Edge ≥ 2 ¢, ликв. ≥ 2 000 $) + сборщик pre-game линий и бэктест 2/3 → 1/3 по NBA, NFL, NHL, футболу, теннису, киберспорту и MMA. Живые ордера не ставятся.</div>
+  <div class="muted small">Отдельный бумажный счёт на 50 $ (ставка ~2 % ≈ 1 $, макс. 1 ставка на матч Pinnacle, вход ТОЛЬКО по Steam ≥ 2,5 ¢ за 10 мин и Edge ≥ 2 ¢, ликв. ≥ 2 000 $; статический value_3c отключён по бэктесту 521 матча) + сборщик pre-game линий и бэктест 2/3 → 1/3. Живые ордера не ставятся.</div>
 </header>
 <main>
   <div class="feed-bar" id="status-bar"></div>
 
   <article class="card">
-    <div class="card-head"><h2>Бумажный баланс (старт 100 $)</h2><span class="muted small" id="equity-now"></span></div>
-    <div id="equity-chart"></div>
+    <div class="card-head"><h2>Бумажный баланс (старт 50 $)</h2><span class="muted small" id="equity-now"></span></div>
+    <div class="tv-toolbar">
+      <div class="tv-group" id="tv-ranges">
+        <button class="tv-btn" data-range="6h">6ч</button>
+        <button class="tv-btn" data-range="24h">24ч</button>
+        <button class="tv-btn" data-range="7d">7д</button>
+        <button class="tv-btn active" data-range="all">Всё</button>
+      </div>
+      <div class="tv-group"><button class="tv-btn" id="tv-fit">Сброс зума</button></div>
+    </div>
+    <div class="tv-wrap"><div class="tv-hud" id="tv-hud"></div><div id="equity-chart" style="width:100%;height:100%"></div></div>
   </article>
 
   <section class="copy-stats" id="paper-stats"></section>
+  <section class="copy-stats" id="perf-stats"></section>
 
   <article class="card">
     <div class="card-head"><h2>Открытые бумажные ставки</h2><span class="muted small" id="open-bets-meta"></span></div>
@@ -136,36 +157,69 @@ const untilStart = (ts) => {
   return h ? `${h} ч ${String(m).padStart(2, "0")} м` : `${m} м`;
 };
 
-function equityChart(points) {
-  const width = 640;
-  const height = 140;
-  const leftPad = 48;
-  const rightPad = 8;
-  const top = 8;
-  const bottom = 22;
-  if (!points || !points.length) return "<p class='muted'>Баланс ещё не отмечен.</p>";
-  const values = points.map((r) => Number(r.equity));
-  const times = points.map((r) => new Date(r.observed_at).getTime());
-  let low = Math.min(100, ...values);
-  let high = Math.max(100, ...values);
-  if (high - low < 1) { low -= 0.5; high += 0.5; }
-  const span = Math.max(1, times[times.length - 1] - times[0]);
-  const xOf = (t) => leftPad + ((t - times[0]) / span) * (width - leftPad - rightPad);
-  const yOf = (v) => top + (1 - (v - low) / (high - low)) * (height - top - bottom);
-  const line = points.map((r, i) => `${xOf(times[i]).toFixed(1)},${yOf(values[i]).toFixed(1)}`).join(" ");
-  const base = yOf(100);
-  const labels = [0, 0.33, 0.66, 1].map((part, idx, all) => {
-    const at = Math.round(part * (times.length - 1));
-    const anchor = idx === 0 ? "start" : idx === all.length - 1 ? "end" : "middle";
-    return `<text x="${xOf(times[at]).toFixed(1)}" y="${height - 6}" fill="currentColor" opacity="0.6" font-size="11" text-anchor="${anchor}">${hm(Math.round(times[at] / 1000))}</text>`;
-  }).join("");
-  return `<svg class="live-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Бумажный баланс Pinnacle CLV от 100 долларов">
-    <line x1="${leftPad}" y1="${base}" x2="${width - rightPad}" y2="${base}" stroke="currentColor" stroke-width="1" opacity="0.35" stroke-dasharray="4 4"></line>
-    <polyline points="${line}" fill="none" stroke="currentColor" stroke-width="2"></polyline>
-    <text x="4" y="${yOf(high) + 10}" fill="currentColor" opacity="0.6" font-size="11">${high.toFixed(2)}</text>
-    <text x="4" y="${yOf(low)}" fill="currentColor" opacity="0.6" font-size="11">${low.toFixed(2)}</text>
-    ${labels}
-  </svg>`;
+const TZ_OFFSET_SEC = -new Date().getTimezoneOffset() * 60;
+const tv = { chart: null, series: null, fittedOnce: false, points: [], latestEquity: 500 };
+
+function renderHud(equity, timeSec = null) {
+  const eq = Number(equity ?? tv.latestEquity ?? 500);
+  const dt = timeSec != null
+    ? `<span class="muted">${new Date((timeSec - TZ_OFFSET_SEC) * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</span>`
+    : "";
+  document.getElementById("tv-hud").innerHTML = `<strong>${money(eq)}</strong><span>${signedMoney(eq - 500)}</span>${dt}`;
+}
+
+function initTv() {
+  if (tv.chart || !window.LightweightCharts) return;
+  const el = document.getElementById("equity-chart");
+  tv.chart = LightweightCharts.createChart(el, {
+    width: el.clientWidth, height: el.clientHeight,
+    layout: { background: { color: "#131722" }, textColor: "#9aa4b2" },
+    grid: { vertLines: { color: "#1f2633" }, horzLines: { color: "#1f2633" } },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: "#263042" },
+    rightPriceScale: { borderColor: "#263042" },
+    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+  });
+  tv.series = tv.chart.addBaselineSeries({
+    baseValue: { type: "price", price: 500 },
+    topLineColor: "#26a69a", topFillColor1: "rgba(38,166,154,0.28)", topFillColor2: "rgba(38,166,154,0.02)",
+    bottomLineColor: "#ef5350", bottomFillColor1: "rgba(239,83,80,0.02)", bottomFillColor2: "rgba(239,83,80,0.28)",
+    lineWidth: 2,
+  });
+  tv.chart.subscribeCrosshairMove((param) => {
+    if (!param || !param.time || !param.seriesData) { renderHud(tv.latestEquity); return; }
+    const pt = param.seriesData.get(tv.series);
+    if (pt && pt.value != null) renderHud(pt.value, param.time);
+    else renderHud(tv.latestEquity);
+  });
+  window.addEventListener("resize", () => { if (tv.chart) tv.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight }); });
+}
+
+function setRange(r) {
+  document.querySelectorAll("#tv-ranges button").forEach((b) => b.classList.toggle("active", b.dataset.range === r));
+  if (!tv.chart || !tv.points.length) return;
+  if (r === "all") { tv.chart.timeScale().fitContent(); return; }
+  const sec = r === "6h" ? 21600 : r === "24h" ? 86400 : 604800;
+  const last = tv.points[tv.points.length - 1].time;
+  tv.chart.timeScale().setVisibleRange({ from: Math.max(tv.points[0].time, last - sec), to: last });
+}
+document.querySelectorAll("#tv-ranges button").forEach((b) => { b.onclick = () => setRange(b.dataset.range); });
+document.getElementById("tv-fit").onclick = () => setRange("all");
+
+function updateTv(raw, equity) {
+  initTv();
+  tv.latestEquity = equity;
+  const m = new Map();
+  for (const r of raw || []) {
+    const ms = new Date(r.observed_at).getTime();
+    const v = Number(r.equity);
+    if (Number.isFinite(ms) && Number.isFinite(v)) m.set(Math.floor(ms / 1000) + TZ_OFFSET_SEC, v);
+  }
+  tv.points = Array.from(m.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
+  if (tv.series && tv.points.length) {
+    tv.series.setData(tv.points);
+    if (!tv.fittedOnce) { tv.chart.timeScale().fitContent(); tv.fittedOnce = true; }
+  }
+  renderHud(equity);
 }
 
 function table(columns, rows, emptyMsg = "Пока пусто.") {
@@ -208,14 +262,14 @@ async function paint() {
   const ageText = data.ageSec == null ? "нет данных" : `${data.ageSec} с назад (${hms(data.lastTs)})`;
   document.getElementById("status-bar").innerHTML = `
     <span class="badge"><span class="dot ${dot}"></span>Сборщик Pinnacle CLV: ${data.online ? "онлайн" : "офлайн"} · обновлён ${ageText}</span>
-    <span class="badge">Бумажный счёт: старт 100 $, ставка ${money(paper.stake)}</span>
+    <span class="badge">Бумажный счёт: старт ${money(paper.start || 50)}, ставка ${money(paper.stake)}</span>
     <span class="badge">Живые ордера: выключены</span>
   `;
 
   document.getElementById("equity-now").textContent = money(paper.equity);
-  document.getElementById("equity-chart").innerHTML = equityChart(paper.curve || []);
+  updateTv(paper.curve || [], paper.equity);
 
-  const totalPnl = Number(paper.equity || 100) - Number(paper.start || 100);
+  const totalPnl = Number(paper.equity || 50) - Number(paper.start || 50);
   const paperStats = [
     ["Свободно", money(paper.cash)],
     ["Оценка счёта", money(paper.equity)],
@@ -229,6 +283,7 @@ async function paint() {
   document.getElementById("paper-stats").innerHTML = paperStats
     .map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`)
     .join("");
+  if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", paper.perf);
 
   document.getElementById("open-bets-meta").textContent = `активно ${(paper.open || []).length}`;
   document.getElementById("open-bets").innerHTML = table([
@@ -304,8 +359,21 @@ async function paint() {
   ], data.steamMoves || [], "За последние 6 часов резких сдвигов Pinnacle (≥ 1,5 ¢ за 10 мин) ещё не зафиксировано.");
 }
 
-paint().catch((e) => { document.getElementById("status-bar").textContent = String(e); });
-setInterval(() => { paint().catch(() => {}); }, 15000);
+let painting = false;
+async function safePaint() {
+  if (painting) return;
+  painting = true;
+  try {
+    await paint();
+  } catch (e) {
+    document.getElementById("status-bar").textContent = String(e);
+  } finally {
+    painting = false;
+  }
+}
+
+safePaint();
+setInterval(() => { safePaint(); }, 20000);
 </script>
 </body>
 </html>

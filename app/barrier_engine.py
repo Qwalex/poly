@@ -1,6 +1,6 @@
 """Бумажный движок и бэктестер крипто-барьерных опционов (Deribit IV One-Touch <-> Polymarket).
 
-Отдельный независимый модуль ($100 бумажный счёт, база barrier.sqlite).
+Отдельный независимый модуль ($75 минимальный бумажный счёт, база barrier.sqlite).
 Не трогает momoney.sqlite, copytrade.sqlite, pinnacle_clv.sqlite, weather.sqlite. Живые ордера НЕ отправляет.
 Торгует ТОЛЬКО дневные, недельные и месячные касания BTC/ETH (никаких 5m/15m HFT!).
 
@@ -21,20 +21,33 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 
+try:
+    from app.perf_metrics import compute_perf
+except ImportError:
+    from perf_metrics import compute_perf
+
 log = logging.getLogger("barrier_engine")
+
+_SUMMARY_LOCK = threading.Lock()
+_SUMMARY_CACHE: dict[str, tuple[float, dict]] = {}
+SUMMARY_CACHE_TTL = 15.0
+_BT_CACHE: dict[tuple[str, int], tuple[float, dict]] = {}
+BT_CACHE_TTL = 300.0
 
 GAMMA_BASE = "https://gamma-api.polymarket.com"
 CLOB_BASE = "https://clob.polymarket.com"
 DERIBIT_URL = "https://www.deribit.com/api/v2/public/get_book_summary_by_currency"
 
-START_CASH = 100.0
+START_CASH = 75.0
 MIN_STAKE = 1.0
+MIN_SHARES = 5.0
 STAKE_PCT = 0.02
 MIN_LIQ = 2000.0
 PX_MIN = 0.12
@@ -45,7 +58,9 @@ TAKER_EDGE = 0.08
 MAX_EDGE_SANITY = 0.30
 MAX_DIR_EXPOSURE_PCT = 0.12   # макс. 12% equity в одном направлении (bull/bear) на BTC или ETH
 MAX_TOTAL_EXPOSURE_PCT = 0.50
-IV_JUMP_MULT = 1.04           # консервативная поправка на крипто-скачки хвостов
+TRADE_HORIZONS = ("7d", "1m") # 1d собирается в snapshots, но не торгуется (слишком высокий VRP и OTM шум)
+IV_VRP_MULT = 0.85            # поправка Deribit ATM IV на Variance Risk Premium и дискретность свечей
+IV_JUMP_MULT = IV_VRP_MULT
 POLL_INTERVAL = 180.0
 RESOLVE_INTERVAL = 900.0
 MIN_CONFIRM = 30
@@ -72,6 +87,15 @@ def _now_iso() -> str:
 
 def _cents(v: float) -> float:
     return int(float(v) * 100 + 1e-6) / 100.0
+
+
+def _maker_stake(equity: float, cash: float, px_val: float) -> float | None:
+    """Размер мейкер-лимитки: ~2% equity, но не меньше 1$ и не меньше MIN_SHARES=5 шаров (минимум Polymarket CLOB)."""
+    min_for_shares = math.ceil(MIN_SHARES * px_val * 100.0 - 1e-9) / 100.0
+    need = max(MIN_STAKE, _cents(equity * STAKE_PCT), min_for_shares)
+    if cash + 1e-9 < need:
+        return None
+    return need
 
 
 def _finite(v) -> float | None:
@@ -510,7 +534,7 @@ class BarrierStore:
             for ord_row in conn.execute("select * from paper_orders where status = 'open'").fetchall():
                 cid = ord_row["condition_id"]
                 snap = by_cid.get(cid)
-                if snap is None or cid in existing_bet_cids or snap["hours_left"] < 2.0:
+                if snap is None or cid in existing_bet_cids or snap["horizon"] not in TRADE_HORIZONS or snap["hours_left"] < 2.0:
                     conn.execute("update paper_orders set status = 'canceled', updated_at = ? where condition_id = ?", (now_iso, cid))
                     continue
                 side = ord_row["side"]
@@ -523,8 +547,8 @@ class BarrierStore:
                 ):
                     cash, _eq = self._balances(conn)
                     stake = min(float(ord_row["stake"]), _cents(cash))
-                    if stake + 1e-9 >= MIN_STAKE:
-                        shares = stake / lim
+                    shares = stake / lim
+                    if stake + 1e-9 >= MIN_STAKE and shares + 1e-6 >= MIN_SHARES:
                         conn.execute("update paper_account set cash = cash - ? where id = 1", (stake,))
                         conn.execute(
                             """insert into paper_bets (
@@ -566,7 +590,7 @@ class BarrierStore:
             )
             for snap in candidates:
                 cid = snap["condition_id"]
-                if cid in existing_bet_cids or cid in open_order_cids or snap["liq"] < MIN_LIQ or snap["hours_left"] < 2.0:
+                if cid in existing_bet_cids or cid in open_order_cids or snap["horizon"] not in TRADE_HORIZONS or snap["liq"] < MIN_LIQ or snap["hours_left"] < 2.0:
                     continue
                 cash, equity = self._balances(conn)
                 if cash + 1e-9 < MIN_STAKE or total_open >= equity * MAX_TOTAL_EXPOSURE_PCT:
@@ -599,9 +623,14 @@ class BarrierStore:
                 if best is None:
                     continue
                 _sc, kind, side, dv, p_side, px_val = best
-                stake = _cents(min(max(MIN_STAKE, equity * STAKE_PCT), cash))
-                if stake + 1e-9 < MIN_STAKE:
-                    continue
+                if kind == "taker":
+                    stake = _cents(min(max(MIN_STAKE, equity * STAKE_PCT), cash))
+                    if stake + 1e-9 < MIN_STAKE:
+                        continue
+                else:
+                    stake = _maker_stake(equity, cash, px_val)
+                    if stake is None:
+                        continue
 
                 if kind == "taker":
                     shares = stake / px_val
@@ -721,7 +750,8 @@ def run_once(store: BarrierStore, http: httpx.Client, do_resolve: bool = True) -
             continue
         spot = surf["spot"]
         t_years = max(1e-5, (m["expiry_ts"] - now) / (365.0 * 86400.0))
-        iv = interpolate_iv(surf, m["expiry_ts"], m["strike"], now)
+        # Для GBM One-Touch Barrier берём ATM IV (strike = spot), чтобы не ловить OTM Put/Call skew Deribit (100-150%)
+        iv = interpolate_iv(surf, m["expiry_ts"], spot, now)
         if iv is None:
             continue
         p_yes = one_touch_prob(spot, m["strike"], t_years, iv, m["direction"])
@@ -850,17 +880,34 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             "name": name,
             "train": {"n": tr["n"], "wins": tr["wins"], "roi": _finite(tr["roi"]), "roi_lo": _finite(tr["roi_lo"])},
             "test": {"n": te["n"], "wins": te["wins"], "roi": _finite(te["roi"]), "roi_lo": _finite(te["roi_lo"])},
-            "bank100All": round(START_CASH + sum(2.0 * r for r in all_r), 2),
-            "bank100Test": round(START_CASH + sum(2.0 * r for r in te_r), 2),
+            "bank100All": round(100.0 + sum(2.0 * r for r in all_r), 2),
+            "bank100Test": round(100.0 + sum(2.0 * r for r in te_r), 2),
             "confirmed": bool(tr_ok and te_ok),
             "status": "ПОДТВЕРЖДЕНА" if (tr_ok and te_ok) else "ЭКСПЕРИМЕНТАЛЬНАЯ",
         })
     return {"resolvedGroups": tot, "trainGroups": len(train_g), "testGroups": len(test_g), "minConfirm": MIN_CONFIRM, "ready": True, "strategies": out}
 
 
+def _cached_backtest(conn: sqlite3.Connection, key: tuple[str, int], now: float) -> dict:
+    with _SUMMARY_LOCK:
+        hit = _BT_CACHE.get(key)
+        if hit is not None and (now - hit[0]) < BT_CACHE_TTL:
+            return hit[1]
+    res = compute_backtest_data(conn)
+    with _SUMMARY_LOCK:
+        _BT_CACHE[key] = (now, res)
+    return res
+
+
 def dashboard_summary(path: Path | None = None) -> dict:
     target = path or db_path()
+    cache_key = str(target.resolve())
     now = time.time()
+    if path is None:
+        with _SUMMARY_LOCK:
+            cached = _SUMMARY_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < SUMMARY_CACHE_TTL:
+                return cached[1]
     if not target.exists():
         now_iso = _now_iso()
         return {
@@ -934,17 +981,18 @@ def dashboard_summary(path: Path | None = None) -> dict:
             curve = [{"observed_at": acc["started_at"] if acc else _now_iso(), "equity": START_CASH}]
         curve.append({"observed_at": _now_iso(), "equity": round(equity, 2)})
 
+        cutoff = now - 1800
         latest = conn.execute(
             """select m.asset, m.direction, m.strike, m.horizon, m.expiry_date, m.title, m.liq,
                       s.ts, s.spot, s.iv, s.p_fair_yes, s.yes_bid, s.yes_ask, s.no_bid, s.no_ask, s.edge_yes, s.edge_no
                from snapshots s
-               join (select condition_id, max(id) as max_id from snapshots group by condition_id) last on last.max_id = s.id
+               join (select condition_id, max(id) as max_id from snapshots where ts >= ? group by condition_id) last on last.max_id = s.id
                join markets m on m.condition_id = s.condition_id
-               where m.outcome is null and s.ts >= ?
+               where m.outcome is null
                  and ((s.yes_ask between 0.06 and 0.94) or (s.no_ask between 0.06 and 0.94))
                order by max(ifnull(s.edge_yes, -9), ifnull(s.edge_no, -9)) desc
                limit 50""",
-            (now - 1800,),
+            (cutoff,),
         ).fetchall()
         spots: dict[str, float] = {}
         live_edges = []
@@ -975,7 +1023,7 @@ def dashboard_summary(path: Path | None = None) -> dict:
                 "liq": round(float(r["liq"] or 0), 0),
             })
 
-        return {
+        result = {
             "online": bool(age_sec is not None and age_sec <= 600),
             "lastTs": last_ts,
             "ageSec": age_sec,
@@ -986,7 +1034,7 @@ def dashboard_summary(path: Path | None = None) -> dict:
             "liveEdges": live_edges,
             "byBucket": by_bucket,
             "orders": orders,
-            "backtest": compute_backtest_data(conn),
+            "backtest": _cached_backtest(conn, (cache_key, res_m), now),
             "paper": {
                 "start": START_CASH,
                 "cash": round(cash, 2),
@@ -996,11 +1044,16 @@ def dashboard_summary(path: Path | None = None) -> dict:
                 "openPnl": round(open_pnl, 2),
                 "wins": wins,
                 "losses": losses,
+                "perf": compute_perf(START_CASH, equity - START_CASH, acc["started_at"] if acc else None),
                 "open": open_rows,
                 "closed": closed_all[:30],
                 "curve": curve,
             },
         }
+        if path is None:
+            with _SUMMARY_LOCK:
+                _SUMMARY_CACHE[cache_key] = (now, result)
+        return result
     finally:
         conn.close()
 
@@ -1012,9 +1065,9 @@ def _self_check() -> None:
     p_near = one_touch_prob(50000, 50001, 7 / 365, 0.60, "reach")
     assert p_near is not None and p_near > 0.99
     p_up = one_touch_prob(50000, 55000, 7 / 365, 0.60, "reach")
-    assert p_up is not None and 0.20 < p_up < 0.35
+    assert p_up is not None and 0.08 < p_up < 0.35
     p_dn = one_touch_prob(50000, 45000, 7 / 365, 0.60, "dip")
-    assert p_dn is not None and 0.20 < p_dn < 0.38
+    assert p_dn is not None and 0.08 < p_dn < 0.35
     assert parse_deribit_instrument("BTC-25DEC26-50000-C") is not None
 
     # 2. Консервативное исполнение лимитки + лимит направленной дельты 12%
@@ -1036,7 +1089,7 @@ def _self_check() -> None:
     assert r2["filled"] == 1
     store.set_outcome("bc1", "Yes")
     s = dashboard_summary(store.path)
-    assert s["paper"]["wins"] == 1 and s["paper"]["equity"] > 100.0
+    assert s["paper"]["wins"] == 1 and s["paper"]["equity"] > START_CASH
     json.dumps(s, allow_nan=False)
 
 

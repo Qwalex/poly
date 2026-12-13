@@ -20,13 +20,23 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 
+try:
+    from app.perf_metrics import compute_perf
+except ImportError:
+    from perf_metrics import compute_perf
+
 log = logging.getLogger("pinnacle_clv")
+
+_SUMMARY_LOCK = threading.Lock()
+_SUMMARY_CACHE: dict[str, tuple[float, dict]] = {}
+SUMMARY_CACHE_TTL = 30.0
 
 PINNACLE_BASE = "https://guest.api.arcadia.pinnacle.com/0.1"
 GAMMA_BASE = "https://gamma-api.polymarket.com"
@@ -49,11 +59,12 @@ POLL_INTERVAL = 60.0
 RESOLVE_INTERVAL = 900.0
 MIN_CONFIRM = 30
 
-# Параметры бумажного счёта на 100 $ (только виртуальный учёт, живые ордера не ставятся)
-START_CASH = 100.0
+# Параметры бумажного счёта (минимально необходимый баланс 50 $: 2% = 1 $ = минимум рынка)
+START_CASH = 50.0
 MIN_STAKE = 1.0
 PAPER_STAKE_PCT = 0.02
 PAPER_MIN_LIQ = 2000.0
+PAPER_ENABLE_VALUE = False
 PAPER_VALUE_EDGE = 0.03
 PAPER_STEAM_MIN = 0.025
 PAPER_STEAM_EDGE = 0.02
@@ -433,12 +444,38 @@ class ClvStore:
                 );
                 create index if not exists paper_bets_matchup_idx on paper_bets(pin_matchup_id);
                 create index if not exists paper_bets_status_idx on paper_bets(status, closed_at);
+                create index if not exists snap_ts_idx on snapshots(ts);
+                create table if not exists backtest_cache (
+                  id integer primary key check (id = 1),
+                  resolved_n integer not null,
+                  updated_at real not null,
+                  payload text not null
+                );
                 """
             )
             conn.execute(
                 "insert or ignore into paper_account (id, cash, started_at) values (1, ?, ?)",
                 (START_CASH, _now_iso()),
             )
+
+    def refresh_backtest_cache(self, now: float) -> bool:
+        """Пересчитывает кэш бэктеста только при изменении числа закрытых матчей (в процессе коллектора)."""
+        with self._connect() as conn:
+            res_m = int(conn.execute("select count(*) from matches where outcome in ('0','1')").fetchone()[0])
+            row = conn.execute("select resolved_n from backtest_cache where id = 1").fetchone()
+            if row is not None and int(row["resolved_n"]) == res_m:
+                return False
+            bt = compute_backtest_data(conn)
+            conn.execute(
+                """insert into backtest_cache (id, resolved_n, updated_at, payload)
+                   values (1, ?, ?, ?)
+                   on conflict(id) do update set
+                     resolved_n = excluded.resolved_n,
+                     updated_at = excluded.updated_at,
+                     payload = excluded.payload""",
+                (res_m, float(now), json.dumps(bt, ensure_ascii=False)),
+            )
+            return True
 
     def _paper_balances_conn(self, conn: sqlite3.Connection) -> tuple[float, float]:
         row = conn.execute("select cash from paper_account where id = 1").fetchone()
@@ -516,7 +553,7 @@ class ClvStore:
                         conn.execute("update paper_bets set mark = ? where condition_id = ? and status = 'open'", (mk, cid))
                     continue
 
-                # Бумажный вход (100 $ счёт): value_taker >= 3c ИЛИ steam >= 2.5c & edge >= 2c; макс. 1 ставка на матч Pinnacle
+                # Бумажный вход (100 $ счёт): только steam >= 2.5c & edge >= 2c (value_3c отключён по бэктесту 521 матча)
                 mid = int(item["pin_matchup_id"])
                 if cid in existing_cids or mid in existing_matchups or float(item["liq"]) < PAPER_MIN_LIQ:
                     continue
@@ -528,10 +565,10 @@ class ClvStore:
                     if ask is None or ask < 0.08 or ask > 0.92:
                         continue
                     trig = None
-                    if edge >= PAPER_VALUE_EDGE:
-                        trig = "value_3c"
-                    elif steam >= PAPER_STEAM_MIN and edge >= PAPER_STEAM_EDGE:
+                    if steam >= PAPER_STEAM_MIN and edge >= PAPER_STEAM_EDGE:
                         trig = "steam_2c"
+                    elif PAPER_ENABLE_VALUE and edge >= PAPER_VALUE_EDGE:
+                        trig = "value_3c"
                     if trig is not None:
                         if chosen is None or edge > chosen[1]:
                             chosen = (sidx, edge, steam, float(ask), pf, trig)
@@ -947,6 +984,10 @@ def run_once(store: ClvStore, http: httpx.Client, do_resolve: bool = True) -> di
     matched = match_markets(poly_mkts, pin_lines, quotes, now)
     saved = store.record_batch(matched, now)
     resolved = resolve_finished(http, store, now) if do_resolve else 0
+    try:
+        store.refresh_backtest_cache(now)
+    except Exception:
+        log.warning("pinnacle_clv: не удалось обновить backtest_cache", exc_info=True)
     return {"pin_lines": len(pin_lines), "poly_mkts": len(poly_mkts), "matched": saved, "resolved": resolved, "items": matched}
 
 
@@ -1085,8 +1126,8 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
         tr_ok = tr["n"] >= MIN_CONFIRM and tr["roi_lo"] is not None and tr["roi_lo"] > 0
         te_ok = te["n"] >= MIN_CONFIRM and te["roi_lo"] is not None and te["roi_lo"] > 0
         # Ориентир в долларах: старт 100 $, флэт 2 $ на матч
-        bank_all = round(START_CASH + sum(2.0 * r[0] for r in (tr_e + te_e)), 2)
-        bank_test = round(START_CASH + sum(2.0 * r[0] for r in te_e), 2)
+        bank_all = round(100.0 + sum(2.0 * r[0] for r in (tr_e + te_e)), 2)
+        bank_test = round(100.0 + sum(2.0 * r[0] for r in te_e), 2)
         strategies.append({
             "name": name,
             "train": tr,
@@ -1121,6 +1162,7 @@ def _paper_summary_conn(conn: sqlite3.Connection) -> dict:
             "wins": 0,
             "losses": 0,
             "avgClv": None,
+            "perf": compute_perf(START_CASH, 0.0, now_iso),
             "open": [],
             "closed": [],
             "curve": [{"observed_at": now_iso, "equity": START_CASH}],
@@ -1182,6 +1224,7 @@ def _paper_summary_conn(conn: sqlite3.Connection) -> dict:
         "wins": wins,
         "losses": losses,
         "avgClv": round(sum(clvs) / len(clvs), 4) if clvs else None,
+        "perf": compute_perf(START_CASH, equity - START_CASH, started_at),
         "open": open_list,
         "closed": closed_recent,
         "curve": curve,
@@ -1189,9 +1232,24 @@ def _paper_summary_conn(conn: sqlite3.Connection) -> dict:
 
 
 def dashboard_summary(path: Path | None = None) -> dict:
-    """Снимок для веб-дашборда /pinnacle (строго read-only)."""
+    """Снимок для веб-дашборда /pinnacle (строго read-only, с TTL-кэшем 30 с)."""
     target = path or db_path()
+    cache_key = str(target.resolve())
     now = time.time()
+    cached = _SUMMARY_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < SUMMARY_CACHE_TTL:
+        return cached[1]
+    with _SUMMARY_LOCK:
+        now = time.time()
+        cached = _SUMMARY_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < SUMMARY_CACHE_TTL:
+            return cached[1]
+        data = _dashboard_summary_uncached(target, now)
+        _SUMMARY_CACHE[cache_key] = (time.time(), data)
+        return data
+
+
+def _dashboard_summary_uncached(target: Path, now: float) -> dict:
     if not target.exists():
         return {
             "online": False,
@@ -1348,7 +1406,25 @@ def dashboard_summary(path: Path | None = None) -> dict:
             for r in resolved_rows
         ]
 
-        backtest = compute_backtest_data(conn)
+        backtest = None
+        try:
+            bc_row = conn.execute("select payload from backtest_cache where id = 1").fetchone()
+            if bc_row is not None and bc_row["payload"]:
+                backtest = json.loads(bc_row["payload"])
+        except sqlite3.OperationalError:
+            backtest = None
+        if backtest is None:
+            if tot_s <= 50_000:
+                backtest = compute_backtest_data(conn)
+            else:
+                backtest = {
+                    "resolvedMatches": res_m,
+                    "trainMatches": int(res_m * 2 / 3),
+                    "testMatches": res_m - int(res_m * 2 / 3),
+                    "minConfirm": MIN_CONFIRM,
+                    "ready": False,
+                    "strategies": [],
+                }
         paper = _paper_summary_conn(conn)
         return {
             "online": bool(age_sec is not None and age_sec <= 180),
@@ -1470,26 +1546,29 @@ def _self_check() -> None:
     base_ts = 1_700_000_000
     for i in range(12):
         cid = f"c{i}"
-        item = {
+        item_pre = {
             "condition_id": cid, "market_id": f"m{i}", "sport": "esports", "league": "CS2",
             "market_type": "moneyline", "period": 0, "line": None, "title": f"A vs B {i}",
             "o0": "A", "o1": "B", "t0": f"T0_{i}", "t1": f"T1_{i}", "pin_matchup_id": 100 + i,
             "start_ts": base_ts + i * 3600 + 7200, "liq": 10000,
-            "pin_p0": 0.55, "pin_p1": 0.45, "pin_vig": 0.04,
+            "pin_p0": 0.52, "pin_p1": 0.48, "pin_vig": 0.04,
             "bid0": 0.50, "ask0": 0.52, "bid1": 0.48, "ask1": 0.50,
-            "edge0_ask": 0.03, "edge1_ask": -0.05,
+            "edge0_ask": 0.00, "edge1_ask": -0.02,
         }
-        store.record_batch([item], base_ts + i * 3600)
+        store.record_batch([item_pre], base_ts + i * 3600)
+        item = dict(item_pre, pin_p0=0.55, pin_p1=0.45, edge0_ask=0.03, edge1_ask=-0.05)
+        store.record_batch([item], base_ts + i * 3600 + 120)
         store.set_outcome(cid, "0" if i % 2 == 0 else "1")
     with store._connect(readonly=True) as conn:
         assert conn.execute("select count(*) from matches").fetchone()[0] == 12
-        assert conn.execute("select count(*) from snapshots").fetchone()[0] == 12
+        assert conn.execute("select count(*) from snapshots").fetchone()[0] == 24
+        assert conn.execute("select count(*) from paper_bets where trigger = 'steam_2c'").fetchone()[0] == 12
     summary = dashboard_summary(store.path)
     assert summary["totalMatches"] == 12 and summary["resolvedMatches"] == 12
     assert summary["backtest"]["ready"] and len(summary["backtest"]["strategies"]) == 4
     assert "bank100All" in summary["backtest"]["strategies"][0]
     assert summary["paper"]["wins"] == 6 and summary["paper"]["losses"] == 6
-    assert summary["paper"]["equity"] > 95.0
+    assert summary["paper"]["equity"] > START_CASH - 5.0
     json.dumps(summary, allow_nan=False)
 
 

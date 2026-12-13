@@ -703,10 +703,20 @@ async def _effectiveness_loop() -> None:
 
 
 async def _copy_loop(client: PolymarketClient) -> None:
-    """Переоценка и резолв бумажных копий. Ордера не ставит."""
+    """Переоценка и резолв бумажных и реальных копий."""
+    from app.live_copy import LiveCopyBook
     book = CopyBook()
+    live_book = LiveCopyBook()
+    tick = 0
     while True:
         await asyncio.sleep(60)
+        tick += 1
+        try:
+            await asyncio.to_thread(live_book.settle)
+            if tick == 1 or tick % 5 == 0:
+                await asyncio.to_thread(live_book.refresh_wallet)
+        except Exception:
+            log.info("реальное копирование: ошибка обновления статуса")
         try:
             opens = await asyncio.to_thread(book.open_positions)
             if not opens:
@@ -793,6 +803,8 @@ async def lifespan(app: FastAPI):
     tasks.append(asyncio.create_task(_copy_loop(resolve)))
     from app.momoney import run_loop as momoney_loop
     tasks.append(asyncio.create_task(momoney_loop(resolve)))
+    from app.pfair_v2 import run_loop as pfair_loop
+    tasks.append(asyncio.create_task(pfair_loop(resolve)))
 
     for tf in HOST.frames.values():
         market = HOST.market_for(tf)
@@ -875,7 +887,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/overview", "/copy", "/momoney", "/pinnacle", "/weather", "/barrier") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/overview", "/copy", "/live", "/momoney", "/pfair", "/pinnacle", "/weather", "/barrier") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -930,7 +942,41 @@ async def copy_commands(request: Request) -> dict:
     tokens = [str(c.get("tokenId") or c.get("token_id") or "").strip() for c in batch if isinstance(c, dict)]
     quotes = await asyncio.to_thread(fetch_clob_quotes, [t for t in tokens if t])
     results = await asyncio.to_thread(CopyBook().apply, batch, quotes, True)
-    return {"results": results}
+    try:
+        from app.live_copy import LiveCopyBook
+        live_results = await asyncio.to_thread(LiveCopyBook().apply, batch, quotes)
+    except Exception:
+        log.exception("live_copy apply failed")
+        live_results = []
+    return {"results": results, "liveResults": live_results}
+
+
+@app.get("/live")
+def live_copy_page() -> HTMLResponse:
+    return _html_page("live.html")
+
+
+@app.get("/api/live-copy")
+def live_copy_state() -> dict:
+    from app.live_copy import LiveCopyBook
+    return LiveCopyBook().summary()
+
+
+@app.post("/api/live-copy/toggle")
+async def live_copy_toggle(request: Request) -> dict:
+    from app.live_copy import LiveCopyBook
+    body = await request.json()
+    enabled = bool(body.get("enabled")) if isinstance(body, dict) else False
+    return await asyncio.to_thread(LiveCopyBook().set_enabled, enabled)
+
+
+@app.post("/api/live-copy/refresh")
+async def live_copy_refresh() -> dict:
+    from app.live_copy import LiveCopyBook
+    book = LiveCopyBook()
+    info = await asyncio.to_thread(book.refresh_wallet)
+    await asyncio.to_thread(book.settle)
+    return {"wallet": info, "state": await asyncio.to_thread(book.summary)}
 
 
 @app.get("/momoney")
@@ -975,6 +1021,17 @@ def barrier_page() -> HTMLResponse:
 def barrier_state() -> dict:
     from app.barrier_engine import dashboard_summary
     return dashboard_summary()
+
+
+@app.get("/pfair")
+def pfair_page() -> HTMLResponse:
+    return _html_page("pfair.html")
+
+
+@app.get("/api/pfair")
+def pfair_state() -> dict:
+    from app.pfair_v2 import PFairV2Book
+    return PFairV2Book().summary()
 
 
 def _forecast_brief(conn) -> dict:

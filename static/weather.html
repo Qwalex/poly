@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Погодный ансамбль Open-Meteo + METAR (100 $)</title>
+  <title>Погодный ансамбль Open-Meteo + METAR (75 $)</title>
   <link rel="stylesheet" href="/static/style.css?v=19">
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/perf.js?v=1"></script>
   <style>
     .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 16px 0; }
     .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
@@ -35,21 +36,23 @@
 <body>
 <header>
   <div class="header-main">
-    <h1>Погодный ансамбль (100 $)</h1>
+    <h1>Погодный ансамбль (75 $)</h1>
     <a class="overview-link" href="/">к рынкам</a>
     <a class="overview-link" href="/overview">сводка</a>
     <a class="overview-link" href="/copy">копирование</a>
+    <a class="overview-link" href="/live">реал</a>
     <a class="overview-link" href="/momoney">окна</a>
+    <a class="overview-link" href="/pfair">p_fair+</a>
     <a class="overview-link" href="/pinnacle">pinnacle</a>
     <a class="overview-link" href="/barrier">барьеры</a>
   </div>
-  <div class="muted small">Изолированный демо-счёт 100 $ (weather.sqlite). Ансамбль Open-Meteo (ECMWF + GFS + ICON, 122 прогона) + живые METAR-сводки. Вход строго в коридоре 0,15–0,80 консервативной мейкер-лимиткой (запас 8 ¢, исполнение ask &le; L или bid &lt; L) или taker (&ge; 11 ¢). Стоп-продажа в bid при развороте прогноза на &ge; 15 п.п. Ставка ~2 % equity (мин. 1 $). Живые ордера выключены.</div>
+  <div class="muted small">Изолированный демо-счёт 75 $ (weather.sqlite). Ансамбль Open-Meteo (ECMWF + GFS + ICON, 122 прогона, кэш 6ч) + живые METAR-сводки. Вход строго в коридоре 0,15–0,80 консервативной мейкер-лимиткой (запас 8 ¢, исполнение ask &le; L или bid &lt; L; тейкер отключён по бэктесту 2/3 &rarr; 1/3). Стоп-продажа в bid при развороте прогноза на &ge; 15 п.п. Ставка ~2 % equity (мин. 1 $, лимитка ≥ 5 шаров). Живые ордера выключены.</div>
 </header>
 <main>
   <div class="feed-bar" id="status-bar"></div>
 
   <article class="card">
-    <div class="card-head"><h2>Бумажный баланс (старт 100 $)</h2><span class="muted small" id="equity-now"></span></div>
+    <div class="card-head"><h2>Бумажный баланс (старт 75 $)</h2><span class="muted small" id="equity-now"></span></div>
     <div class="tv-toolbar">
       <div class="tv-group" id="tv-ranges">
         <button class="tv-btn" data-range="6h">6ч</button>
@@ -63,6 +66,7 @@
   </article>
 
   <section class="copy-stats" id="paper-stats"></section>
+  <section class="copy-stats" id="perf-stats"></section>
 
   <article class="card">
     <div class="card-head"><h2>Виртуальные мейкер-лимитки</h2><span class="muted small" id="orders-meta"></span></div>
@@ -82,6 +86,11 @@
   <article class="card">
     <div class="card-head"><h2>Закрытые бумажные ставки</h2></div>
     <div id="closed-bets"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Качество источников прогноза (API)</h2><span class="muted small">каскад: Open-Meteo &rarr; MET Norway + NOAA + Яндекс Погода</span></div>
+    <div id="providers"></div>
   </article>
 
   <article class="card">
@@ -130,7 +139,7 @@ function initTv() {
     rightPriceScale: { borderColor: "#263042" },
   });
   tv.series = tv.chart.addBaselineSeries({
-    baseValue: { type: "price", price: 100 },
+    baseValue: { type: "price", price: 500 },
     topLineColor: "#26a69a", topFillColor1: "rgba(38,166,154,0.28)", topFillColor2: "rgba(38,166,154,0.02)",
     bottomLineColor: "#ef5350", bottomFillColor1: "rgba(239,83,80,0.02)", bottomFillColor2: "rgba(239,83,80,0.28)",
     lineWidth: 2,
@@ -161,7 +170,7 @@ function updateTv(raw, equity) {
     tv.series.setData(tv.points);
     if (!tv.fittedOnce) { tv.chart.timeScale().fitContent(); tv.fittedOnce = true; }
   }
-  document.getElementById("tv-hud").innerHTML = `<strong>${money(equity)}</strong><span>${signed(Number(equity || 100) - 100)}</span>`;
+  document.getElementById("tv-hud").innerHTML = `<strong>${money(equity)}</strong><span>${signed(Number(equity || 500) - 500)}</span>`;
 }
 
 function table(columns, rows, empty = "Пока пусто.") {
@@ -171,9 +180,15 @@ function table(columns, rows, empty = "Пока пусто.") {
   return "<div style='overflow-x:auto'><table>" + head + body + "</table></div>";
 }
 
+let painting = false;
 async function paint() {
-  const data = await fetch("/api/weather", { cache: "no-store" }).then((r) => r.json());
-  const p = data.paper || {};
+  if (painting) return;
+  painting = true;
+  try {
+    const res = await fetch("/api/weather", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const p = data.paper || {};
   const ageText = data.ageSec == null ? "нет данных" : `${data.ageSec} с назад (${hms(data.lastTs)})`;
   document.getElementById("status-bar").innerHTML = `
     <span class="badge"><span class="dot ${data.online ? "ok" : ""}"></span>Погодный движок: ${data.online ? "онлайн" : "офлайн"} · ${ageText}</span>
@@ -186,12 +201,13 @@ async function paint() {
   const stats = [
     ["Свободно", money(p.cash)],
     ["Оценка счёта", money(p.equity)],
-    ["Итоговый PnL", signed(Number(p.equity || 100) - 100)],
+    ["Итоговый PnL", signed(Number(p.equity || 75) - Number(p.start || 75))],
     ["Закрыто / открыто", `${signed(p.closedPnl)} / ${signed(p.openPnl)}`],
     ["Лимитки / открыто", `${(data.orders || []).length} / ${(p.open || []).length}`],
     ["Победы / пораж. / стопы", `${p.wins || 0} / ${p.losses || 0} / ${p.stops || 0}`],
   ];
   document.getElementById("paper-stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
+  if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", p.perf);
 
   document.getElementById("orders-meta").textContent = `активно ${(data.orders || []).length}`;
   document.getElementById("orders").innerHTML = table([
@@ -229,6 +245,17 @@ async function paint() {
     { label: "Итог", num: true, cell: (r) => signed(r.pnl) },
   ], p.closed || [], "Закрытых позиций ещё нет.");
 
+  document.getElementById("providers").innerHTML = table([
+    { label: "Источник API", cell: (r) => `<strong>${r.name}</strong>` },
+    { label: "Статус", cell: (r) => `<span class="${r.status.startsWith("активен") ? "up" : "muted"}">${r.status}</span>` },
+    { label: "Прогнозов (свеж. / всего)", num: true, cell: (r) => `${r.freshCnt} / ${r.totalCnt}` },
+    { label: "Закрыто дней (n)", num: true, cell: (r) => String(r.evaluated || 0) },
+    { label: "MAE (°C)", num: true, cell: (r) => r.maeC == null ? "—" : `${Number(r.maeC).toFixed(2)}°C` },
+    { label: "Bias (°C)", num: true, cell: (r) => r.biasC == null ? "—" : `${Number(r.biasC) > 0 ? "+" : ""}${Number(r.biasC).toFixed(2)}°C` },
+    { label: "Точный бакет", num: true, cell: (r) => r.hitRate == null ? "—" : `${(Number(r.hitRate) * 100).toFixed(1)}%` },
+    { label: "Ср. P(выигр.)", num: true, cell: (r) => r.avgPWin == null ? "—" : `${(Number(r.avgPWin) * 100).toFixed(1)}%` },
+  ], data.providers || [], "Данные по провайдерам появятся после первого цикла сбора.");
+
   const bt = data.backtest || {};
   const need = (bt.minConfirm || 30) * 3;
   const done = bt.resolvedEvents || 0;
@@ -255,6 +282,9 @@ async function paint() {
     { label: "Ask Edge", num: true, cell: (r) => cents(r.askEdge) },
     { label: "Ликв.", num: true, cell: (r) => Number(r.liq || 0).toLocaleString("ru-RU") + " $" },
   ], edges.slice(0, 35));
+  } finally {
+    painting = false;
+  }
 }
 
 paint().catch((e) => { document.getElementById("status-bar").textContent = String(e); });

@@ -20,6 +20,7 @@ import argparse
 import math
 import sqlite3
 import sys
+import time
 from collections import deque
 from pathlib import Path
 
@@ -240,8 +241,10 @@ def sim_maker_v2(
     eff_frame = frame or (
         "1d" if span_sec >= 86400 else ("4h" if span_sec >= 14400 else ("1h" if span_sec >= 3600 else ("15m" if span_sec > 480 else "5m")))
     )
-    min_sig = 0.05 if eff_frame.startswith("eth-") else 1.0
+    coin = eff_frame.split("-", 1)[0] if "-" in eff_frame else "btc"
+    min_sig = feeds.MIN_SIGMA_BY_COIN.get(coin, 1.0)
     btc_seconds: deque[tuple[int, float]] = deque(maxlen=180)
+    stop_since: float | None = None
 
     def _btc_toxic(ts: float, btc_mid) -> str | None:
         if not use_btc_guard or btc_mid is None:
@@ -308,6 +311,17 @@ def sim_maker_v2(
 
         # 2. Решения мейкера.
         actions = momoney.next_actions(mins_left, book_quotes, cash, BANK, state, open_orders, toxic, span_min, eff_frame, ts)
+        if actions.get("stop_sell") is not None:
+            if stop_since is None:
+                stop_since = ts
+            if (ts - stop_since) < momoney.STOP_CONFIRM_SEC - 1e-9:
+                actions["stop_sell"] = None
+                actions["cancel"] = [
+                    (oid, r) for oid, r in actions["cancel"]
+                    if r != "стоп-продажа односторонней ноги"
+                ]
+        else:
+            stop_since = None
         if actions["cancel"]:
             cancel_ids = {oid for oid, _reason in actions["cancel"]}
             open_orders = [o for o in open_orders if o["id"] not in cancel_ids]
@@ -343,18 +357,29 @@ def sim_maker_v2(
     return _window_result(state, outcome)
 
 
-def fair_prob_up(spot: float, strike: float, sigma_1s: float, sec_left: float) -> float:
-    """Справедливая вероятность Up для цифрового опциона BTC: Phi((S - K) / (sigma_1s * sqrt(T)))."""
-    sig = max(float(sigma_1s), 1.0)
+def fair_prob_up(spot: float, strike: float, sigma_1s: float, sec_left: float, min_sigma: float = 1e-6) -> float:
+    """Справедливая вероятность Up для цифрового опциона: Phi((S - K) / (sigma_1s * sqrt(T)))."""
+    sig = max(float(sigma_1s), float(min_sigma))
     t_left = max(float(sec_left), 1.0)
     z = (float(spot) - float(strike)) / (sig * math.sqrt(t_left))
     p = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
     return min(0.99, max(0.01, p))
 
 
-def _estimate_sigma_1s(btc_seconds: deque[tuple[int, float]]) -> float:
+def _btc_d3s(btc_seconds: deque[tuple[int, float]]) -> float | None:
+    if len(btc_seconds) < 2:
+        return None
+    now_s, now_p = btc_seconds[-1]
+    for s, p in reversed(btc_seconds):
+        if now_s - s >= 3:
+            return now_p - p
+    return None
+
+
+def _estimate_sigma_1s(btc_seconds: deque[tuple[int, float]], min_sigma: float = 1.0) -> float:
+    default_sig = min_sigma * 4.0
     if len(btc_seconds) < 6:
-        return 4.5
+        return default_sig
     ordered = list(btc_seconds)
     diffs = [
         (rp - lp) / (rs - ls)
@@ -362,12 +387,12 @@ def _estimate_sigma_1s(btc_seconds: deque[tuple[int, float]]) -> float:
         if 0 < (rs - ls) <= 3
     ]
     if len(diffs) < 4:
-        return 4.5
+        return default_sig
     mean = sum(diffs) / len(diffs)
     var = sum((d - mean) ** 2 for d in diffs) / (len(diffs) - 1)
     if var <= 0:
-        return 1.5
-    return max(1.0, var ** 0.5)
+        return min_sigma
+    return max(min_sigma, var ** 0.5)
 
 
 def sim_fair_maker(
@@ -381,6 +406,7 @@ def sim_fair_maker(
     pair_max: float = 0.96,
     max_unhedged_usd: float = 4.0,
     sigma_seed: deque[tuple[int, float]] | None = None,
+    min_sigma: float = 1.0,
 ) -> dict | None:
     """Реконструированный алгоритм mo-money (fair_maker) с честной задержкой latency_ms.
 
@@ -469,8 +495,8 @@ def sim_fair_maker(
         if mins_left <= 0:
             break
 
-        sigma_1s = _estimate_sigma_1s(btc_seconds)
-        p_up = fair_prob_up(btc, strike, sigma_1s, sec_left)
+        sigma_1s = _estimate_sigma_1s(btc_seconds, min_sigma=min_sigma)
+        p_up = fair_prob_up(btc, strike, sigma_1s, sec_left, min_sigma=min_sigma)
         p_fair = {"up": p_up, "down": 1.0 - p_up}
 
         s_up = momoney._shares(state, "up")
@@ -521,7 +547,7 @@ def sim_fair_maker(
                             })
                 else:
                     lim_px = momoney._cents(min(b_l, cap))
-                    plan = momoney.hedge_plan(cash, state, light, lim_px) if lim_px >= 0.01 else None
+                    plan = momoney.hedge_plan(cash, state, light, lim_px, is_limit=True) if lim_px >= 0.01 else None
                     active_h = [o for o in open_orders if o["role"] == "hedge" and o["side"] == light and o.get("cancel_at") is None]
                     if plan is not None:
                         keep = False
@@ -574,9 +600,12 @@ def sim_fair_maker(
                                     "arrive_at": ts + lat,
                                 })
                             continue
-                        # B) Мейкер-лимитка у min(bid, p_fair - margin).
+                        # B) Мейкер-лимитка у min(bid, p_fair - margin) (не меньше 5 шаров).
                         lim_px = momoney._cents(min(b_s, fair_lim))
                         if lim_px < 0.10 or lim_px > 0.90:
+                            continue
+                        lim_stake = momoney.entry_stake(BANK, min(cash, max_unhedged_usd - unhedged_cost), lim_px)
+                        if lim_stake is None:
                             continue
                         active_e = [o for o in open_orders if o["role"] == "entry" and o["side"] == s and o.get("cancel_at") is None]
                         keep = False
@@ -590,7 +619,7 @@ def sim_fair_maker(
                                 "id": next_oid,
                                 "side": s,
                                 "limit_px": lim_px,
-                                "shares": stake / lim_px,
+                                "shares": lim_stake / lim_px,
                                 "role": "entry",
                                 "placed_at": ts + lat,
                                 "cancel_at": None,
@@ -655,9 +684,11 @@ def load_signal_windows(db_file: Path, span_sec: int, max_windows: int | None = 
 
 
 def load_ws_windows(momoney_db: Path, poly_db: Path, frame: str, span_sec: int) -> list[tuple[int, str, list[dict], dict]]:
-    """Загружает субсекундные ws_ticks из momoney.sqlite, связывая исход, price_to_beat и final_price (read-only)."""
-    if not momoney_db.exists() or not poly_db.exists():
+    """Загружает субсекундные ws_ticks из momoney.sqlite (poly_db + ws_windows + фоллбек по финалу стакана)."""
+    if not momoney_db.exists():
         return []
+    now = time.time()
+    win_meta: dict[int, dict] = {}
     with _open_ro(momoney_db) as mconn:
         tables = {row[0] for row in mconn.execute("select name from sqlite_master where type = 'table'")}
         if "ws_ticks" not in tables:
@@ -667,9 +698,23 @@ def load_ws_windows(momoney_db: Path, poly_db: Path, frame: str, span_sec: int) 
             for r in mconn.execute(
                 "select distinct start_ts from ws_ticks where frame = ? order by start_ts", (frame,)
             ).fetchall()
+            if int(r["start_ts"]) + span_sec < now - 10.0
         ]
         if not starts:
             return []
+        if "ws_windows" in tables:
+            placeholders = ",".join("?" for _ in starts)
+            for r in mconn.execute(
+                f"""select start_ts, outcome, price_to_beat, final_price
+                    from ws_windows
+                    where frame = ? and start_ts in ({placeholders})""",
+                [frame, *starts],
+            ).fetchall():
+                win_meta[int(r["start_ts"])] = {
+                    "outcome": str(r["outcome"]) if r["outcome"] in ("up", "down") else None,
+                    "price_to_beat": r["price_to_beat"],
+                    "final_price": r["final_price"],
+                }
         tick_rows = mconn.execute(
             """select start_ts, ts, up_bid, up_ask, down_bid, down_ask, btc_mid
                from ws_ticks
@@ -677,26 +722,38 @@ def load_ws_windows(momoney_db: Path, poly_db: Path, frame: str, span_sec: int) 
                order by start_ts, ts""",
             (frame, starts[0], starts[-1]),
         ).fetchall()
+        coin = frame.split("-", 1)[0] if "-" in frame else "btc"
+        ref_frame = "1h" if coin == "btc" else f"{coin}-1h"
+        ref_spots: dict[int, float] = {}
+        for st in starts:
+            if st not in win_meta or win_meta[st].get("price_to_beat") is None:
+                row_s = mconn.execute(
+                    """select btc_mid from ws_ticks
+                       where frame = ? and ts between ? and ? and btc_mid is not null
+                       order by abs(ts - ?) limit 1""",
+                    (ref_frame, st - 3.0, st + 3.0, st),
+                ).fetchone()
+                if row_s is not None:
+                    ref_spots[st] = float(row_s["btc_mid"])
+    if poly_db.exists():
     with _open_ro(poly_db) as pconn:
         placeholders = ",".join("?" for _ in starts)
-        win_meta = {
-            int(r["start_ts"]): {
-                "outcome": str(r["outcome"]),
-                "price_to_beat": r["price_to_beat"],
-                "final_price": r["final_price"],
-            }
             for r in pconn.execute(
                 f"""select start_ts, outcome, price_to_beat, final_price
                     from windows
                     where start_ts in ({placeholders}) and outcome in ('up', 'down')""",
                 starts,
-            ).fetchall()
+            ).fetchall():
+                st = int(r["start_ts"])
+                prev = win_meta.get(st) or {}
+                win_meta[st] = {
+                    "outcome": str(r["outcome"]),
+                    "price_to_beat": r["price_to_beat"] if r["price_to_beat"] is not None else prev.get("price_to_beat"),
+                    "final_price": r["final_price"] if r["final_price"] is not None else prev.get("final_price"),
         }
     by_start: dict[int, list[dict]] = {}
     for r in tick_rows:
         st = int(r["start_ts"])
-        if st not in win_meta:
-            continue
         ts = float(r["ts"])
         if ts < st or ts > st + span_sec:
             continue
@@ -708,11 +765,311 @@ def load_ws_windows(momoney_db: Path, poly_db: Path, frame: str, span_sec: int) 
             "down_ask": r["down_ask"],
             "btc_mid": r["btc_mid"],
         })
-    return [
-        (st, win_meta[st]["outcome"], by_start[st], win_meta[st])
-        for st in starts
-        if st in by_start and len(by_start[st]) >= 2
-    ]
+    out: list[tuple[int, str, list[dict], dict]] = []
+    for st in starts:
+        ticks = by_start.get(st) or []
+        if len(ticks) < 10:
+            continue
+        meta = dict(win_meta.get(st) or {})
+        if meta.get("outcome") not in ("up", "down"):
+            # Только чистые завершённые окна (не обрезанные у старта/финала > 15 с).
+            if (ticks[0]["ts"] - st) > 15.0 or ((st + span_sec) - ticks[-1]["ts"]) > 15.0:
+                continue
+            oc = None
+            for t in reversed(ticks[-10:]):
+                ub, db = t.get("up_bid"), t.get("down_bid")
+                if ub is not None and float(ub) >= 0.90:
+                    oc = "up"
+                    break
+                if db is not None and float(db) >= 0.90:
+                    oc = "down"
+                    break
+            if oc is None:
+                continue
+            meta["outcome"] = oc
+        if st in ref_spots and meta.get("spot_at_start") is None:
+            meta["spot_at_start"] = ref_spots[st]
+        out.append((st, str(meta["outcome"]), ticks, meta))
+    return out
+
+
+def sim_fair_live(
+    ticks: list[dict],
+    start_ts: int,
+    span_sec: int,
+    outcome: str,
+    strike: float | None = None,
+    latency_ms: int = 60,
+    frame: str = "1h",
+    use_iv: bool = True,
+    allow_fok: bool = True,
+    allow_stop: bool = True,
+    pair_max_override: float | None = None,
+    fair_margin: float = momoney.FAIR_MARGIN,
+    fok_edge: float = momoney.FOK_SNIPE_EDGE,
+    sigma_seed: deque[tuple[int, float]] | None = None,
+    iv_tracker: momoney.ImpliedVolTracker | None = None,
+    min_sigma: float = 1.0,
+) -> dict | None:
+    """Точный симулятор боевой next_actions_fair с честной задержкой latency_ms, IV-калибровкой и стопом 30 с."""
+    if strike is None or strike <= 0:
+        return None
+    coin = frame.split("-", 1)[0] if "-" in frame else "btc"
+    state = momoney._empty_state()
+    cash = BANK
+    lat = max(0.0, float(latency_ms) / 1000.0)
+    btc_seconds: deque[tuple[int, float]] = deque(sigma_seed, maxlen=180) if sigma_seed is not None else deque(maxlen=180)
+    open_orders: list[dict] = []
+    pending_fok: list[dict] = []
+    next_oid = 1
+    stop_since: float | None = None
+
+    for t in ticks:
+        ts = float(t["ts"])
+        sec_left = (start_ts + span_sec) - ts
+        mins_left = sec_left / 60.0
+        ub, ua = momoney._price(t.get("up_bid")), momoney._price(t.get("up_ask"))
+        db, da = momoney._price(t.get("down_bid")), momoney._price(t.get("down_ask"))
+        btc_mid = t.get("btc_mid")
+        if None in (ub, ua, db, da) or btc_mid is None:
+            continue
+        btc = float(btc_mid)
+        sec = int(ts)
+        if btc_seconds and btc_seconds[-1][0] == sec:
+            btc_seconds[-1] = (sec, btc)
+        else:
+            btc_seconds.append((sec, btc))
+        quotes = {"up_bid": ub, "up_ask": ua, "down_bid": db, "down_ask": da}
+        by_side = {"up": (ub, ua), "down": (db, da)}
+
+        # 1. Исполнение долетевших FOK-заявок по актуальному ask(ts).
+        still_fok = []
+        for req in pending_fok:
+            if ts + 1e-9 < req["arrive_at"]:
+                still_fok.append(req)
+                continue
+            _, a_cur = by_side[req["side"]]
+            if a_cur <= req["limit_px"] + 1e-9 and req["stake"] <= cash + 1e-9:
+                if req["role"] == "hedge":
+                    age = max(0.0, ts - float(state.get("first_add_ts") or ts))
+                    pm = float(pair_max_override) if pair_max_override is not None else momoney.effective_pair_max(frame, age)
+                    plan = momoney.hedge_plan(cash, state, req["side"], a_cur, pair_max=pm, is_limit=False)
+                    if plan is not None:
+                        _buy(state, req["side"], a_cur, plan["stake"], "hedge")
+                        cash -= plan["stake"]
+                elif momoney._invested(state) <= 1e-9:
+                    _buy(state, req["side"], a_cur, req["stake"], "main")
+                    state["first_add_ts"] = ts
+                    cash -= req["stake"]
+        pending_fok = still_fok
+
+        # 2. Обработка открытых лимиток (отмена вступает в силу в cancel_at).
+        still_open = []
+        for order in open_orders:
+            cancel_at = order.get("cancel_at")
+            if cancel_at is not None and ts >= cancel_at - 1e-9:
+                continue
+            if ts <= order["placed_at"] + 1e-9:
+                still_open.append(order)
+                continue
+            b_cur, a_cur = by_side[order["side"]]
+            if momoney.order_filled(order, b_cur, a_cur, ts):
+                fill_px = float(order["limit_px"])
+                if order["role"] == "entry" and momoney._invested(state) > 1e-9:
+                    other_s = momoney._other(order["side"])
+                    other_sh = momoney._shares(state, other_s)
+                    if momoney._shares(state, order["side"]) > 1e-9 or other_sh <= 1e-9:
+                        continue
+                    avg_other = float(state["stake_by_side"].get(other_s, 0.0)) / other_sh
+                    if avg_other + fill_px > momoney.PAIR_MAX + 1e-9:
+                        continue
+                stake = round(float(order["shares"]) * fill_px, 2)
+                if stake < momoney.MIN_STAKE - 1e-9:
+                    stake = momoney.MIN_STAKE
+                if stake <= cash + 1e-9:
+                    pos_role = "main" if (order["role"] == "entry" and momoney._invested(state) <= 1e-9) else "hedge"
+                    _buy(state, order["side"], fill_px, stake, pos_role)
+                    if pos_role == "main" and state.get("first_add_ts") is None:
+                        state["first_add_ts"] = ts
+                    cash -= stake
+            else:
+                still_open.append(order)
+        open_orders = still_open
+
+        if momoney.window_lock(state) > 1e-9 or mins_left <= 0:
+            break
+
+        # 3. Расчёт p_fair (строго каузально, обновление IV ПОСЛЕ оценки тика).
+        raw_sig = _estimate_sigma_1s(btc_seconds, min_sigma=min_sigma)
+        if use_iv and iv_tracker is not None:
+            sig = iv_tracker.sigma_for(coin, raw_sig, btc)
+            p_up = momoney.fair_prob_up(btc, strike, sig, sec_left, min_sigma=max(1e-6, btc * 5e-6))
+            iv_tracker.observe(coin, ts, btc, strike, 0.5 * (ub + ua), sec_left)
+        else:
+            p_up = momoney.fair_prob_up(btc, strike, raw_sig, sec_left, min_sigma=min_sigma)
+
+        d3 = _btc_d3s(btc_seconds)
+        toxic = feeds.toxic_side(d3, raw_sig, min_sigma=min_sigma)
+        active_orders = [o for o in open_orders if o.get("cancel_at") is None]
+        actions = momoney.next_actions_fair(
+            mins_left,
+            quotes,
+            cash,
+            BANK,
+            state,
+            active_orders,
+            p_up,
+            toxic=toxic,
+            span=span_sec / 60.0,
+            frame=frame,
+            now=ts,
+            fair_margin=fair_margin,
+            fok_edge=fok_edge,
+            allow_fok=allow_fok,
+            allow_stop=allow_stop,
+            pair_max_override=pair_max_override,
+        )
+
+        # Подтверждение глубокого стоп-выхода >= STOP_CONFIRM_SEC непрерывно.
+        if actions["stop_sell"] is not None:
+            stop_since = ts if stop_since is None else stop_since
+            if (ts - stop_since) < momoney.STOP_CONFIRM_SEC - 1e-9:
+                actions["stop_sell"] = None
+                actions["cancel"] = [(oid, r) for oid, r in actions["cancel"] if r != "стоп-продажа односторонней ноги"]
+            else:
+                ss = actions["stop_sell"]
+                cost = momoney._invested(state)
+                pnl = momoney._shares(state, ss["side"]) * float(ss["price"]) - cost
+                return {"cost": cost, "pnl": pnl, "ret": pnl / cost, "paired": False, "pair_pnl": 0.0, "dir_pnl": pnl}
+        else:
+            stop_since = None
+
+        cancel_ids = {oid for oid, _ in actions["cancel"]}
+        for o in open_orders:
+            if o["id"] in cancel_ids and o.get("cancel_at") is None:
+                o["cancel_at"] = ts + lat
+
+        if actions["snipe"] is not None and not any(r["role"] == "entry" for r in pending_fok):
+            sn = actions["snipe"]
+            if lat <= 1e-9 and sn["stake"] <= cash + 1e-9:
+                _buy(state, sn["side"], sn["ask"], sn["stake"], "main")
+                state["first_add_ts"] = ts
+                cash -= sn["stake"]
+            else:
+                pending_fok.append({
+                    "side": sn["side"],
+                    "limit_px": sn["limit_px"],
+                    "stake": sn["stake"],
+                    "role": "entry",
+                    "arrive_at": ts + lat,
+                })
+
+        if actions["take"] is not None and not any(r["role"] == "hedge" for r in pending_fok):
+            leg = actions["take"]
+            if lat <= 1e-9 and leg["stake"] <= cash + 1e-9:
+                _buy(state, leg["side"], leg["price"], leg["stake"], "hedge")
+                cash -= leg["stake"]
+                if momoney.window_lock(state) > 1e-9:
+                    break
+            else:
+                pending_fok.append({
+                    "side": leg["side"],
+                    "limit_px": leg["price"],
+                    "stake": leg["stake"],
+                    "role": "hedge",
+                    "arrive_at": ts + lat,
+                })
+
+        for p in actions.get("places") or []:
+            open_orders.append({
+                "id": next_oid,
+                "side": p["side"],
+                "limit_px": p["limit_px"],
+                "shares": p["shares"],
+                "role": p["role"],
+                "placed_at": ts + lat,
+                "cancel_at": None,
+            })
+            next_oid += 1
+
+    return _window_result(state, outcome)
+
+
+def evaluate_ws_fair_live(
+    ws_windows: list[tuple[int, str, list[dict], dict]],
+    span_sec: int,
+    latency_ms: int = 60,
+    frame: str = "1h",
+    use_iv: bool = True,
+    allow_fok: bool = True,
+    allow_stop: bool = True,
+    pair_max_override: float | None = None,
+) -> dict:
+    """Хронологическая оценка боевой fair_maker (2/3 подбор / 1/3 проверка, каузальные σ и IV)."""
+    coin = frame.split("-", 1)[0] if "-" in frame else "btc"
+    min_sig = feeds.MIN_SIGMA_BY_COIN.get(coin, 1.0)
+    total = len(ws_windows)
+    cut = (2 * total) // 3
+    sigma_seed: deque[tuple[int, float]] = deque(maxlen=180)
+    iv_tracker = momoney.ImpliedVolTracker()
+    train_res: list[dict] = []
+    test_res: list[dict] = []
+
+    for idx, (st, out, ticks, meta) in enumerate(ws_windows):
+        ptb = meta.get("price_to_beat")
+        if ptb is not None and float(ptb) > 0:
+            strike = float(ptb)
+        elif meta.get("spot_at_start") is not None:
+            strike = float(meta["spot_at_start"])
+        else:
+            strike = next(
+                (float(t["btc_mid"]) for t in ticks if t.get("btc_mid") is not None and (float(t["ts"]) - st) <= 5.0),
+                None,
+            )
+        res = sim_fair_live(
+            ticks,
+            st,
+            span_sec,
+            out,
+            strike=strike,
+            latency_ms=latency_ms,
+            frame=frame,
+            use_iv=use_iv,
+            allow_fok=allow_fok,
+            allow_stop=allow_stop,
+            pair_max_override=pair_max_override,
+            sigma_seed=sigma_seed,
+            iv_tracker=iv_tracker,
+            min_sigma=min_sig,
+        )
+        if res is not None:
+            if idx < cut:
+                train_res.append(res)
+            else:
+                test_res.append(res)
+        for t in ticks:
+            if t.get("btc_mid") is None:
+                continue
+            sec = int(float(t["ts"]))
+            val = float(t["btc_mid"])
+            if sigma_seed and sigma_seed[-1][0] == sec:
+                sigma_seed[-1] = (sec, val)
+            else:
+                sigma_seed.append((sec, val))
+
+    tr = _aggregate(train_res)
+    te = _aggregate(test_res)
+    train_ok = tr["n"] >= MIN_WINDOWS_CONFIRM and (tr["roi_lo"] is not None and tr["roi_lo"] > 0)
+    test_ok = te["n"] >= MIN_WINDOWS_CONFIRM and (te["roi_lo"] is not None and te["roi_lo"] > 0)
+    return {
+        "total_windows": total,
+        "train_windows": cut,
+        "test_windows": total - cut,
+        "train": tr,
+        "test": te,
+        "confirmed": bool(train_ok and test_ok),
+        "test_only_positive": bool((not train_ok) and test_ok),
+    }
 
 
 def evaluate_ws_fair_maker(
@@ -720,8 +1077,11 @@ def evaluate_ws_fair_maker(
     span_sec: int,
     latency_ms: int = 200,
     margin: float = 0.03,
+    frame: str = "15m",
 ) -> dict:
     """Хронологическая оценка fair_maker (2/3 подбор, 1/3 проверка) со строго каузальным базисом и sigma_1s."""
+    coin = frame.split("-", 1)[0] if "-" in frame else "btc"
+    min_sig = feeds.MIN_SIGMA_BY_COIN.get(coin, 1.0)
     total = len(ws_windows)
     cut = (2 * total) // 3
     prior_bases: deque[float] = deque(maxlen=20)
@@ -751,6 +1111,7 @@ def evaluate_ws_fair_maker(
             latency_ms=latency_ms,
             margin=margin,
             sigma_seed=sigma_seed,
+            min_sigma=min_sig,
         )
         if res is not None:
             if idx < cut:
@@ -851,11 +1212,11 @@ def _self_check() -> None:
     windows = []
     for i in range(60):
         st = 1_700_000_000 + i * 300
-        # Искусственное окно: сбалансированный вход 0.50/0.49 (берём сильную down@0.50 = ровно 4 ш.), пробой bid до 0.49, затем хедж up@0.44 (1.76$ = ровно 4 ш.).
+        # Искусственное окно: сбалансированный вход 0.50/0.49 (берём сильную down@0.50 = ровно 5 ш. за 2.50$), пробой bid до 0.49, затем хедж up@0.40 (2.00$ = ровно 5 ш., пара 0.90!).
         ticks = [
             {"ts": st + 5.0, "up_bid": 0.49, "up_ask": 0.50, "down_bid": 0.50, "down_ask": 0.51, "btc_mid": 95000.0},
             {"ts": st + 8.0, "up_bid": 0.50, "up_ask": 0.51, "down_bid": 0.49, "down_ask": 0.50, "btc_mid": 94999.0},
-            {"ts": st + 20.0, "up_bid": 0.43, "up_ask": 0.44, "down_bid": 0.55, "down_ask": 0.56, "btc_mid": 95002.0},
+            {"ts": st + 20.0, "up_bid": 0.39, "up_ask": 0.40, "down_bid": 0.59, "down_ask": 0.60, "btc_mid": 95002.0},
         ]
         windows.append((st, "up" if i % 2 == 0 else "down", ticks))
     ev = evaluate_split(windows, 300, sim_maker_v2, use_btc_guard=False)
@@ -895,11 +1256,19 @@ def _self_check() -> None:
     assert c_vps is not None and c_vps["pnl"] < 0
     assert (c_coloc is None) or (c_coloc["pnl"] > c_vps["pnl"])
 
+    # 3) Проверка sim_fair_live (боевая next_actions_fair): FOK-снайп на 0ms vs промах на 300ms + MERGE.
+    fl_coloc = sim_fair_live(snipe_ticks, st, 300, "up", strike=50000.0, latency_ms=0, frame="1h", use_iv=False)
+    fl_vps = sim_fair_live(snipe_ticks, st, 300, "up", strike=50000.0, latency_ms=300, frame="1h", use_iv=False)
+    assert fl_coloc is not None and fl_coloc["pnl"] > 0
+    assert fl_vps is None
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Бэктестер momoney (2/3 подбор, 1/3 проверка, read-only)")
     parser.add_argument("--data-dir", type=Path, default=None, help="Папка с polyhistory.sqlite, polyhistory-15m.sqlite, momoney.sqlite")
     parser.add_argument("--max-windows", type=int, default=1500, help="Сколько последних закрытых окон читать (по умолчанию 1500)")
+    parser.add_argument("--ws-only", action="store_true", help="Прогонять только субсекундные ws_ticks (быстро по всем 17 рынкам)")
+    parser.add_argument("--frames", type=str, default="", help="Фильтр фреймов через запятую (например: 15m,1h,eth-15m,sol-15m,xrp-15m)")
     parser.add_argument("--self-check", action="store_true", help="Прогнать внутреннюю самопроверку и выйти")
     args = parser.parse_args()
 
@@ -915,40 +1284,41 @@ def main() -> None:
     else:
         data_dir = Path(__file__).resolve().parent.parent / "data"
 
-    db_5m = data_dir / "polyhistory.sqlite"
-    db_15m = data_dir / "polyhistory-15m.sqlite"
-    db_1h = data_dir / "polyhistory-1h.sqlite"
-    db_4h = data_dir / "polyhistory-4h.sqlite"
-    db_1d = data_dir / "polyhistory-1d.sqlite"
-    db_eth_15m = data_dir / "assets" / "eth" / "15m.sqlite"
     db_mo = data_dir / "momoney.sqlite"
+    targets: list[tuple[str, int, Path]] = [
+        ("5m", 300, data_dir / "polyhistory.sqlite"),
+        ("15m", 900, data_dir / "polyhistory-15m.sqlite"),
+        ("1h", 3600, data_dir / "polyhistory-1h.sqlite"),
+        ("4h", 14400, data_dir / "polyhistory-4h.sqlite"),
+        ("1d", 86400, data_dir / "polyhistory-1d.sqlite"),
+    ]
+    for coin in ("eth", "sol", "xrp"):
+        for tf_key, span_sec in (("15m", 900), ("1h", 3600), ("4h", 14400), ("1d", 86400)):
+            targets.append((f"{coin}-{tf_key}", span_sec, data_dir / "assets" / coin / f"{tf_key}.sqlite"))
+    if args.frames.strip():
+        wanted = {item.strip() for item in args.frames.split(",") if item.strip()}
+        targets = [t for t in targets if t[0] in wanted]
 
     print(f"=== Бэктестер momoney (read-only, каталог: {data_dir}) ===")
     print("Правило подтверждения: подбор (2/3) roi_lo > 0 И проверка (1/3) n >= 30, roi_lo > 0 (на ws_ticks).")
 
     any_data = False
-    for frame, span_sec, poly_db in (
-        ("5m", 300, db_5m),
-        ("15m", 900, db_15m),
-        ("1h", 3600, db_1h),
-        ("4h", 14400, db_4h),
-        ("1d", 86400, db_1d),
-        ("eth-15m", 900, db_eth_15m),
-    ):
+    for frame, span_sec, poly_db in targets:
         print(f"\n--- Режим {frame} ({poly_db.name}) ---")
-        windows = load_signal_windows(poly_db, span_sec, args.max_windows)
-        if not windows:
-            print(f"  База {poly_db} не найдена или нет закрытых окон с signal_ticks.")
-        else:
-            any_data = True
-            print(f"  Загружено закрытых окон signal_ticks (~3с, без Binance 1s): {len(windows)}")
-            for name, fn, kw in (
-                ("legacy_taker_040_055 (старый тейкер, PAIR_MAX=0.90)", sim_legacy_taker, {}),
-                ("taker_balanced_042_058 (тейкер 0.42-0.58, PAIR_MAX=0.96)", sim_taker_balanced, {}),
-                ("maker_v2 (мейкер без спот-фильтра на ~3с тиках)", sim_maker_v2, {"use_btc_guard": False, "frame": frame}),
-            ):
-                ev = evaluate_split(windows, span_sec, fn, **kw)
-                _print_row(name, ev, is_ws=False)
+        if not args.ws_only:
+            windows = load_signal_windows(poly_db, span_sec, args.max_windows)
+            if not windows:
+                print(f"  База {poly_db} не найдена или нет закрытых окон с signal_ticks.")
+            else:
+                any_data = True
+                print(f"  Загружено закрытых окон signal_ticks (~3с, без спот-фильтра 1s): {len(windows)}")
+                for name, fn, kw in (
+                    ("legacy_taker_040_055 (старый тейкер, PAIR_MAX=0.90)", sim_legacy_taker, {}),
+                    ("taker_balanced_042_058 (тейкер 0.42-0.58, PAIR_MAX=0.96)", sim_taker_balanced, {}),
+                    ("maker_v2 (мейкер без спот-фильтра на ~3с тиках)", sim_maker_v2, {"use_btc_guard": False, "frame": frame}),
+                ):
+                    ev = evaluate_split(windows, span_sec, fn, **kw)
+                    _print_row(name, ev, is_ws=False)
 
         ws_windows = load_ws_windows(db_mo, poly_db, frame, span_sec)
         if ws_windows:
@@ -963,8 +1333,16 @@ def main() -> None:
                 (150, "быстрый VPS 150 мс"),
                 (300, "консервативный VPS 300 мс"),
             ):
-                ev_fm = evaluate_ws_fair_maker(ws_windows, span_sec, latency_ms=lat_ms)
-                _print_row(f"fair_maker (p_fair + MERGE, {tag})", ev_fm, is_ws=True)
+                ev_fm = evaluate_ws_fair_maker(ws_windows, span_sec, latency_ms=lat_ms, frame=frame)
+                _print_row(f"fair_maker (симулятор, {tag})", ev_fm, is_ws=True)
+            for tag, kw in (
+                ("fair_live (IV + FOK + каскад + стоп 0.12, 60 мс)", dict(latency_ms=60, use_iv=True, allow_fok=True, allow_stop=True)),
+                ("fair_live (IV + FOK + каскад, БЕЗ стопа, 60 мс)", dict(latency_ms=60, use_iv=True, allow_fok=True, allow_stop=False)),
+                ("fair_live (IV + БЕЗ FOK + каскад + стоп, 60 мс)", dict(latency_ms=60, use_iv=True, allow_fok=False, allow_stop=True)),
+                ("fair_live (σ₁с + FOK + каскад + стоп, 60 мс)", dict(latency_ms=60, use_iv=False, allow_fok=True, allow_stop=True)),
+            ):
+                ev_fl = evaluate_ws_fair_live(ws_windows, span_sec, frame=frame, **kw)
+                _print_row(tag, ev_fl, is_ws=True)
         else:
             print(
                 f"  ws_ticks ({frame}): пока 0 закрытых окон. "

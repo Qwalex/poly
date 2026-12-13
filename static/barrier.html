@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Крипто-барьерные опционы Deribit IV (100 $)</title>
+  <title>Крипто-барьерные опционы Deribit IV (75 $)</title>
   <link rel="stylesheet" href="/static/style.css?v=19">
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/perf.js?v=1"></script>
   <style>
     .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 16px 0; }
     .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
@@ -35,21 +36,23 @@
 <body>
 <header>
   <div class="header-main">
-    <h1>Барьерные опционы Deribit IV (100 $)</h1>
+    <h1>Барьерные опционы Deribit IV (75 $)</h1>
     <a class="overview-link" href="/">к рынкам</a>
     <a class="overview-link" href="/overview">сводка</a>
     <a class="overview-link" href="/copy">копирование</a>
+    <a class="overview-link" href="/live">реал</a>
     <a class="overview-link" href="/momoney">окна</a>
+    <a class="overview-link" href="/pfair">p_fair+</a>
     <a class="overview-link" href="/pinnacle">pinnacle</a>
     <a class="overview-link" href="/weather">погода</a>
   </div>
-  <div class="muted small">Изолированный демо-счёт 100 $ (barrier.sqlite). Поверхность implied volatility Deribit (BTC/ETH) &rarr; аналитическая вероятность касания One-Touch Barrier на 1d/7d/1m страйках (без 5m/15m HFT). Коридор 0,12–0,82, консервативные мейкер-лимитки (запас 5 ¢, исполнение ask &le; L или bid &lt; L), жёсткий лимит направленной дельты 12 % equity на актив. Живые ордера выключены.</div>
+  <div class="muted small">Изолированный демо-счёт 75 $ (barrier.sqlite). Поверхность ATM implied volatility Deribit (BTC/ETH, поправка VRP ×0,85, без OTM-улыбки) &rarr; аналитическая вероятность касания One-Touch Barrier. Торгуются 7d/1m страйки (1d — только сбор данных; 5m/15m HFT исключены). Коридор 0,12–0,82, двусторонние консервативные мейкер-лимитки Yes/No (запас 5 ¢, исполнение ask &le; L или bid &lt; L), жёсткий лимит направленной дельты 12 % equity на актив. Живые ордера выключены.</div>
 </header>
 <main>
   <div class="feed-bar" id="status-bar"></div>
 
   <article class="card">
-    <div class="card-head"><h2>Бумажный баланс (старт 100 $)</h2><span class="muted small" id="equity-now"></span></div>
+    <div class="card-head"><h2>Бумажный баланс (старт 75 $)</h2><span class="muted small" id="equity-now"></span></div>
     <div class="tv-toolbar">
       <div class="tv-group" id="tv-ranges">
         <button class="tv-btn" data-range="6h">6ч</button>
@@ -63,6 +66,7 @@
   </article>
 
   <section class="copy-stats" id="paper-stats"></section>
+  <section class="copy-stats" id="perf-stats"></section>
 
   <article class="card">
     <div class="card-head"><h2>Виртуальные мейкер-лимитки</h2><span class="muted small" id="orders-meta"></span></div>
@@ -130,7 +134,7 @@ function initTv() {
     rightPriceScale: { borderColor: "#263042" },
   });
   tv.series = tv.chart.addBaselineSeries({
-    baseValue: { type: "price", price: 100 },
+    baseValue: { type: "price", price: 500 },
     topLineColor: "#26a69a", topFillColor1: "rgba(38,166,154,0.28)", topFillColor2: "rgba(38,166,154,0.02)",
     bottomLineColor: "#ef5350", bottomFillColor1: "rgba(239,83,80,0.02)", bottomFillColor2: "rgba(239,83,80,0.28)",
     lineWidth: 2,
@@ -161,7 +165,7 @@ function updateTv(raw, equity) {
     tv.series.setData(tv.points);
     if (!tv.fittedOnce) { tv.chart.timeScale().fitContent(); tv.fittedOnce = true; }
   }
-  document.getElementById("tv-hud").innerHTML = `<strong>${money(equity)}</strong><span>${signed(Number(equity || 100) - 100)}</span>`;
+  document.getElementById("tv-hud").innerHTML = `<strong>${money(equity)}</strong><span>${signed(Number(equity || 500) - 500)}</span>`;
 }
 
 function table(columns, rows, empty = "Пока пусто.") {
@@ -187,12 +191,13 @@ async function paint() {
   const stats = [
     ["Свободно", money(p.cash)],
     ["Оценка счёта", money(p.equity)],
-    ["Итоговый PnL", signed(Number(p.equity || 100) - 100)],
+    ["Итоговый PnL", signed(Number(p.equity || 75) - Number(p.start || 75))],
     ["Закрыто / открыто", `${signed(p.closedPnl)} / ${signed(p.openPnl)}`],
     ["Лимитки / открыто", `${(data.orders || []).length} / ${(p.open || []).length}`],
     ["Победы / поражения", `${p.wins || 0} / ${p.losses || 0}`],
   ];
   document.getElementById("paper-stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
+  if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", p.perf);
 
   document.getElementById("orders-meta").textContent = `активно ${(data.orders || []).length}`;
   document.getElementById("orders").innerHTML = table([

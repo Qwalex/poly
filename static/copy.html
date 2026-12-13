@@ -6,6 +6,7 @@
   <title>Бумажное копирование (корзина 4 лидеров)</title>
   <link rel="stylesheet" href="/static/style.css?v=19">
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/perf.js?v=1"></script>
   <style>
     .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 16px 0; }
     .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
@@ -33,18 +34,20 @@
     <h1>Бумажное копирование</h1>
     <a class="overview-link" href="/">к рынкам</a>
     <a class="overview-link" href="/overview">сводка</a>
+    <a class="overview-link" href="/live">реал</a>
     <a class="overview-link" href="/momoney">окна</a>
+    <a class="overview-link" href="/pfair">p_fair+</a>
     <a class="overview-link" href="/pinnacle">pinnacle</a>
     <a class="overview-link" href="/weather">погода</a>
     <a class="overview-link" href="/barrier">барьеры</a>
   </div>
-  <div class="muted small">Единый бумажный счёт 100 $ по корзине из 4 OOS-проверенных лидеров. Реалистичное исполнение: BUY строго по живому CLOB ask, SELL по живому CLOB bid; пропуск при слиппедже &gt; 3 ¢, покупках вне 0,03–0,90 или 5m/15m HFT. Лимит 10 % на токен, 30 % на лидера, мин. ставка 1 $. Живые ордера выключены.</div>
+  <div class="muted small">Бумажное копирование OOS-проверенных лидеров: у каждого лидера свой независимый бюджет (50 $ для точечных, 100 $ для широкопортфельных), чтобы честно сравнить их 1-в-1 перед выходом в прод. BUY строго по живому CLOB ask, SELL по живому CLOB bid (с учётом комиссий CLOB V2); пропуск при слиппедже &gt; 3 ¢, покупках вне 0,03–0,90 или 5m/15m HFT. Лимит 15 % бюджета лидера на токен, 20 % на событие, мин. ставка 1 $. Живые ордера выключены.</div>
 </header>
 <main>
   <div class="leader-bar" id="leader"></div>
 
   <article class="card">
-    <div class="card-head"><h2>Баланс корзины (старт 100 $)</h2><span class="muted small" id="equity-now"></span></div>
+    <div class="card-head"><h2>Суммарный баланс всех лидеров <span class="muted small" id="start-label"></span></h2><span class="muted small" id="equity-now"></span></div>
     <div class="tv-toolbar">
       <div class="tv-group" id="tv-ranges">
         <button class="tv-btn" data-range="6h">6ч</button>
@@ -63,9 +66,10 @@
   </article>
 
   <section class="copy-stats" id="stats"></section>
+  <section class="copy-stats" id="perf-stats"></section>
 
   <article class="card">
-    <div class="card-head"><h2>Разбивка по лидерам корзины</h2><span class="muted small" id="slip-note"></span></div>
+    <div class="card-head"><h2>Независимые счета по каждому лидеру</h2><span class="muted small" id="slip-note"></span></div>
     <div id="leaders-table"></div>
   </article>
 
@@ -121,7 +125,7 @@ function initTvChart() {
     rightPriceScale: { borderColor: "#263042" },
   });
   tv.series = tv.chart.addBaselineSeries({
-    baseValue: { type: "price", price: 100 },
+    baseValue: { type: "price", price: 500 },
     topLineColor: "#26a69a",
     topFillColor1: "rgba(38,166,154,0.28)",
     topFillColor2: "rgba(38,166,154,0.02)",
@@ -158,7 +162,7 @@ function updateTvChart(rawPoints, equity) {
       tv.fittedOnce = true;
     }
   }
-  const diff = Number(equity || 100) - 100;
+  const diff = Number(equity || 500) - 500;
   document.getElementById("tv-hud").innerHTML = `<strong>${money(equity)}</strong><span>${signed(diff)}</span>`;
 }
 
@@ -182,29 +186,39 @@ async function paint() {
     return `<a class="badge" href="${url}" target="_blank" rel="noreferrer"><strong>${l.userName}</strong> (${l.slot || "slot"}) · ${signed(l.totalPnl)}</a>`;
   }).join("");
 
-  const totalPnl = Number(data.equity || 100) - Number(data.start || 100);
+  const startCash = Number(data.start || 100);
+  const equity = Number(data.equity || startCash);
+  const cash = Number(data.cash ?? startCash);
+  const totalPnl = equity - startCash;
+  const openStakeTotal = (data.open || []).reduce((acc, r) => acc + Number(r.stake || 0), 0);
+  const cnt100 = leaders.filter((l) => Number(l.budget || 0) >= 99).length;
+  const cnt50 = leaders.length - cnt100;
+  const startLabel = document.getElementById("start-label");
+  if (startLabel) startLabel.textContent = `(старт ${money(startCash)}: ${cnt100}×100$ + ${cnt50}×50$)`;
   const stats = [
-    ["Свободно", money(data.cash)],
-    ["Оценка счёта", money(data.equity)],
+    ["Сумма счетов (все)", money(equity)],
+    ["Свободно / в сделках", `${money(cash)} / ${money(openStakeTotal)}`],
+    ["Лидеров (бюджеты)", `${leaders.length} (${cnt100}×100$ · ${cnt50}×50$)`],
     ["Итоговый PnL", signed(totalPnl)],
-    ["Открыто позиций", String((data.open || []).length)],
-    ["Наших входов", String(data.openedCount || 0)],
+    ["Открыто / входов", `${(data.open || []).length} / ${data.openedCount || 0}`],
     ["Ср. слиппедж", data.avgSlippageCents == null ? "—" : `${data.avgSlippageCents >= 0 ? "+" : ""}${data.avgSlippageCents} ¢`],
   ];
   document.getElementById("stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
-  document.getElementById("equity-now").textContent = money(data.equity);
-  updateTvChart(data.curve || [], data.equity);
+  if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", data.perf);
+  document.getElementById("equity-now").textContent = money(equity);
+  updateTvChart(data.curve || [], equity);
 
-  document.getElementById("slip-note").textContent = `лимит на токен ${Math.round((data.maxPosShare || 0.1) * 100)}% · на лидера ${Math.round((data.maxLeaderShare || 0.3) * 100)}% · макс. слиппедж ${Math.round((data.maxSlippage || 0.03) * 100)}¢`;
+  document.getElementById("slip-note").textContent = `У каждого лидера свой независимый бюджет ($50 или $100) · ROI/APR/APY и прогноз считаются ровно от его бюджета · макс. токен ${Math.round((data.maxPosShare || 0.15) * 100)}%, событие 20%, слиппедж ≤ ${Math.round((data.maxSlippage || 0.03) * 100)}¢`;
   document.getElementById("leaders-table").innerHTML = table([
     { label: "Лидер", cell: (r) => `<a href="https://polymarket.com/profile/${r.wallet}" target="_blank" rel="noreferrer"><strong>${r.userName}</strong></a> <span class="muted small">${r.slot || ""}</span>` },
-    { label: "Сигналы", num: true, cell: (r) => String(r.signals) },
-    { label: "Открыто", num: true, cell: (r) => `${r.openCount} (${money(r.openStake)})` },
+    { label: "Бюджет", num: true, cell: (r) => `<strong>${money(r.budget || r.alloc)}</strong>` },
+    { label: "Баланс (своб. / занято)", num: true, cell: (r) => `${money(r.equity)}<div class="muted small">${money(r.cash)} / ${money(r.openStake)} (${r.openCount})</div>` },
     { label: "Закрыто (W)", num: true, cell: (r) => `${r.closedCount} (${r.wins})` },
     { label: "Ср. слиппедж", num: true, cell: (r) => r.avgSlipCents == null ? "—" : `${r.avgSlipCents >= 0 ? "+" : ""}${r.avgSlipCents} ¢` },
     { label: "Открытый PnL", num: true, cell: (r) => signed(r.openPnl) },
     { label: "Закрытый PnL", num: true, cell: (r) => signed(r.closedPnl) },
     { label: "Итого PnL", num: true, cell: (r) => `<strong>${signed(r.totalPnl)}</strong>` },
+    ...(window.PerfUI ? PerfUI.leaderPerfCols() : []),
   ], leaders);
 
   const counts = data.counts || {};

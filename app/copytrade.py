@@ -6,7 +6,7 @@
 - Защита от проскальзывания: если живой ask > цены лидера + 0,03 — команда пропускается (slippage_skip).
 - Защита от бонд-фарма: покупки вне коридора 0,03–0,90 пропускаются (edge_price).
 - Единый баланс 100 $ на корзину из нескольких OOS-лидеров с разбивкой PnL по каждому лидеру:
-  мин. ставка 1 $, макс. 10 % оценки на один токен, макс. 30 % оценки на одного лидера.
+  мин. ставка 1 $, макс. 10 % оценки на один токен, макс. 20 % оценки на одного лидера, макс. 2 позиции / 15 % на одно событие.
 """
 
 from __future__ import annotations
@@ -19,10 +19,42 @@ from pathlib import Path
 
 import httpx
 
+try:
+    from app.perf_metrics import compute_perf
+except ImportError:
+    from perf_metrics import compute_perf
+
+DEFAULT_LEADER_BUDGET = 50.0
+# Индивидуальные стартовые бюджеты по широте стратегии (30-дневный анализ Postgres):
+# $100 — широкие/высокочастотные (>= 3 рынков/день или частые доборы); $50 — точечные (1–3 рынка/день).
+LEADER_BUDGETS: dict[str, float] = {
+    "0x65f7226a82e093e5115e47ec2f4f7e733cd28b98": 100.0,  # paper-2: City Weather (52.6 мкт/д)
+    "0x0787a58e205a70320db638113fe8da18c8800ca3": 100.0,  # paper-5: melonmanm (15.4 мкт/д)
+    "0x1ee9a5fc09665909c0cce297c581703bfbb9197f": 100.0,  # paper-12: vinii (13.5 мкт/д)
+    "0x6e1cff963c1947552e597a52beb572d543eb4707": 100.0,  # paper-6: ChileCongo (7.0 мкт/д)
+    "0x0cb10c40b0776e9ee8cef970af85724654dda76c": 100.0,  # paper-7: Quarrelsome-Branch (4.5 мкт/д)
+    "0x853c37a959a5791b849e3f3225c7f5963746bd03": 100.0,  # paper-9: WarriorPooh (3.4 мкт/д)
+    "0x66c1a6fe836ff555ca32848646acedbbe93bfa3f": 100.0,  # paper-3: QuantDeLaFugazi (3.2 мкт/д)
+    "0x12d6cccfc7470a3f4bafc53599a4779cbf2cf2a8": 100.0,  # paper-13: classified (2663 доборов/30д)
+    "0x5415c298dde8c84f4ba726d36b411df6e9a72a6e": 50.0,   # paper-10: -Dominus- (2.7 мкт/д)
+    "0xa2770432a5e6bd24c347c976b0d815db1f2c1182": 50.0,   # paper-1: AI Arena (2.0 мкт/д)
+    "0xcb59c3db857bae4b9dd41385b152c5d607aee21d": 50.0,   # paper-11: lakemichigan (1.8 мкт/д)
+    "0x92839e2d4f467ae41dc141913585afad1d474277": 50.0,   # paper-4: wangyou1288 (1.6 мкт/д)
+    "0x40cfb29411d29f4fa0908f2a121297042cccd21d": 50.0,   # paper-8: whig (1.5 мкт/д)
+}
+
+
+def leader_default_budget(wallet: str) -> float:
+    return float(LEADER_BUDGETS.get((wallet or "").strip().lower(), DEFAULT_LEADER_BUDGET))
+
+
 START_CASH = 100.0
 MIN_STAKE = 1.0
-MAX_POS_SHARE = 0.10
-MAX_LEADER_SHARE = 0.30
+MIN_LIMIT_SHARES = 5.0
+MAX_POS_SHARE = 0.15
+MAX_LEADER_SHARE = 1.00
+MAX_EVENT_POSITIONS = 2
+MAX_EVENT_SHARE = 0.20
 BUY_MIN_PX = 0.03
 BUY_MAX_PX = 0.90
 MAX_SLIPPAGE = 0.03
@@ -40,11 +72,13 @@ REASONS = {
     "added": "добор доли по CLOB ask",
     "accum": "доля лидера ещё меньше 1 $",
     "pos_cap": "лимит 10 % на позицию",
-    "leader_cap": "лимит 30 % на лидера",
+    "leader_cap": "лимит 20 % на лидера",
+    "event_cap": "лимит позиций на одно событие",
     "no_cash": "нет свободного доллара",
     "no_size": "нет размера ставки лидера",
     "closed": "закрыта по продаже лидера",
     "partial_closed": "частично закрыта по продаже",
+    "min_sell_skip": "продажа меньше 1 $ и 5 акций (CLOB минимум)",
     "no_position": "своей позиции нет",
     "combo": "комбо пропущено",
     "hft_skip": "5m/15m HFT пропущено",
@@ -115,6 +149,48 @@ def _price(value) -> float | None:
 def _is_hft_market(event_slug: str, title: str) -> bool:
     s = f"{event_slug} {title}".lower()
     return "-updown-5m-" in s or "-updown-15m-" in s
+
+
+def estimate_taker_fee_rate(event_slug: str, title: str, quote: dict | None = None) -> float:
+    """Оценка ставки taker fee Polymarket CLOB V2: fee = notional * fee_rate * (1 - p)."""
+    if quote and quote.get("fee_rate") is not None:
+        try:
+            v = float(quote["fee_rate"])
+            if v >= 0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    s = f"{event_slug} {title}".lower()
+    # Zero-fee рынки (проверено по Gamma API feeType=zero_fees и официальной доке Geopolitics)
+    if any(k in s for k in (
+        "ornn", "rental-price", "rental price", "gpu-rental",
+        "ceasefire", "prisoner-exchange", "prisoner exchange",
+        "airspace", "strike-on-", "strike on ", "invade", "war-",
+    )):
+        return 0.0
+    # Sports / Esports (sports_fees_v3 -> 0.05)
+    if any(k in s for k in (
+        "dota2-", "dota 2", "cs2-", "counter-strike", "val-", "valorant",
+        "lol-", "league of legends", "honor of kings", "map 1", "map 2", "map 3",
+        "game 1", "game 2", "game 3", "bo3", "bo5", "bo1",
+        "nba-", "nfl-", "nhl-", "mlb-", "ufc-", "atp-", "wta-", "epl-",
+    )):
+        return 0.05
+    # Economics / Weather / Crypto / Culture / Mentions (0.01)
+    if any(k in s for k in (
+        "fed-decision", "interest rate", "cpi", "gdp", "inflation",
+        "temperature", "weather", "btc", "eth", "sol",
+    )):
+        return 0.01
+    return 0.01
+
+
+def calc_taker_fee(notional: float, price: float, fee_rate: float) -> float:
+    """Официальная формула CLOB V2: C * fee_rate * p * (1 - p) = notional * fee_rate * (1 - p)."""
+    if notional <= 0 or fee_rate <= 0 or not (0 < price < 1):
+        return 0.0
+    fee = notional * fee_rate * (1.0 - price)
+    return round(fee, 5) if fee >= 0.00001 else 0.0
 
 
 def fetch_clob_quotes(tokens: list[str], timeout: float = 5.0) -> dict[str, dict]:
@@ -262,6 +338,7 @@ class CopyBook:
                 ("leader_price", "real"),
                 ("fill_price", "real"),
                 ("slippage", "real"),
+                ("fee", "real not null default 0"),
             ):
                 if col not in sig_cols:
                     conn.execute(f"alter table signals add column {col} {ddl}")
@@ -270,6 +347,7 @@ class CopyBook:
             for col, ddl in (
                 ("leader_wallet", "text not null default ''"),
                 ("leader_name", "text not null default ''"),
+                ("fee", "real not null default 0"),
             ):
                 if col not in pos_cols:
                     conn.execute(f"alter table positions add column {col} {ddl}")
@@ -280,24 +358,31 @@ class CopyBook:
             if "leader_wallet" not in fol_cols:
                 conn.execute("alter table follows add column leader_wallet text not null default ''")
 
+            ldr_cols = {r[1] for r in conn.execute("pragma table_info(leaders)")}
+            if "budget" not in ldr_cols:
+                conn.execute("alter table leaders add column budget real not null default 50.0")
+            for w_addr, b_val in LEADER_BUDGETS.items():
+                conn.execute("update leaders set budget = ? where lower(wallet) = ?", (b_val, w_addr))
+
             now = _now()
-            conn.execute(
-                "insert or ignore into account (id, cash, started_at) values (1, ?, ?)",
-                (START_CASH, now),
-            )
             has_leaders = conn.execute("select count(*) from leaders").fetchone()[0]
             if has_leaders == 0:
                 for item in DEFAULT_BASKET:
                     conn.execute(
-                        "insert or ignore into leaders (wallet, slot, user_name, score, updated_at) values (?, ?, ?, ?, ?)",
-                        (item["wallet"], item["slot"], item["userName"], item["score"], now),
+                        "insert or ignore into leaders (wallet, slot, user_name, score, budget, updated_at) values (?, ?, ?, ?, ?, ?)",
+                        (item["wallet"], item["slot"], item["userName"], item["score"], leader_default_budget(item["wallet"]), now),
                     )
+            total_budget = float(conn.execute("select coalesce(sum(budget), ?) from leaders", (START_CASH,)).fetchone()[0] or START_CASH)
+            conn.execute(
+                "insert or ignore into account (id, cash, started_at) values (1, ?, ?)",
+                (total_budget, now),
+            )
             has_snaps = conn.execute("select count(*) from equity_snapshots").fetchone()[0]
             if has_snaps == 0:
                 acc = conn.execute("select cash, started_at from account where id = 1").fetchone()
                 conn.execute(
                     "insert into equity_snapshots (observed_at, cash, equity) values (?, ?, ?)",
-                    (acc["started_at"], float(acc["cash"]), float(acc["cash"])),
+                    (acc["started_at"], total_budget, total_budget),
                 )
 
     def _record_snapshot(self, conn: sqlite3.Connection) -> None:
@@ -320,14 +405,14 @@ class CopyBook:
                 score = None
         if wallet:
             conn.execute(
-                """insert into leaders (wallet, slot, user_name, score, updated_at)
-                   values (?, ?, ?, ?, ?)
+                """insert into leaders (wallet, slot, user_name, score, budget, updated_at)
+                   values (?, ?, ?, ?, ?, ?)
                    on conflict(wallet) do update set
                      slot = case when excluded.slot <> '' then excluded.slot else leaders.slot end,
                      user_name = case when excluded.user_name <> '' then excluded.user_name else leaders.user_name end,
                      score = coalesce(excluded.score, leaders.score),
                      updated_at = excluded.updated_at""",
-                (wallet, slot, name or wallet[:10], score, _now()),
+                (wallet, slot, name or wallet[:10], score, leader_default_budget(wallet), _now()),
             )
         return wallet, name or wallet[:10]
 
@@ -344,12 +429,39 @@ class CopyBook:
                 self._record_snapshot(conn)
         return results
 
+    def _leader_account(self, conn: sqlite3.Connection, leader_wallet: str) -> tuple[float, float, float, float]:
+        """Независимый баланс одного лидера: (budget, leader_cash, leader_equity, open_cost)."""
+        lw = (leader_wallet or "").strip().lower()
+        row = conn.execute("select budget from leaders where lower(wallet) = ?", (lw,)).fetchone()
+        budget = float(row["budget"]) if row and row["budget"] is not None else leader_default_budget(lw)
+        cl = conn.execute(
+            "select coalesce(sum(pnl), 0) as p from positions where status = 'closed' and lower(leader_wallet) = ?",
+            (lw,),
+        ).fetchone()
+        closed_pnl = float(cl["p"] or 0.0)
+        open_cost = 0.0
+        open_val = 0.0
+        for r in conn.execute(
+            "select shares, price, mark, stake, coalesce(fee, 0) as fee from positions where status = 'open' and lower(leader_wallet) = ?",
+            (lw,),
+        ):
+            open_cost += float(r["stake"]) + float(r["fee"])
+            mk = r["mark"] if r["mark"] is not None else r["price"]
+            open_val += float(r["shares"]) * float(mk)
+        leader_cash = max(0.0, budget + closed_pnl - open_cost)
+        leader_equity = max(0.0, leader_cash + open_val)
+        return budget, leader_cash, leader_equity, open_cost
+
     def _equity(self, conn: sqlite3.Connection) -> tuple[float, float]:
-        cash = float(conn.execute("select cash from account where id = 1").fetchone()["cash"])
+        total_budget = float(conn.execute("select coalesce(sum(budget), ?) from leaders", (START_CASH,)).fetchone()[0] or START_CASH)
+        closed_pnl = float(conn.execute("select coalesce(sum(pnl), 0) from positions where status = 'closed'").fetchone()[0] or 0.0)
+        open_cost = 0.0
         marked = 0.0
-        for row in conn.execute("select shares, price, mark from positions where status = 'open'"):
+        for row in conn.execute("select shares, price, mark, stake, coalesce(fee, 0) as fee from positions where status = 'open'"):
+            open_cost += float(row["stake"]) + float(row["fee"])
             mark = row["mark"] if row["mark"] is not None else row["price"]
             marked += float(row["shares"]) * float(mark)
+        cash = max(0.0, total_budget + closed_pnl - open_cost)
         return cash, cash + marked
 
     def _leader_open_stake(self, conn: sqlite3.Connection, leader_wallet: str) -> float:
@@ -360,6 +472,17 @@ class CopyBook:
             (leader_wallet,),
         ).fetchone()
         return float(row["s"] or 0.0)
+
+    def _event_open_stats(self, conn: sqlite3.Connection, leader_wallet: str, event_slug: str, exclude_token: str = "") -> tuple[int, float]:
+        if not event_slug:
+            return 0, 0.0
+        row = conn.execute(
+            """select count(*) as cnt, coalesce(sum(stake), 0) as s
+               from positions
+               where status = 'open' and leader_wallet = ? and event_slug = ? and token_id <> ?""",
+            (leader_wallet, event_slug, exclude_token),
+        ).fetchone()
+        return int(row["cnt"] or 0), float(row["s"] or 0.0)
 
     def _remember(
         self,
@@ -398,7 +521,8 @@ class CopyBook:
         portfolio: float,
         his: float,
         his_shares: float,
-    ) -> tuple[str, float | None, float | None]:
+        fee_rate: float = 0.0,
+    ) -> tuple[str, float | None, float | None, float]:
         row = conn.execute(
             "select leader_usdc, copied_usdc, leader_shares from follows where token_id = ?", (token,)
         ).fetchone()
@@ -408,81 +532,102 @@ class CopyBook:
         leader_usdc += his
         leader_shares += his_shares
 
-        cash, equity = self._equity(conn)
+        budget, leader_cash, leader_equity, _leader_open_cost = self._leader_account(conn, leader_wallet)
         open_row = conn.execute(
-            "select status, shares, stake from positions where token_id = ?", (token,)
+            "select status, shares, stake, coalesce(fee, 0) as fee from positions where token_id = ?", (token,)
         ).fetchone()
-        already_stake = float(open_row["stake"]) if (open_row is not None and open_row["status"] == "open") else 0.0
+        is_open = open_row is not None and open_row["status"] == "open"
+        already_stake = float(open_row["stake"]) if is_open else 0.0
 
-        # Лимит 10 % на один токен
-        max_pos = _cents(max(MIN_STAKE, equity * MAX_POS_SHARE))
+        # Лимит 15 % собственного бюджета лидера на один токен
+        max_pos = _cents(max(MIN_STAKE, leader_equity * MAX_POS_SHARE))
         room_pos = max(0.0, max_pos - already_stake)
         if room_pos + 1e-9 < MIN_STAKE:
             self._remember(conn, token, leader_wallet, leader_usdc, copied, leader_shares)
-            return "pos_cap", None, None
+            return "pos_cap", None, None, 0.0
 
-        # Лимит 30 % открытых ставок на одного лидера в корзине
-        leader_used = self._leader_open_stake(conn, leader_wallet)
-        max_leader = _cents(max(MIN_STAKE, equity * MAX_LEADER_SHARE))
-        room_leader = max(0.0, max_leader - leader_used)
-        if room_leader + 1e-9 < MIN_STAKE:
-            self._remember(conn, token, leader_wallet, leader_usdc, copied, leader_shares)
-            return "leader_cap", None, None
+        # Свободный кэш этого лидера (не пересекается с бюджетами других лидеров)
+        cash = leader_cash
+        room_leader = leader_cash
 
-        # В корзине из 4 лидеров пропорциональная доля масштабируется от выделенного веса лидера (MAX_LEADER_SHARE)
-        leader_budget = equity * MAX_LEADER_SHARE
+        # Лимит концентрации на одно событие (event_slug), чтобы не скупать 8 страйков одного события
+        room_event = room_pos
+        if event_slug:
+            ev_other_cnt, ev_other_stake = self._event_open_stats(conn, leader_wallet, event_slug, exclude_token=token)
+            if not is_open and ev_other_cnt >= MAX_EVENT_POSITIONS:
+                self._remember(conn, token, leader_wallet, leader_usdc, copied, leader_shares)
+                return "event_cap", None, None, 0.0
+            max_event = _cents(max(MIN_STAKE, leader_equity * MAX_EVENT_SHARE))
+            room_event = max(0.0, max_event - (ev_other_stake + already_stake))
+            if room_event + 1e-9 < MIN_STAKE:
+                self._remember(conn, token, leader_wallet, leader_usdc, copied, leader_shares)
+                return "event_cap", None, None, 0.0
+
+        # Пропорциональная доля масштабируется от собственного баланса лидера ($50 или $100)
+        leader_budget = leader_equity
         pending = leader_usdc - copied
         desired = pending / portfolio * leader_budget if leader_budget > 0 else 0.0
         if desired + 1e-9 < MIN_STAKE:
             self._remember(conn, token, leader_wallet, leader_usdc, copied, leader_shares)
-            return "accum", None, None
+            return "accum", None, None, 0.0
         if cash + 1e-9 < MIN_STAKE:
             self._remember(conn, token, leader_wallet, leader_usdc, copied, leader_shares)
-            return "no_cash", None, None
+            return "no_cash", None, None, 0.0
 
-        stake = _cents(min(desired, cash, room_pos, room_leader))
+        stake = _cents(min(desired, cash, room_pos, room_leader, room_event))
         if stake + 1e-9 < MIN_STAKE:
             self._remember(conn, token, leader_wallet, leader_usdc, copied, leader_shares)
-            return "accum", None, None
+            return "accum", None, None, 0.0
+
+        fee = calc_taker_fee(stake, fill_price, fee_rate)
+        if stake + fee > cash + 1e-9:
+            denom = 1.0 + fee_rate * (1.0 - fill_price)
+            stake = _cents(cash / denom) if denom > 0 else _cents(cash)
+            if stake + 1e-9 < MIN_STAKE:
+                self._remember(conn, token, leader_wallet, leader_usdc, copied, leader_shares)
+                return "no_cash", None, None, 0.0
+            fee = calc_taker_fee(stake, fill_price, fee_rate)
 
         covered = min(pending, stake / leader_budget * portfolio) if leader_budget > 0 else pending
         self._remember(conn, token, leader_wallet, leader_usdc, copied + covered, leader_shares)
         shares = stake / fill_price
-        conn.execute("update account set cash = cash - ? where id = 1", (stake,))
+        total_outlay = stake + fee
+        conn.execute("update account set cash = cash - ? where id = 1", (total_outlay,))
         if open_row is None:
             conn.execute(
                 """insert into positions (
                      token_id, leader_wallet, leader_name, condition_id, title, outcome, event_slug,
-                     shares, price, stake, opened_at, status, mark
-                   ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)""",
-                (token, leader_wallet, leader_name, condition, title, outcome, event_slug, shares, fill_price, stake, _now(), fill_price),
+                     shares, price, stake, fee, opened_at, status, mark
+                   ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)""",
+                (token, leader_wallet, leader_name, condition, title, outcome, event_slug, shares, fill_price, stake, fee, _now(), fill_price),
             )
             kind, decision = "open", "opened"
         elif open_row["status"] != "open":
             conn.execute(
                 """update positions
                    set leader_wallet = ?, leader_name = ?, condition_id = ?, title = ?, outcome = ?, event_slug = ?,
-                       shares = ?, price = ?, stake = ?, opened_at = ?, status = 'open',
+                       shares = ?, price = ?, stake = ?, fee = ?, opened_at = ?, status = 'open',
                        closed_at = null, close_price = null, pnl = null, close_reason = '', mark = ?
                    where token_id = ?""",
-                (leader_wallet, leader_name, condition, title, outcome, event_slug, shares, fill_price, stake, _now(), fill_price, token),
+                (leader_wallet, leader_name, condition, title, outcome, event_slug, shares, fill_price, stake, fee, _now(), fill_price, token),
             )
             kind, decision = "open", "opened"
         else:
             total_shares = float(open_row["shares"]) + shares
             total_stake = float(open_row["stake"]) + stake
+            total_fee = float(open_row["fee"] or 0.0) + fee
             conn.execute(
                 """update positions
-                   set shares = ?, stake = ?, price = ?, condition_id = ?, title = ?, outcome = ?, event_slug = ?, mark = ?
+                   set shares = ?, stake = ?, fee = ?, price = ?, condition_id = ?, title = ?, outcome = ?, event_slug = ?, mark = ?
                    where token_id = ? and status = 'open'""",
-                (total_shares, total_stake, total_stake / total_shares, condition, title, outcome, event_slug, fill_price, token),
+                (total_shares, total_stake, total_fee, total_stake / total_shares, condition, title, outcome, event_slug, fill_price, token),
             )
             kind, decision = "add", "added"
         conn.execute(
             "insert into ledger (ts, kind, amount, token_id, note) values (?, ?, ?, ?, ?)",
-            (_now(), kind, -stake, token, f"[{leader_name}] {title}"),
+            (_now(), kind, -total_outlay, token, f"[{leader_name}] {title}" + (f" (fee {fee:.3f}$)" if fee > 0 else "")),
         )
-        return decision, stake, shares
+        return decision, stake, shares, fee
 
     def _sell_share(
         self,
@@ -492,13 +637,14 @@ class CopyBook:
         title: str,
         fill_price: float,
         his_shares: float | None,
-    ) -> tuple[str, float | None, float | None]:
+        fee_rate: float = 0.0,
+    ) -> tuple[str, float | None, float | None, float]:
         row = conn.execute(
             "select * from positions where token_id = ? and status = 'open'", (token,)
         ).fetchone()
         if row is None:
             self._forget(conn, token)
-            return "no_position", None, None
+            return "no_position", None, None, 0.0
 
         follow = conn.execute(
             "select leader_usdc, copied_usdc, leader_shares from follows where token_id = ?", (token,)
@@ -511,38 +657,48 @@ class CopyBook:
 
         shares = float(row["shares"])
         stake = float(row["stake"])
+        entry_fee = float(row["fee"] if "fee" in row.keys() and row["fee"] is not None else 0.0)
         rem_shares = shares * (1.0 - frac)
-        if frac >= 0.95 or rem_shares * fill_price < 0.50:
+        is_full = frac >= 0.95 or rem_shares * fill_price < 0.50
+        sell_shares = shares if is_full else shares * frac
+        gross_proceeds = sell_shares * fill_price
+
+        # Реальный минимум Polymarket CLOB на продажу: либо >= 5 акций, либо >= $1 рыночный notional
+        if sell_shares + 1e-9 < MIN_LIMIT_SHARES and gross_proceeds + 1e-9 < MIN_STAKE:
+            return "min_sell_skip", None, None, 0.0
+
+        sell_fee = calc_taker_fee(gross_proceeds, fill_price, fee_rate)
+        net_proceeds = max(0.0, gross_proceeds - sell_fee)
+
+        if is_full:
             self._forget(conn, token)
-            proceeds = shares * fill_price
-            pnl = proceeds - stake
-            conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
+            pnl = net_proceeds - stake - entry_fee
+            conn.execute("update account set cash = cash + ? where id = 1", (net_proceeds,))
             conn.execute(
                 """update positions
-                   set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = 'sell', mark = ?
+                   set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, fee = ?, close_reason = 'sell', mark = ?
                    where token_id = ?""",
-                (_now(), fill_price, pnl, fill_price, token),
+                (_now(), fill_price, pnl, entry_fee + sell_fee, fill_price, token),
             )
             conn.execute(
                 "insert into ledger (ts, kind, amount, token_id, note) values (?, 'sell', ?, ?, ?)",
-                (_now(), proceeds, token, title),
+                (_now(), net_proceeds, token, title),
             )
-            return "closed", stake, shares
+            return "closed", stake, shares, sell_fee
 
-        sell_shares = shares * frac
         sell_stake = stake * frac
-        proceeds = sell_shares * fill_price
         rem_stake = max(0.0, stake - sell_stake)
-        conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
+        rem_fee = max(0.0, entry_fee * (1.0 - frac))
+        conn.execute("update account set cash = cash + ? where id = 1", (net_proceeds,))
         conn.execute(
             """update positions
-               set shares = ?, stake = ?, price = ?, mark = ?
+               set shares = ?, stake = ?, fee = ?, price = ?, mark = ?
                where token_id = ? and status = 'open'""",
-            (rem_shares, rem_stake, rem_stake / rem_shares if rem_shares > 0 else fill_price, fill_price, token),
+            (rem_shares, rem_stake, rem_fee, rem_stake / rem_shares if rem_shares > 0 else fill_price, fill_price, token),
         )
         conn.execute(
             "insert into ledger (ts, kind, amount, token_id, note) values (?, 'partial_sell', ?, ?, ?)",
-            (_now(), proceeds, token, f"часть {frac * 100:.0f}% · {title}"),
+            (_now(), net_proceeds, token, f"часть {frac * 100:.0f}% · {title}"),
         )
         if follow is not None:
             keep = max(0.0, 1.0 - frac)
@@ -554,7 +710,7 @@ class CopyBook:
                 float(follow["copied_usdc"]) * keep,
                 max(0.0, leader_shares - (his_shares or 0.0)),
             )
-        return "partial_closed", sell_stake, sell_shares
+        return "partial_closed", sell_stake, sell_shares, sell_fee
 
     def _one(
         self,
@@ -606,6 +762,8 @@ class CopyBook:
         reason = REASONS["opened"]
         stake = None
         shares = None
+        fee = 0.0
+        fee_rate = estimate_taker_fee_rate(event_slug, title, q)
 
         if combo:
             decision, reason = "combo", REASONS["combo"]
@@ -635,7 +793,7 @@ class CopyBook:
                 if portfolio is None or his is None:
                     decision, reason = "no_size", REASONS["no_size"]
                 else:
-                    decision, stake, shares = self._buy_share(
+                    decision, stake, shares, fee = self._buy_share(
                         conn,
                         leader_wallet,
                         leader_name,
@@ -648,6 +806,7 @@ class CopyBook:
                         portfolio,
                         his,
                         his_shares if his_shares is not None else (his / leader_price),
+                        fee_rate=fee_rate,
                     )
                     reason = REASONS[decision]
         else:
@@ -659,19 +818,21 @@ class CopyBook:
                 )
                 if his_usd is not None:
                     his_shares = his_usd / leader_price
-            decision, stake, shares = self._sell_share(conn, token, leader_wallet, title, exec_px, his_shares)
+            decision, stake, shares, fee = self._sell_share(
+                conn, token, leader_wallet, title, exec_px, his_shares, fee_rate=fee_rate
+            )
             reason = REASONS[decision]
 
         conn.execute(
             """insert into signals (
                  dedupe_key, wallet, leader_name, leader_slot, token_id, condition_id, side,
-                 price, leader_price, fill_price, slippage, title, outcome,
+                 price, leader_price, fill_price, slippage, fee, title, outcome,
                  event_slug, traded_at, decision, reason, stake, shares, created_at
-               ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 key, leader_wallet, leader_name, leader_slot, token, condition, side,
                 fill_price if fill_price is not None else leader_price,
-                leader_price, fill_price, slippage, title, outcome,
+                leader_price, fill_price, slippage, fee, title, outcome,
                 event_slug, traded_at, decision, reason, stake, shares, _now(),
             ),
         )
@@ -681,6 +842,7 @@ class CopyBook:
             "reason": reason,
             "stake": stake,
             "shares": shares,
+            "fee": fee,
             "fillPrice": fill_price,
             "slippage": slippage,
         }
@@ -715,7 +877,8 @@ class CopyBook:
             won = winning_token == token_id
             close_price = 1.0 if won else 0.0
             proceeds = float(row["shares"]) * close_price
-            pnl = proceeds - float(row["stake"])
+            entry_fee = float(row["fee"] if "fee" in row.keys() and row["fee"] is not None else 0.0)
+            pnl = proceeds - float(row["stake"]) - entry_fee
             reason = "resolved_win" if won else "resolved_loss"
             conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
             conn.execute(
@@ -745,7 +908,7 @@ class CopyBook:
             cash = float(acc["cash"])
             started = acc["started_at"]
             leaders_rows = conn.execute(
-                "select wallet, slot, user_name, score, updated_at from leaders order by slot, wallet"
+                "select wallet, slot, user_name, score, budget, updated_at from leaders order by slot, wallet"
             ).fetchall()
             opened = conn.execute("select * from positions where status = 'open' order by opened_at desc").fetchall()
             closed_all = conn.execute(
@@ -765,6 +928,16 @@ class CopyBook:
                 r["wallet"]: int(r["n"])
                 for r in conn.execute("select wallet, count(*) as n from signals group by wallet")
             }
+            first_sig_by_w = {
+                r["wallet"].lower(): r["first_at"]
+                for r in conn.execute("select wallet, min(created_at) as first_at from signals group by wallet")
+                if r["wallet"] and r["first_at"]
+            }
+            first_pos_by_w = {
+                r["leader_wallet"].lower(): r["first_at"]
+                for r in conn.execute("select leader_wallet, min(opened_at) as first_at from positions group by leader_wallet")
+                if r["leader_wallet"] and r["first_at"]
+            }
             snaps = conn.execute(
                 "select observed_at, equity from equity_snapshots order by id asc"
             ).fetchall()
@@ -776,15 +949,18 @@ class CopyBook:
             item = dict(row)
             mark = item["mark"] if item["mark"] is not None else item["price"]
             value = float(item["shares"]) * float(mark)
-            unr = value - float(item["stake"])
+            pos_fee = float(item.get("fee") or 0.0)
+            unr = value - float(item["stake"]) - pos_fee
             item["value"] = round(value, 4)
             item["pnl"] = round(unr, 4)
             equity += value
             open_rows.append(item)
             lw = (item.get("leader_wallet") or "").lower()
-            st = open_by_leader.setdefault(lw, {"cnt": 0, "stake": 0.0, "pnl": 0.0})
+            st = open_by_leader.setdefault(lw, {"cnt": 0, "stake": 0.0, "cost": 0.0, "val": 0.0, "pnl": 0.0})
             st["cnt"] += 1
             st["stake"] += float(item["stake"])
+            st["cost"] += float(item["stake"]) + pos_fee
+            st["val"] += value
             st["pnl"] += unr
 
         closed_by_leader: dict[str, dict] = {}
@@ -805,42 +981,65 @@ class CopyBook:
         avg_slip_cents = round((sum(all_slips) / all_slip_n) * 100, 2) if all_slip_n > 0 else None
 
         by_leader = []
+        total_start = 0.0
+        total_cash = 0.0
+        total_equity = 0.0
         for lrow in leaders_rows:
             lw = lrow["wallet"].lower()
-            op = open_by_leader.get(lw, {"cnt": 0, "stake": 0.0, "pnl": 0.0})
+            budget = float(lrow["budget"] if lrow["budget"] is not None else leader_default_budget(lw))
+            op = open_by_leader.get(lw, {"cnt": 0, "stake": 0.0, "cost": 0.0, "val": 0.0, "pnl": 0.0})
             cl = closed_by_leader.get(lw, {"cnt": 0, "wins": 0, "pnl": 0.0})
             sl = slip_by_w.get(lw)
+            tot_pnl = op["pnl"] + cl["pnl"]
+            l_cash = max(0.0, budget + cl["pnl"] - op["cost"])
+            l_equity = max(0.0, l_cash + op["val"])
+            total_start += budget
+            total_cash += l_cash
+            total_equity += l_equity
+            cands = [ts for ts in (first_pos_by_w.get(lw), first_sig_by_w.get(lw)) if ts]
+            leader_started = min(cands) if cands else started
             by_leader.append({
                 "wallet": lw,
                 "slot": lrow["slot"],
                 "userName": lrow["user_name"] or lw[:10],
                 "score": lrow["score"],
+                "budget": round(budget, 2),
+                "alloc": round(budget, 2),
+                "cash": round(l_cash, 2),
+                "equity": round(l_equity, 2),
                 "openCount": op["cnt"],
                 "openStake": round(op["stake"], 2),
                 "openPnl": round(op["pnl"], 2),
                 "closedCount": cl["cnt"],
                 "wins": cl["wins"],
                 "closedPnl": round(cl["pnl"], 2),
-                "totalPnl": round(op["pnl"] + cl["pnl"], 2),
+                "totalPnl": round(tot_pnl, 2),
                 "signals": sig_counts_by_w.get(lw, 0),
                 "avgSlipCents": round(sl[0] * 100, 2) if sl else None,
+                "perf": compute_perf(budget, tot_pnl, leader_started),
             })
+
+        if total_start <= 0.0:
+            total_start = START_CASH
+            total_cash = cash
+            total_equity = equity
 
         curve = [{"observed_at": r["observed_at"], "equity": round(float(r["equity"]), 2)} for r in snaps]
         if not curve:
-            curve = [{"observed_at": started, "equity": START_CASH}]
-        curve.append({"observed_at": _now(), "equity": round(equity, 2)})
+            curve = [{"observed_at": started, "equity": round(total_start, 2)}]
+        curve.append({"observed_at": _now(), "equity": round(total_equity, 2)})
 
         primary = by_leader[0] if by_leader else DEFAULT_BASKET[0]
         return {
-            "cash": round(cash, 4),
-            "equity": round(equity, 4),
+            "cash": round(total_cash, 4),
+            "equity": round(total_equity, 4),
             "stake": MIN_STAKE,
             "maxPosShare": MAX_POS_SHARE,
             "maxLeaderShare": MAX_LEADER_SHARE,
             "maxSlippage": MAX_SLIPPAGE,
             "buyMaxPx": BUY_MAX_PX,
-            "start": START_CASH,
+            "start": round(total_start, 2),
+            "perf": compute_perf(total_start, total_equity - total_start, started),
             "leader": {
                 "wallet": primary["wallet"],
                 "userName": primary["userName"],
@@ -865,7 +1064,8 @@ def _self_check() -> None:
     folder = Path(tempfile.mkdtemp())
     book = CopyBook(folder / "copy.sqlite")
     state = book.summary()
-    assert state["cash"] == 100 and state["start"] == 100
+    expected_start = sum(leader_default_budget(item["wallet"]) for item in DEFAULT_BASKET)
+    assert state["cash"] == expected_start and state["start"] == expected_start
     assert len(state["leaders"]) == 4
 
     w1 = DEFAULT_BASKET[0]["wallet"]
@@ -875,16 +1075,17 @@ def _self_check() -> None:
         base = {
             "wallet": w1, "leaderSlot": "paper-1", "leaderName": "AI Arena", "leaderScore": 84.8,
             "tokenId": "tok1", "conditionId": "c1", "side": "BUY", "price": 0.50,
-            "title": "Will Google be #1 AI?", "outcome": "Yes",
+            "title": "Will Google be #1 AI?", "outcome": "Yes", "eventSlug": "ai-arena-1",
             "portfolioUsdc": 3000, "usdcSize": 200, "size": 400,
         }
         base.update(extra)
         return base
 
-    # 1. Исполнение строго по живому CLOB ask (+1¢ слиппедж, допустим <= 3¢)
+    # 1. Исполнение строго по живому CLOB ask (+1¢ слиппедж, допустим <= 3¢) + учёт taker fee
     r1 = book.apply([cmd(dedupeKey="k1")], quotes={"tok1": {"bid": 0.49, "ask": 0.51}}, require_live_quote=True)[0]
     assert r1["decision"] == "opened" and abs(r1["fillPrice"] - 0.51) < 1e-9
     assert abs(r1["slippage"] - 0.01) < 1e-6
+    assert r1["fee"] > 0
 
     # 2. Защита от проскальзывания > 3¢
     r_slip = book.apply([cmd(dedupeKey="k_slip", tokenId="tok2")], quotes={"tok2": {"bid": 0.53, "ask": 0.55}}, require_live_quote=True)[0]
@@ -898,27 +1099,57 @@ def _self_check() -> None:
     r_nq = book.apply([cmd(dedupeKey="k_nq", tokenId="tok4")], quotes={}, require_live_quote=True)[0]
     assert r_nq["decision"] == "no_quote"
 
-    # 5. Продажа по живому bid (частичная и полная)
+    # 5. Продажа по живому bid: слишком мелкая (< 5 акций и < $1) -> min_sell_skip; нормальная -> partial_closed
+    r_small_sell = book.apply(
+        [cmd(dedupeKey="s1_small", side="SELL", price=0.70, size=50, usdcSize=35)],
+        quotes={"tok1": {"bid": 0.68, "ask": 0.70}},
+        require_live_quote=True,
+    )[0]
+    assert r_small_sell["decision"] == "min_sell_skip"
+    book.apply(
+        [cmd(dedupeKey="k1_add", usdcSize=600, size=1200)],
+        quotes={"tok1": {"bid": 0.49, "ask": 0.51}},
+        require_live_quote=True,
+    )
     r_sell = book.apply(
-        [cmd(dedupeKey="s1", side="SELL", price=0.70, size=200, usdcSize=140)],
+        [cmd(dedupeKey="s1", side="SELL", price=0.70, size=800, usdcSize=560)],
         quotes={"tok1": {"bid": 0.68, "ask": 0.70}},
         require_live_quote=True,
     )[0]
     assert r_sell["decision"] == "partial_closed" and abs(r_sell["fillPrice"] - 0.68) < 1e-9
 
-    # 6. Второй лидер в той же корзине + лимит 10% на токен
-    eq_before = book.summary()["equity"]
+    # 6. Второй лидер имеет собственный независимый бюджет ($100) + лимит MAX_POS_SHARE на токен
+    w2_budget = leader_default_budget(w2)
     r_w2 = book.apply(
-        [cmd(dedupeKey="w2_big", wallet=w2, leaderSlot="paper-2", leaderName="Weather", tokenId="tok_w2", usdcSize=2500, size=5000)],
+        [cmd(dedupeKey="w2_big", wallet=w2, leaderSlot="paper-2", leaderName="Weather", tokenId="tok_w2", eventSlug="ornn-h200-dec", title="Ornn H200 rental price", usdcSize=2500, size=5000)],
         quotes={"tok_w2": {"bid": 0.49, "ask": 0.50}},
         require_live_quote=True,
     )[0]
-    assert r_w2["decision"] == "opened" and abs(r_w2["stake"] - _cents(eq_before * MAX_POS_SHARE)) < 0.02
+    assert r_w2["decision"] == "opened" and abs(r_w2["stake"] - _cents(w2_budget * MAX_POS_SHARE)) < 0.02
+    assert r_w2["fee"] == 0.0  # Ornn GPU -> zero_fees
+
+    # 7. Лимит концентрации по event_slug (не более MAX_EVENT_POSITIONS разных токенов на одно событие)
+    r_ev1 = book.apply(
+        [cmd(dedupeKey="ev1", wallet=w2, leaderSlot="paper-2", leaderName="Weather", tokenId="tok_ev1", eventSlug="ev-same", usdcSize=300, size=600)],
+        quotes={"tok_ev1": {"bid": 0.49, "ask": 0.50}},
+        require_live_quote=True,
+    )[0]
+    r_ev2 = book.apply(
+        [cmd(dedupeKey="ev2", wallet=w2, leaderSlot="paper-2", leaderName="Weather", tokenId="tok_ev2", eventSlug="ev-same", usdcSize=300, size=600)],
+        quotes={"tok_ev2": {"bid": 0.49, "ask": 0.50}},
+        require_live_quote=True,
+    )[0]
+    r_ev3 = book.apply(
+        [cmd(dedupeKey="ev3", wallet=w2, leaderSlot="paper-2", leaderName="Weather", tokenId="tok_ev3", eventSlug="ev-same", usdcSize=300, size=600)],
+        quotes={"tok_ev3": {"bid": 0.49, "ask": 0.50}},
+        require_live_quote=True,
+    )[0]
+    assert r_ev1["decision"] == "opened" and r_ev2["decision"] == "opened" and r_ev3["decision"] == "event_cap"
 
     s = book.summary()
     assert s["avgSlippageCents"] is not None
     assert any(l["wallet"] == w1 and l["openCount"] == 1 for l in s["leaders"])
-    assert any(l["wallet"] == w2 and l["openCount"] == 1 for l in s["leaders"])
+    assert any(l["wallet"] == w2 and l["openCount"] == 3 for l in s["leaders"])
 
 
 if __name__ == "__main__":

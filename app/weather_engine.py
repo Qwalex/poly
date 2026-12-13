@@ -1,6 +1,6 @@
 """Бумажный движок и бэктестер погодного ансамбля (Open-Meteo 122 + METAR <-> Polymarket).
 
-Отдельный независимый модуль ($100 бумажный счёт, база weather.sqlite).
+Отдельный независимый модуль ($75 минимальный бумажный счёт, база weather.sqlite).
 Не трогает momoney.sqlite, copytrade.sqlite, pinnacle_clv.sqlite. Живые ордера НЕ отправляет.
 
 Режимы запуска:
@@ -20,11 +20,17 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
+
+try:
+    from app.perf_metrics import compute_perf
+except ImportError:
+    from perf_metrics import compute_perf
 
 log = logging.getLogger("weather_engine")
 
@@ -33,15 +39,28 @@ CLOB_BASE = "https://clob.polymarket.com"
 ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 METAR_URL = "https://aviationweather.gov/api/data/metar"
+METNO_URL = "https://api.met.no/weatherapi/locationforecast/2.0/complete"
+NOAA_POINTS_URL = "https://api.weather.gov/points/{lat:.4f},{lon:.4f}"
+YANDEX_URL = "https://api.weather.yandex.ru/v2/forecast"
+PROVIDER_HEADERS = {"User-Agent": "polyhistory-weather/1.0 (https://github.com/polyhistory)"}
+PROVIDER_META = [
+    ("open_meteo", "Open-Meteo Ensemble (ECMWF+GFS+ICON)"),
+    ("open_meteo_5m", "Open-Meteo 5-моделей (ECMWF+GFS+ICON+GEM+JMA)"),
+    ("met_no", "MET Norway (ECMWF/MEPS)"),
+    ("noaa", "NOAA / NWS (США)"),
+    ("yandex", "Яндекс Погода"),
+]
 
-START_CASH = 100.0
+START_CASH = 75.0
 MIN_STAKE = 1.0
+MIN_SHARES = 5.0
 STAKE_PCT = 0.02
 MIN_LIQ = 1000.0
 PX_MIN = 0.15
 PX_MAX = 0.80
 MAKER_MARGIN = 0.08
 MAKER_CANCEL_MARGIN = 0.04
+ALLOW_TAKER = False      # тейкер отключён по бэктесту 2/3 -> 1/3 (-40.6% train / -22.7% test)
 TAKER_EDGE = 0.14
 MAX_EDGE_SANITY = 0.32   # >32¢ расхождение с ликвидным рынком — почти всегда смещение станции, пропускаем
 MIN_HOURS_LEFT = 8.0     # не входим после локального дневного пика температуры
@@ -131,6 +150,18 @@ def _now_iso() -> str:
 
 def _cents(v: float) -> float:
     return int(float(v) * 100 + 1e-6) / 100.0
+
+
+def _maker_stake(equity: float, cash: float, limit_px: float) -> float | None:
+    """Ставка мейкер-лимитки: max(2% equity, $1, минимум 5 шаров CLOB)."""
+    base = max(MIN_STAKE, _cents(equity * STAKE_PCT))
+    min_usd = _cents(MIN_SHARES * limit_px)
+    if min_usd / limit_px + 1e-9 < MIN_SHARES:
+        min_usd = _cents(min_usd + 0.01)
+    need = max(base, min_usd)
+    if cash + 1e-9 < need:
+        return None
+    return need
 
 
 def _finite(v) -> float | None:
@@ -327,8 +358,17 @@ def fetch_clob_quotes(http: httpx.Client, tokens: list[str]) -> dict[str, dict]:
     return quotes
 
 
+ENSEMBLE_CACHE_TTL = 6 * 3600.0
+ENSEMBLE_429_BACKOFF = 3600.0
+_OPEN_METEO_BACKOFF_UNTIL = 0.0
+
+
 def fetch_ensembles(http: httpx.Client, city_units: list[tuple[str, str]]) -> dict[tuple[str, str], list[float]]:
     """Тянет 122-членный ансамбль Open-Meteo (ECMWF + GFS + ICON) для уникальных (city_key, unit)."""
+    global _OPEN_METEO_BACKOFF_UNTIL
+    now = time.time()
+    if now < _OPEN_METEO_BACKOFF_UNTIL:
+        return {}
     out: dict[tuple[str, str], list[float]] = {}
     # Группируем по unit ('C' или 'F') и батчим по 12 городов за запрос
     by_unit: dict[str, list[str]] = {"C": [], "F": []}
@@ -339,26 +379,36 @@ def fetch_ensembles(http: httpx.Client, city_units: list[tuple[str, str]]) -> di
         seen.add((ck, u))
         by_unit[u].append(ck)
 
+    rate_limited = False
     for unit, keys in by_unit.items():
+        if rate_limited:
+            break
         temp_unit = "fahrenheit" if unit == "F" else "celsius"
         for i in range(0, len(keys), 12):
             batch = keys[i : i + 12]
             lats = ",".join(str(CITIES[k][0]) for k in batch)
             lons = ",".join(str(CITIES[k][1]) for k in batch)
+            got_batch = False
             try:
-                r = http.get(
-                    ENSEMBLE_URL,
-                    params={
-                        "latitude": lats,
-                        "longitude": lons,
-                        "daily": "temperature_2m_max",
-                        "models": "ecmwf_ifs025,gfs_seamless,icon_seamless",
-                        "forecast_days": 4,
-                        "temperature_unit": temp_unit,
-                        "timezone": "auto",
-                    },
-                    timeout=25.0,
-                )
+                api_key = (os.environ.get("OPEN_METEO_API_KEY") or "").strip()
+                ens_url = "https://customer-ensemble-api.open-meteo.com/v1/ensemble" if api_key else ENSEMBLE_URL
+                params = {
+                    "latitude": lats,
+                    "longitude": lons,
+                    "daily": "temperature_2m_max",
+                    "models": "ecmwf_ifs025,gfs_seamless,icon_seamless",
+                    "forecast_days": 4,
+                    "temperature_unit": temp_unit,
+                    "timezone": "auto",
+                }
+                if api_key:
+                    params["apikey"] = api_key
+                r = http.get(ens_url, params=params, timeout=25.0)
+                if r.status_code == 429:
+                    _OPEN_METEO_BACKOFF_UNTIL = time.time() + ENSEMBLE_429_BACKOFF
+                    log.warning("open-meteo 429 (дневной лимит) — пауза 30 мин, работаем на кэше")
+                    rate_limited = True
+                    break
                 if r.status_code != 200:
                     continue
                 payload = r.json()
@@ -374,9 +424,12 @@ def fetch_ensembles(http: httpx.Client, city_units: list[tuple[str, str]]) -> di
                         vals = [float(col[idx]) for col in member_cols if idx < len(col) and col[idx] is not None]
                         if vals:
                             out[(ck, dt_str)] = vals
+                            got_batch = True
             except Exception as exc:
                 log.warning("open-meteo batch error: %s", exc)
 
+            if not got_batch:
+                continue
             # High-res best_match коррекция (AROME/HRRR/ICON-D2 1-3 км убирает смещение грубой 0.25° сетки)
             try:
                 rf = http.get(
@@ -392,6 +445,10 @@ def fetch_ensembles(http: httpx.Client, city_units: list[tuple[str, str]]) -> di
                     },
                     timeout=20.0,
                 )
+                if rf.status_code == 429:
+                    _OPEN_METEO_BACKOFF_UNTIL = time.time() + ENSEMBLE_429_BACKOFF
+                    rate_limited = True
+                    break
                 if rf.status_code == 200:
                     fp = rf.json()
                     fitems = fp if isinstance(fp, list) else [fp]
@@ -408,6 +465,282 @@ def fetch_ensembles(http: httpx.Client, city_units: list[tuple[str, str]]) -> di
             except Exception:
                 pass
     return out
+
+
+_NOAA_GRID_CACHE: dict[str, str] = {}
+
+
+def _is_us_city(ck: str) -> bool:
+    info = CITIES.get(ck)
+    if not info:
+        return False
+    lat, lon, _icao, _tz = info
+    return 24.0 <= lat <= 50.0 and -125.0 <= lon <= -66.0
+
+
+def _to_unit(temp_c: float, unit: str) -> float:
+    return (temp_c * 9.0 / 5.0 + 32.0) if unit == "F" else temp_c
+
+
+def fetch_open_meteo_5model(http: httpx.Client, city_units: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[float, float]]:
+    """Лёгкий 5-модельный Open-Meteo v1/forecast (ECMWF+GFS+ICON+GEM+JMA, в ~20x меньше квоты чем ensemble-api)."""
+    out: dict[tuple[str, str], tuple[float, float]] = {}
+    by_unit: dict[str, list[str]] = {"C": [], "F": []}
+    seen: set[tuple[str, str]] = set()
+    for ck, u in city_units:
+        if (ck, u) in seen or ck not in CITIES:
+            continue
+        seen.add((ck, u))
+        by_unit[u].append(ck)
+
+    base_sd = {"C": 1.0, "F": 1.8}
+    api_key = (os.environ.get("OPEN_METEO_API_KEY") or "").strip()
+    url = "https://customer-api.open-meteo.com/v1/forecast" if api_key else FORECAST_URL
+    for unit, keys in by_unit.items():
+        temp_unit = "fahrenheit" if unit == "F" else "celsius"
+        for i in range(0, len(keys), 15):
+            batch = keys[i : i + 15]
+            params = {
+                "latitude": ",".join(str(CITIES[k][0]) for k in batch),
+                "longitude": ",".join(str(CITIES[k][1]) for k in batch),
+                "daily": "temperature_2m_max",
+                "models": "ecmwf_ifs025,gfs_seamless,icon_seamless,gem_seamless,jma_seamless",
+                "forecast_days": 4,
+                "temperature_unit": temp_unit,
+                "timezone": "auto",
+            }
+            if api_key:
+                params["apikey"] = api_key
+            try:
+                r = http.get(url, params=params, timeout=20.0)
+                if r.status_code != 200:
+                    continue
+                payload = r.json()
+                items = payload if isinstance(payload, list) else [payload]
+                for ck, item in zip(batch, items):
+                    daily = item.get("daily") or {}
+                    dates = daily.get("time") or []
+                    mcols = [v for k, v in daily.items() if k.startswith("temperature_2m_max") and isinstance(v, list)]
+                    for idx, dt_str in enumerate(dates):
+                        vals = [float(col[idx]) for col in mcols if idx < len(col) and col[idx] is not None]
+                        if vals:
+                            mu = sum(vals) / len(vals)
+                            var_m = sum((x - mu) ** 2 for x in vals) / max(1, len(vals) - 1) if len(vals) > 1 else 0.0
+                            sd = math.sqrt(var_m + base_sd[unit] ** 2)
+                            out[(ck, dt_str)] = (round(mu, 2), round(sd, 2))
+            except Exception as exc:
+                log.debug("open-meteo 5m error: %s", exc)
+    return out
+
+
+def fetch_met_no_forecasts(http: httpx.Client, city_units: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[float, float]]:
+    """Резервный провайдер MET Norway (бесплатный, без ключа, ECMWF/MEPS по всему миру)."""
+    out: dict[tuple[str, str], tuple[float, float]] = {}
+    seen: set[tuple[str, str]] = set()
+    for ck, unit in city_units:
+        if (ck, unit) in seen or ck not in CITIES:
+            continue
+        seen.add((ck, unit))
+        lat, lon, _icao, tz_h = CITIES[ck]
+        try:
+            r = http.get(
+                METNO_URL,
+                params={"lat": f"{lat:.4f}", "lon": f"{lon:.4f}"},
+                headers=PROVIDER_HEADERS,
+                timeout=15.0,
+            )
+            if r.status_code != 200:
+                continue
+            ts_list = (r.json().get("properties") or {}).get("timeseries") or []
+        except Exception as exc:
+            log.debug("met.no error %s: %s", ck, exc)
+            continue
+
+        by_day: dict[str, list[float]] = {}
+        for entry in ts_list:
+            t_str = entry.get("time")
+            if not t_str:
+                continue
+            try:
+                dt_utc = datetime.fromisoformat(str(t_str).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            day_str = (dt_utc + timedelta(hours=tz_h)).strftime("%Y-%m-%d")
+            data = entry.get("data") or {}
+            inst = (data.get("instant") or {}).get("details") or {}
+            t_val = _finite(inst.get("air_temperature"))
+            if t_val is not None:
+                by_day.setdefault(day_str, []).append(t_val)
+            next6 = (data.get("next_6_hours") or {}).get("details") or {}
+            t_max6 = _finite(next6.get("air_temperature_max"))
+            if t_max6 is not None:
+                by_day.setdefault(day_str, []).append(t_max6)
+
+        std_u = 2.5 if unit == "F" else 1.4
+        for day_str, vals in by_day.items():
+            if len(vals) >= 3:
+                out[(ck, day_str)] = (round(_to_unit(max(vals), unit), 2), std_u)
+    return out
+
+
+def fetch_noaa_forecasts(http: httpx.Client, city_units: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[float, float]]:
+    """Резервный провайдер NOAA / National Weather Service (бесплатный, без ключа, города США)."""
+    out: dict[tuple[str, str], tuple[float, float]] = {}
+    seen: set[tuple[str, str]] = set()
+    for ck, unit in city_units:
+        if (ck, unit) in seen or not _is_us_city(ck):
+            continue
+        seen.add((ck, unit))
+        lat, lon, _icao, _tz = CITIES[ck]
+        f_url = _NOAA_GRID_CACHE.get(ck)
+        if not f_url:
+            try:
+                rp = http.get(NOAA_POINTS_URL.format(lat=lat, lon=lon), headers=PROVIDER_HEADERS, timeout=12.0)
+                if rp.status_code != 200:
+                    continue
+                f_url = ((rp.json().get("properties") or {}).get("forecast") or "").strip()
+                if not f_url:
+                    continue
+                _NOAA_GRID_CACHE[ck] = f_url
+            except Exception:
+                continue
+        try:
+            rf = http.get(f_url, headers=PROVIDER_HEADERS, timeout=12.0)
+            if rf.status_code != 200:
+                continue
+            periods = (rf.json().get("properties") or {}).get("periods") or []
+        except Exception:
+            continue
+
+        std_u = 2.3 if unit == "F" else 1.3
+        for p in periods:
+            if not p.get("isDaytime"):
+                continue
+            st = str(p.get("startTime") or "")
+            if len(st) < 10:
+                continue
+            day_str = st[:10]
+            temp = _finite(p.get("temperature"))
+            if temp is None:
+                continue
+            p_unit = str(p.get("temperatureUnit") or "F").upper()
+            if p_unit == "F" and unit == "C":
+                temp = (temp - 32.0) * 5.0 / 9.0
+            elif p_unit == "C" and unit == "F":
+                temp = temp * 9.0 / 5.0 + 32.0
+            out[(ck, day_str)] = (round(temp, 2), std_u)
+    return out
+
+
+_YANDEX_BACKOFF_UNTIL = 0.0
+_YANDEX_LAST_ERR = ""
+
+
+def _load_yandex_keys() -> tuple[list[str], bool]:
+    """Читает список ключей Яндекс Погоды из /app/data/yandex_keys.txt (на лету) или env YANDEX_WEATHER_KEYS/KEY.
+    Возвращает (keys, explicitly_disabled). Файл с 'OFF' отключает провайдер без рестарта."""
+    key_file = db_path().parent / "yandex_keys.txt"
+    if key_file.is_file():
+        try:
+            lines = [ln.strip() for ln in key_file.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            if lines and lines[0].upper() in ("OFF", "NONE", "DISABLED", "0"):
+                return [], True
+            if lines:
+                return lines, False
+        except Exception:
+            pass
+    raw = (os.environ.get("YANDEX_WEATHER_KEYS") or os.environ.get("YANDEX_WEATHER_KEY") or "").strip()
+    if raw.upper() in ("OFF", "NONE", "DISABLED", "0"):
+        return [], True
+    keys = [k.strip() for k in raw.replace(";", ",").split(",") if k.strip()]
+    return keys, False
+
+
+def fetch_yandex_forecasts(http: httpx.Client, city_units: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[float, float]]:
+    """Резервный провайдер Яндекс Погода v2: ротация ключей (файл yandex_keys.txt или env) и автоотключение при 403/429."""
+    global _YANDEX_BACKOFF_UNTIL, _YANDEX_LAST_ERR
+    now = time.time()
+    keys, disabled = _load_yandex_keys()
+    if disabled or not keys or now < _YANDEX_BACKOFF_UNTIL:
+        return {}
+
+    out: dict[tuple[str, str], tuple[float, float]] = {}
+    seen: set[tuple[str, str]] = set()
+    key_idx = 0
+    _YANDEX_LAST_ERR = ""
+
+    for ck, unit in city_units:
+        if (ck, unit) in seen or ck not in CITIES:
+            continue
+        seen.add((ck, unit))
+        lat, lon, _icao, _tz = CITIES[ck]
+        forecasts = None
+        while key_idx < len(keys):
+            headers = {**PROVIDER_HEADERS, "X-Yandex-Weather-Key": keys[key_idx]}
+            try:
+                r = http.get(
+                    YANDEX_URL,
+                    params={"lat": f"{lat:.4f}", "lon": f"{lon:.4f}", "limit": 4, "hours": "true"},
+                    headers=headers,
+                    timeout=12.0,
+                )
+                if r.status_code == 200:
+                    forecasts = r.json().get("forecasts") or []
+                    break
+                if r.status_code in (401, 403):
+                    log.warning("yandex key #%d -> %s (истёк/невалиден), переключаемся дальше", key_idx + 1, r.status_code)
+                    _YANDEX_LAST_ERR = f"{r.status_code} (ключ истёк)"
+                    key_idx += 1
+                    continue
+                if r.status_code == 429:
+                    log.warning("yandex key #%d -> 429 (лимит), переключаемся дальше", key_idx + 1)
+                    _YANDEX_LAST_ERR = "429 (лимит)"
+                    key_idx += 1
+                    continue
+                break
+            except Exception as exc:
+                log.debug("yandex weather error %s: %s", ck, exc)
+                break
+
+        if key_idx >= len(keys):
+            backoff = 6 * 3600.0 if "истёк" in _YANDEX_LAST_ERR else 3600.0
+            _YANDEX_BACKOFF_UNTIL = time.time() + backoff
+            log.warning("yandex: все ключи (%d) недоступны (%s) — пауза %d мин, работают резервы", len(keys), _YANDEX_LAST_ERR, int(backoff // 60))
+            break
+        if not forecasts:
+            continue
+
+        std_u = 2.5 if unit == "F" else 1.4
+        for f in forecasts:
+            day_str = str(f.get("date") or "")[:10]
+            if not day_str:
+                continue
+            temps: list[float] = []
+            for h in f.get("hours") or []:
+                tv = _finite(h.get("temp"))
+                if tv is not None:
+                    temps.append(tv)
+            day_part = (f.get("parts") or {}).get("day") or {}
+            tmax = _finite(day_part.get("temp_max"))
+            if tmax is not None:
+                temps.append(tmax)
+            if temps:
+                out[(ck, day_str)] = (round(_to_unit(max(temps), unit), 2), std_u)
+    return out
+
+
+def _blend_backup_ensemble(preds: list[tuple[float, float]]) -> list[float]:
+    """Строит 25-членный синтетический ансамбль из одного или нескольких резервных провайдеров."""
+    if not preds:
+        return []
+    from statistics import NormalDist
+    means = [p[0] for p in preds]
+    mu = sum(means) / len(means)
+    var_between = sum((m - mu) ** 2 for m in means) / max(1, len(means))
+    var_within = sum(p[1] * p[1] for p in preds) / len(preds)
+    sd = max(0.8, math.sqrt(var_within + var_between))
+    nd = NormalDist(mu, sd)
+    return [round(nd.inv_cdf((i + 0.5) / 25.0), 3) for i in range(25)]
 
 
 def fetch_metar_today_max(http: httpx.Client, city_keys: list[str]) -> dict[str, float]:
@@ -505,6 +838,15 @@ class WeatherStore:
                   edge_no real
                 );
                 create index if not exists ws_cid_ts_idx on snapshots(condition_id, ts);
+                create index if not exists ws_ts_idx on snapshots(ts, condition_id);
+
+                create table if not exists ensemble_cache (
+                  city_key text not null,
+                  target_date text not null,
+                  members_json text not null,
+                  fetched_at real not null,
+                  primary key (city_key, target_date)
+                );
 
                 create table if not exists paper_account (
                   id integer primary key check (id = 1),
@@ -558,6 +900,24 @@ class WeatherStore:
                   cash real not null,
                   equity real not null
                 );
+
+                create table if not exists kv_cache (
+                  k text primary key,
+                  v text not null,
+                  updated_at real not null
+                );
+
+                create table if not exists provider_forecasts (
+                  provider text not null,
+                  city_key text not null,
+                  target_date text not null,
+                  unit text not null,
+                  pred_max real not null,
+                  pred_std real not null,
+                  fetched_at real not null,
+                  primary key (provider, city_key, target_date)
+                );
+                create index if not exists pf_date_idx on provider_forecasts(target_date);
                 """
             )
             now = _now_iso()
@@ -579,6 +939,118 @@ class WeatherStore:
             "insert into equity_snapshots (observed_at, cash, equity) values (?, ?, ?)",
             (_now_iso(), round(cash, 4), round(eq, 4)),
         )
+
+    def load_ensemble_cache(self, now: float) -> tuple[dict[tuple[str, str], list[float]], set[tuple[str, str]]]:
+        """Возвращает (все сохранённые ансамбли <= 36ч, свежие ключи <= ENSEMBLE_CACHE_TTL)."""
+        cached: dict[tuple[str, str], list[float]] = {}
+        fresh: set[tuple[str, str]] = set()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "select city_key, target_date, members_json, fetched_at from ensemble_cache where fetched_at >= ?",
+                (now - 36 * 3600.0,),
+            ).fetchall()
+        for r in rows:
+            try:
+                vals = [float(x) for x in json.loads(r["members_json"])]
+            except Exception:
+                continue
+            if not vals:
+                continue
+            key = (str(r["city_key"]), str(r["target_date"]))
+            cached[key] = vals
+            if (now - float(r["fetched_at"])) <= ENSEMBLE_CACHE_TTL:
+                fresh.add(key)
+        return cached, fresh
+
+    def save_ensemble_cache(self, ensembles: dict[tuple[str, str], list[float]], now: float) -> None:
+        if not ensembles:
+            return
+        with self._connect() as conn:
+            for (ck, td), vals in ensembles.items():
+                if not vals:
+                    continue
+                conn.execute(
+                    """insert into ensemble_cache (city_key, target_date, members_json, fetched_at)
+                       values (?, ?, ?, ?)
+                       on conflict(city_key, target_date) do update set
+                         members_json = excluded.members_json,
+                         fetched_at = excluded.fetched_at""",
+                    (ck, td, json.dumps([round(v, 3) for v in vals]), now),
+                )
+            conn.execute("delete from ensemble_cache where fetched_at < ?", (now - 5 * 86400.0,))
+
+    def get_kv(self, key: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute("select v from kv_cache where k = ?", (key,)).fetchone()
+        return str(row["v"]) if row else None
+
+    def set_kv(self, key: str, value: str, now: float) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "insert into kv_cache (k, v, updated_at) values (?, ?, ?) on conflict(k) do update set v = excluded.v, updated_at = excluded.updated_at",
+                (key, value, now),
+            )
+
+    def load_provider_cache(self, provider: str, now: float) -> tuple[dict[tuple[str, str], tuple[float, float]], set[tuple[str, str]]]:
+        """Возвращает (кэш прогнозов провайдера <= 36ч, свежие ключи <= ENSEMBLE_CACHE_TTL)."""
+        cached: dict[tuple[str, str], tuple[float, float]] = {}
+        fresh: set[tuple[str, str]] = set()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "select city_key, target_date, pred_max, pred_std, fetched_at from provider_forecasts where provider = ? and fetched_at >= ?",
+                (provider, now - 36 * 3600.0),
+            ).fetchall()
+        for r in rows:
+            key = (str(r["city_key"]), str(r["target_date"]))
+            cached[key] = (float(r["pred_max"]), float(r["pred_std"]))
+            if (now - float(r["fetched_at"])) <= ENSEMBLE_CACHE_TTL:
+                fresh.add(key)
+        return cached, fresh
+
+    def save_provider_forecasts(
+        self,
+        provider: str,
+        preds: dict[tuple[str, str], tuple[float, float]],
+        unit_by_city: dict[str, str],
+        now: float,
+    ) -> None:
+        if not preds:
+            return
+        with self._connect() as conn:
+            for (ck, td), (mu, sd) in preds.items():
+                u = unit_by_city.get(ck, "C")
+                conn.execute(
+                    """insert into provider_forecasts (provider, city_key, target_date, unit, pred_max, pred_std, fetched_at)
+                       values (?, ?, ?, ?, ?, ?, ?)
+                       on conflict(provider, city_key, target_date) do update set
+                         unit = excluded.unit, pred_max = excluded.pred_max,
+                         pred_std = excluded.pred_std, fetched_at = excluded.fetched_at""",
+                    (provider, ck, td, u, round(float(mu), 2), round(float(sd), 2), now),
+                )
+
+    def seed_ensembles_from_snapshots(self) -> dict[tuple[str, str], list[float]]:
+        """Аварийный фолбэк при 429 до первого кэша: восстанавливает ансамбль по последним (ens_mean, ens_std) из snapshots."""
+        from statistics import NormalDist
+
+        out: dict[tuple[str, str], list[float]] = {}
+        nd = NormalDist()
+        z_grid = [nd.inv_cdf((i + 0.5) / 51.0) for i in range(51)]
+        with self._connect() as conn:
+            rows = conn.execute(
+                """select m.city_key, m.target_date, s.ens_mean, s.ens_std
+                   from snapshots s
+                   join markets m on m.condition_id = s.condition_id
+                   where s.ens_mean is not null and s.ens_std is not null
+                   order by s.ts desc"""
+            ).fetchall()
+        for r in rows:
+            key = (str(r["city_key"]), str(r["target_date"]))
+            if key in out:
+                continue
+            mean = float(r["ens_mean"])
+            std = max(0.3, float(r["ens_std"]))
+            out[key] = [mean + z * std for z in z_grid]
+        return out
 
     def process_cycle(self, rows: list[dict], now: float) -> dict:
         if not rows:
@@ -670,8 +1142,8 @@ class WeatherStore:
                 ):
                     cash, _eq = self._balances(conn)
                     stake = min(float(ord_row["stake"]), _cents(cash))
-                    if stake + 1e-9 >= MIN_STAKE:
-                        shares = stake / lim
+                    shares = stake / lim if lim > 0 else 0.0
+                    if stake + 1e-9 >= MIN_STAKE and shares + 1e-9 >= MIN_SHARES:
                         conn.execute("update paper_account set cash = cash - ? where id = 1", (stake,))
                         conn.execute(
                             """insert into paper_bets (
@@ -744,7 +1216,7 @@ class WeatherStore:
                     ask_edge = p_side - ask
                     if ask_edge > MAX_EDGE_SANITY:
                         continue
-                    if ask_edge >= TAKER_EDGE:
+                    if ALLOW_TAKER and ask_edge >= TAKER_EDGE:
                         cand = (ask_edge, "taker", side, p_side, ask)
                         if best is None or cand[0] > best[0]:
                             best = cand
@@ -758,9 +1230,14 @@ class WeatherStore:
                 if best is None:
                     continue
                 _score, kind, side, p_side, px_val = best
-                stake = _cents(min(max(MIN_STAKE, equity * STAKE_PCT), cash))
-                if stake + 1e-9 < MIN_STAKE:
-                    continue
+                if kind == "taker":
+                    stake = _cents(min(max(MIN_STAKE, equity * STAKE_PCT), cash))
+                    if stake + 1e-9 < MIN_STAKE:
+                        continue
+                else:
+                    stake = _maker_stake(equity, cash, px_val)
+                    if stake is None:
+                        continue
 
                 if kind == "taker":
                     shares = stake / px_val
@@ -879,13 +1356,93 @@ def resolve_finished(http: httpx.Client, store: WeatherStore) -> int:
 
 
 def run_once(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -> dict:
+    global _OPEN_METEO_BACKOFF_UNTIL, _YANDEX_BACKOFF_UNTIL, _YANDEX_LAST_ERR
     now = time.time()
     now_utc = datetime.now(timezone.utc)
+    if _OPEN_METEO_BACKOFF_UNTIL <= 0:
+        saved_bo = store.get_kv("open_meteo_backoff_until")
+        if saved_bo:
+            try:
+                _OPEN_METEO_BACKOFF_UNTIL = float(saved_bo)
+            except ValueError:
+                pass
+    if _YANDEX_BACKOFF_UNTIL <= 0:
+        saved_ybo = store.get_kv("yandex_backoff_until")
+        if saved_ybo:
+            try:
+                _YANDEX_BACKOFF_UNTIL = float(saved_ybo)
+            except ValueError:
+                pass
+        _YANDEX_LAST_ERR = store.get_kv("yandex_last_err") or ""
+
     events = fetch_weather_events(http)
     all_tokens = [tok for ev in events for b in ev["buckets"] for tok in (b["yes_token"], b["no_token"])]
     quotes = fetch_clob_quotes(http, all_tokens)
-    city_units = [(ev["city_key"], ev["unit"]) for ev in events]
-    ensembles = fetch_ensembles(http, city_units)
+    unit_by_city = {ev["city_key"]: ev["unit"] for ev in events}
+
+    # 1. Основной источник: Open-Meteo Ensemble (кэш 6ч)
+    cached_ens, fresh_keys = store.load_ensemble_cache(now)
+    missing_units = [
+        (ev["city_key"], ev["unit"])
+        for ev in events
+        if (ev["city_key"], ev["target_date"]) not in fresh_keys
+    ]
+    prev_bo = _OPEN_METEO_BACKOFF_UNTIL
+    fetched_ens = fetch_ensembles(http, missing_units) if missing_units else {}
+    if _OPEN_METEO_BACKOFF_UNTIL > prev_bo:
+        store.set_kv("open_meteo_backoff_until", str(_OPEN_METEO_BACKOFF_UNTIL), now)
+    if fetched_ens:
+        store.save_ensemble_cache(fetched_ens, now)
+        om_preds: dict[tuple[str, str], tuple[float, float]] = {}
+        for k, vals in fetched_ens.items():
+            mu = sum(vals) / len(vals)
+            sd = math.sqrt(sum((x - mu) ** 2 for x in vals) / max(1, len(vals) - 1))
+            om_preds[k] = (mu, max(0.5, sd))
+        store.save_provider_forecasts("open_meteo", om_preds, unit_by_city, now)
+
+    # 2. Резервные провайдеры (Open-Meteo 5-моделей, MET Norway, NOAA США, Яндекс Погода): сбор для сравнения и страховки от 429
+    backup_by_key: dict[tuple[str, str], list[tuple[float, float]]] = {}
+    for pname, fetcher in (
+        ("open_meteo_5m", fetch_open_meteo_5model),
+        ("met_no", fetch_met_no_forecasts),
+        ("noaa", fetch_noaa_forecasts),
+        ("yandex", fetch_yandex_forecasts),
+    ):
+        pcached, pfresh = store.load_provider_cache(pname, now)
+        pmiss = [
+            (ev["city_key"], ev["unit"])
+            for ev in events
+            if (ev["city_key"], ev["target_date"]) not in pfresh
+        ]
+        prev_ybo = _YANDEX_BACKOFF_UNTIL
+        pfetched = fetcher(http, pmiss) if pmiss else {}
+        if pname == "yandex" and _YANDEX_BACKOFF_UNTIL > prev_ybo:
+            store.set_kv("yandex_backoff_until", str(_YANDEX_BACKOFF_UNTIL), now)
+            store.set_kv("yandex_last_err", _YANDEX_LAST_ERR, now)
+        if pfetched:
+            store.save_provider_forecasts(pname, pfetched, unit_by_city, now)
+            pcached.update(pfetched)
+        for k, pred in pcached.items():
+            backup_by_key.setdefault(k, []).append(pred)
+
+    # 3. Каскад: если Open-Meteo не отдал свежий прогноз (429/сбой), строим ансамбль из резервных API
+    ensembles = dict(cached_ens)
+    ensembles.update(fetched_ens)
+    backup_ens_to_save: dict[tuple[str, str], list[float]] = {}
+    for ev in events:
+        k = (ev["city_key"], ev["target_date"])
+        if k not in fetched_ens and k not in fresh_keys and k in backup_by_key:
+            blended = _blend_backup_ensemble(backup_by_key[k])
+            if blended:
+                ensembles[k] = blended
+                backup_ens_to_save[k] = blended
+    if backup_ens_to_save:
+        store.save_ensemble_cache(backup_ens_to_save, now)
+
+    if any((ev["city_key"], ev["target_date"]) not in ensembles for ev in events):
+        seeded = store.seed_ensembles_from_snapshots()
+        for k, v in seeded.items():
+            ensembles.setdefault(k, v)
     metar_c = fetch_metar_today_max(http, [ev["city_key"] for ev in events])
 
     rows: list[dict] = []
@@ -945,6 +1502,19 @@ def run_once(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -
 
     stats = store.process_cycle(rows, now)
     resolved = resolve_finished(http, store) if do_resolve else 0
+    try:
+        with store._connect() as conn:
+            has_bt = conn.execute("select 1 from kv_cache where k = 'backtest'").fetchone()
+            if resolved > 0 or not has_bt:
+                bt = compute_backtest_data(conn)
+                conn.execute(
+                    "insert or replace into kv_cache(k, v, updated_at) values ('backtest', ?, ?)",
+                    (json.dumps(bt), time.time()),
+                )
+                conn.commit()
+            conn.execute("pragma wal_checkpoint(PASSIVE)")
+    except Exception:
+        log.exception("weather: ошибка кэширования backtest / checkpoint")
     return {"events": len(events), "buckets": len(rows), "resolved": resolved, **stats}
 
 
@@ -1083,8 +1653,8 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             "name": name,
             "train": {"n": tr["n"], "wins": tr["wins"], "roi": _finite(tr["roi"]), "roi_lo": _finite(tr["roi_lo"])},
             "test": {"n": te["n"], "wins": te["wins"], "roi": _finite(te["roi"]), "roi_lo": _finite(te["roi_lo"])},
-            "bank100All": round(START_CASH + sum(2.0 * r for r in all_ev_rets), 2),
-            "bank100Test": round(START_CASH + sum(2.0 * r for r in te_ev_rets), 2),
+            "bank100All": round(100.0 + sum(2.0 * r for r in all_ev_rets), 2),
+            "bank100Test": round(100.0 + sum(2.0 * r for r in te_ev_rets), 2),
             "confirmed": bool(tr_ok and te_ok),
             "status": "ПОДТВЕРЖДЕНА" if (tr_ok and te_ok) else "ЭКСПЕРИМЕНТАЛЬНАЯ",
         })
@@ -1098,9 +1668,183 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
     }
 
 
+_DASHBOARD_LOCK = threading.Lock()
+_DASHBOARD_CACHE: dict[str, tuple[float, dict]] = {}
+_BACKTEST_CACHE: dict[tuple[str, int], tuple[float, dict]] = {}
+_DASHBOARD_TTL = 15.0
+_BACKTEST_TTL = 300.0
+
+
+def _cached_backtest(conn: sqlite3.Connection, cache_key: tuple[str, int], now: float) -> dict:
+    try:
+        row = conn.execute("select v from kv_cache where k = 'backtest'").fetchone()
+        if row and row[0]:
+            return json.loads(row[0])
+    except Exception:
+        pass
+    cached = _BACKTEST_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < _BACKTEST_TTL:
+        return cached[1]
+    res = compute_backtest_data(conn)
+    _BACKTEST_CACHE[cache_key] = (now, res)
+    return res
+
+
+def compute_provider_quality(conn: sqlite3.Connection, now: float) -> list[dict]:
+    """Сравнивает качество прогнозов (MAE °C, Bias °C, попадание в бакет, P_win) по каждому API."""
+    from statistics import NormalDist
+
+    # 1. Выигравшие бакеты закрытых событий: (city_key, target_date) -> (low, high, unit)
+    actuals: dict[tuple[str, str], tuple[float | None, float | None, str]] = {}
+    for r in conn.execute("select city, target_date, bucket_label, unit from markets where outcome = 'Yes'"):
+        ck = str(r["city"] or "").strip().lower()
+        td = str(r["target_date"] or "").strip()
+        parsed = parse_temp_bucket(str(r["bucket_label"] or ""))
+        if ck and td and parsed is not None:
+            actuals[(ck, td)] = parsed
+
+    # 2. Загружаем все прогнозы из provider_forecasts
+    by_prov: dict[str, dict[tuple[str, str], tuple[float, float, str, float]]] = {k: {} for k, _ in PROVIDER_META}
+    has_pf = conn.execute("select 1 from sqlite_master where type='table' and name='provider_forecasts'").fetchone()
+    if has_pf:
+        for r in conn.execute("select provider, city_key, target_date, unit, pred_max, pred_std, fetched_at from provider_forecasts"):
+            p = str(r["provider"])
+            if p in by_prov:
+                by_prov[p][(str(r["city_key"]).lower(), str(r["target_date"]))] = (
+                    float(r["pred_max"]), float(r["pred_std"]), str(r["unit"]), float(r["fetched_at"]),
+                )
+
+    # Для open_meteo догружаем исторические оценки по уже закрытым событиям из snapshots (если ещё не в provider_forecasts)
+    if actuals:
+        snap_rows = conn.execute(
+            """select lower(m.city) as ck, m.target_date as td, m.unit as u,
+                      avg(s.ens_mean) as mu, avg(s.ens_std) as sd, max(s.ts) as ts
+               from snapshots s
+               join markets m on m.condition_id = s.condition_id
+               where m.outcome = 'Yes' and s.ens_mean is not null
+               group by lower(m.city), m.target_date"""
+        ).fetchall()
+        for r in snap_rows:
+            key = (str(r["ck"]), str(r["td"]))
+            if key not in by_prov["open_meteo"]:
+                by_prov["open_meteo"][key] = (
+                    float(r["mu"]), max(0.8, float(r["sd"] or 1.2)), str(r["u"] or "C"), float(r["ts"] or 0.0),
+                )
+
+    # Читаем backoff Open-Meteo и Яндекс из kv_cache
+    om_bo = 0.0
+    ya_bo = 0.0
+    ya_err = ""
+    if conn.execute("select 1 from sqlite_master where type='table' and name='kv_cache'").fetchone():
+        for k, v in conn.execute("select k, v from kv_cache where k in ('open_meteo_backoff_until', 'yandex_backoff_until', 'yandex_last_err')"):
+            if k == "open_meteo_backoff_until":
+                try:
+                    om_bo = float(v)
+                except ValueError:
+                    pass
+            elif k == "yandex_backoff_until":
+                try:
+                    ya_bo = float(v)
+                except ValueError:
+                    pass
+            elif k == "yandex_last_err":
+                ya_err = str(v or "")
+
+    out: list[dict] = []
+    for pid, label in PROVIDER_META:
+        preds = by_prov.get(pid) or {}
+        fresh_cnt = sum(1 for _k, v in preds.items() if (now - v[3]) <= ENSEMBLE_CACHE_TTL * 1.5)
+        total_cnt = len(preds)
+
+        abs_errs: list[float] = []
+        signed_errs: list[float] = []
+        hits = 0
+        p_wins: list[float] = []
+
+        for key, (lo, hi, u) in actuals.items():
+            if key not in preds:
+                continue
+            pred_max, pred_std, _pu, _ft = preds[key]
+            scale = 1.8 if u == "F" else 1.0
+            in_bucket = (lo is None or pred_max >= lo) and (hi is None or pred_max <= hi)
+            if in_bucket:
+                hits += 1
+            if lo is not None and hi is not None:
+                err = (pred_max - 0.5 * (lo + hi)) / scale
+            elif lo is None and hi is not None:
+                err = 0.0 if pred_max <= hi else (pred_max - hi) / scale
+            elif hi is None and lo is not None:
+                err = 0.0 if pred_max >= lo else (pred_max - lo) / scale
+            else:
+                err = 0.0
+            abs_errs.append(abs(err))
+            signed_errs.append(err)
+
+            nd = NormalDist(pred_max, max(0.8, pred_std))
+            p_hi = 1.0 if hi is None else nd.cdf(hi)
+            p_lo = 0.0 if lo is None else nd.cdf(lo)
+            p_wins.append(max(0.0, min(1.0, p_hi - p_lo)))
+
+        n_eval = len(abs_errs)
+        if pid == "open_meteo":
+            if om_bo > now:
+                mins_left = max(1, int((om_bo - now) / 60))
+                status = f"429 пауза ({mins_left}м, работает резерв)"
+            elif (os.environ.get("OPEN_METEO_API_KEY") or "").strip():
+                status = "активен (API-ключ)"
+            else:
+                status = "активен"
+        elif pid == "yandex":
+            ykeys, ydis = _load_yandex_keys()
+            if ydis:
+                status = "отключён (OFF)"
+            elif not ykeys:
+                status = "нет ключа (yandex_keys.txt / env)"
+            elif ya_bo > now:
+                mins_left = max(1, int((ya_bo - now) / 60))
+                status = f"{ya_err or 'пауза'} ({mins_left}м, работают резервы)"
+            else:
+                status = f"активен (ключей: {len(ykeys)})" if len(ykeys) > 1 else "активен"
+        elif pid == "noaa":
+            status = "активен (США)" if total_cnt > 0 else "ожидает цикл"
+        elif pid == "open_meteo_5m":
+            status = "активен (лёгкий, без 429)" if total_cnt > 0 else "ожидает цикл"
+        else:
+            status = "активен (мир)" if total_cnt > 0 else "ожидает цикл"
+
+        out.append({
+            "id": pid,
+            "name": label,
+            "status": status,
+            "freshCnt": fresh_cnt,
+            "totalCnt": total_cnt,
+            "evaluated": n_eval,
+            "maeC": round(sum(abs_errs) / n_eval, 2) if n_eval else None,
+            "biasC": round(sum(signed_errs) / n_eval, 2) if n_eval else None,
+            "hitRate": round(hits / n_eval, 4) if n_eval else None,
+            "avgPWin": round(sum(p_wins) / n_eval, 4) if n_eval else None,
+        })
+    return out
+
+
 def dashboard_summary(path: Path | None = None) -> dict:
     target = path or db_path()
+    cache_key = str(target)
     now = time.time()
+    cached = _DASHBOARD_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < _DASHBOARD_TTL:
+        return cached[1]
+    with _DASHBOARD_LOCK:
+        now = time.time()
+        cached = _DASHBOARD_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _DASHBOARD_TTL:
+            return cached[1]
+        data = _build_dashboard_summary(target, now)
+        _DASHBOARD_CACHE[cache_key] = (time.time(), data)
+        return data
+
+
+def _build_dashboard_summary(target: Path, now: float) -> dict:
     if not target.exists():
         now_iso = _now_iso()
         return {
@@ -1185,18 +1929,24 @@ def dashboard_summary(path: Path | None = None) -> dict:
         curve.append({"observed_at": _now_iso(), "equity": round(equity, 2)})
 
         # Топ живых перекосов по активным торгуемым вёдрам (исключая решённые 0.001 / 0.999)
+        cutoff = now - 1800
         latest_rows = conn.execute(
             """select m.city, m.target_date, m.unit, m.bucket_label, m.liq,
                       s.ts, s.p_ens_yes, s.ens_mean, s.ens_std, s.ens_n, s.metar_max,
                       s.yes_bid, s.yes_ask, s.no_bid, s.no_ask, s.edge_yes, s.edge_no
                from snapshots s
-               join (select condition_id, max(id) as max_id from snapshots group by condition_id) last on last.max_id = s.id
+               join (
+                 select condition_id, max(id) as max_id
+                 from snapshots
+                 where ts >= ?
+                 group by condition_id
+               ) last on last.max_id = s.id
                join markets m on m.condition_id = s.condition_id
-               where m.outcome is null and s.ts >= ?
+               where m.outcome is null
                  and ((s.yes_ask between 0.08 and 0.92) or (s.no_ask between 0.08 and 0.92))
                order by max(ifnull(s.edge_yes, -9), ifnull(s.edge_no, -9)) desc
                limit 50""",
-            (now - 1800,),
+            (cutoff,),
         ).fetchall()
         live_edges = []
         for r in latest_rows:
@@ -1234,7 +1984,8 @@ def dashboard_summary(path: Path | None = None) -> dict:
             "liveEdges": live_edges,
             "byCity": by_city,
             "orders": orders,
-            "backtest": compute_backtest_data(conn),
+            "providers": compute_provider_quality(conn, now),
+            "backtest": _cached_backtest(conn, (str(target), res_ev), now),
             "paper": {
                 "start": START_CASH,
                 "cash": round(cash, 2),
@@ -1245,6 +1996,7 @@ def dashboard_summary(path: Path | None = None) -> dict:
                 "wins": wins,
                 "losses": losses,
                 "stops": stops,
+                "perf": compute_perf(START_CASH, equity - START_CASH, acc["started_at"] if acc else None),
                 "open": open_rows,
                 "closed": closed_all[:30],
                 "curve": curve,
@@ -1261,6 +2013,9 @@ def _self_check() -> None:
     assert parse_temp_bucket("25°C or higher") == (24.5, None, "C")
     assert parse_temp_bucket("18°C") == (17.5, 18.5, "C")
     assert parse_temp_bucket("50-51°F") == (49.5, 51.5, "F")
+    assert _maker_stake(100.0, 100.0, 0.71) == 3.55
+    assert _maker_stake(200.0, 200.0, 0.50) == 4.00
+    assert _maker_stake(100.0, 2.00, 0.71) is None
 
     p_hit = ensemble_bucket_prob([18.0] * 100, 17.5, 18.5, "C", 0.5)
     assert 0.35 < p_hit < 0.70
