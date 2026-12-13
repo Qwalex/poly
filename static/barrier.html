@@ -121,7 +121,7 @@ const px = (v) => v == null ? "—" : Number(v).toFixed(3);
 const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
 
 const TZ_OFFSET_SEC = -new Date().getTimezoneOffset() * 60;
-const tv = { chart: null, series: null, fittedOnce: false, points: [] };
+const tv = { chart: null, series: null, fittedOnce: false, points: [], start: 75 };
 
 function initTv() {
   if (tv.chart || !window.LightweightCharts) return;
@@ -134,7 +134,7 @@ function initTv() {
     rightPriceScale: { borderColor: "#263042" },
   });
   tv.series = tv.chart.addBaselineSeries({
-    baseValue: { type: "price", price: 500 },
+    baseValue: { type: "price", price: tv.start },
     topLineColor: "#26a69a", topFillColor1: "rgba(38,166,154,0.28)", topFillColor2: "rgba(38,166,154,0.02)",
     bottomLineColor: "#ef5350", bottomFillColor1: "rgba(239,83,80,0.02)", bottomFillColor2: "rgba(239,83,80,0.28)",
     lineWidth: 2,
@@ -152,8 +152,10 @@ function setRange(r) {
 document.querySelectorAll("#tv-ranges button").forEach((b) => { b.onclick = () => setRange(b.dataset.range); });
 document.getElementById("tv-fit").onclick = () => setRange("all");
 
-function updateTv(raw, equity) {
+function updateTv(raw, equity, startCash) {
+  if (startCash != null && Number.isFinite(Number(startCash))) tv.start = Number(startCash);
   initTv();
+  if (tv.series) tv.series.applyOptions({ baseValue: { type: "price", price: tv.start } });
   const m = new Map();
   for (const r of raw || []) {
     const ms = new Date(r.observed_at).getTime();
@@ -165,7 +167,7 @@ function updateTv(raw, equity) {
     tv.series.setData(tv.points);
     if (!tv.fittedOnce) { tv.chart.timeScale().fitContent(); tv.fittedOnce = true; }
   }
-  document.getElementById("tv-hud").innerHTML = `<strong>${money(equity)}</strong><span>${signed(Number(equity || 500) - 500)}</span>`;
+  document.getElementById("tv-hud").innerHTML = `<strong>${money(equity)}</strong><span>${signed(Number(equity ?? tv.start) - tv.start)}</span>`;
 }
 
 function table(columns, rows, empty = "Пока пусто.") {
@@ -186,7 +188,7 @@ async function paint() {
     <span class="badge">Рынков: ${data.totalMarkets || 0} · Снимков: ${data.totalSnapshots || 0}</span>
   `;
   document.getElementById("equity-now").textContent = money(p.equity);
-  updateTv(p.curve || [], p.equity);
+  updateTv(p.curve || [], p.equity, p.start);
 
   const stats = [
     ["Свободно", money(p.cash)],

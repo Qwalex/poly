@@ -55,9 +55,10 @@ MARKETS = (
 )
 
 # Параметры идей из p_fair_ideas.md
-SPOT_STRIKE_MAX_AGE_SEC = 30.0     # Идея 1.1: фиксируем локальный spot_at_start в первые 30 с часа
-SPOT_STRIKE_WARMUP_SEC = 10.0      # Идея 1.1: первые 10 с окна на сыром spot_at_start не входим (стакан устаканивается)
-SPOT_STRIKE_ALLOW_FOK = False      # Идея 1.1: FOK-снайп разрешён только при официальном Gamma price_to_beat
+SPOT_STRIKE_ENABLED = False        # Идея 1.1: ОТКЛЮЧЕНА — базис spot vs Chainlink (1–5 bps) давал 7/8 стопов (-13.70$)
+SPOT_STRIKE_MAX_AGE_SEC = 30.0     # Идея 1.1 (если включить): окно захвата локального spot_at_start
+SPOT_STRIKE_WARMUP_SEC = 10.0      # Идея 1.1 (если включить): пауза на старте часа
+SPOT_STRIKE_ALLOW_FOK = False      # Идея 1.1 (если включить): FOK-снайп разрешён только при официальном Gamma price_to_beat
 MAX_UNHEDGED_WINDOWS = 2           # Идея 1.3: не более 2 одновременных неперекрытых первых ног
 INSTANT_MERGE_ENABLED = True       # Идея 1.4: мгновенный симулированный on-chain MERGE после замка
 ONCHAIN_MERGE_GAS_USD = 0.002      # Идея 1.4: консервативный газ Polygon за CTF.mergePositions
@@ -214,8 +215,13 @@ class CausalIVTrackerV2:
 class SpotStrikeTracker:
     """Фиксирует локальный spot_mid в первые секунды часа как временный страйк до ответа Gamma."""
 
-    def __init__(self, max_capture_delay: float = SPOT_STRIKE_MAX_AGE_SEC) -> None:
+    def __init__(
+        self,
+        max_capture_delay: float = SPOT_STRIKE_MAX_AGE_SEC,
+        enabled: bool = SPOT_STRIKE_ENABLED,
+    ) -> None:
         self._max_delay = float(max_capture_delay)
+        self._enabled = bool(enabled)
         self._strikes: dict[tuple[str, int], tuple[float, float]] = {}
 
     def record_if_start(self, frame: str, start_ts: int, now: float, spot: float | None) -> float | None:
@@ -242,9 +248,11 @@ class SpotStrikeTracker:
         spot: float | None,
     ) -> tuple[float | None, str]:
         """Возвращает (strike, source) с приоритетом официального Gamma price_to_beat над spot_at_start."""
-        local = self.record_if_start(frame, start_ts, now, spot)
         if gamma_ptb is not None and float(gamma_ptb) > 0:
             return float(gamma_ptb), "gamma_ptb"
+        if not self._enabled:
+            return None, "none"
+        local = self.record_if_start(frame, start_ts, now, spot)
         if local is not None and local > 0:
             return local, "spot_at_start"
         return None, "none"
@@ -836,12 +844,15 @@ class PFairV2Book:
                 other_res = base_mm._cents(sum(u["reserve"] for u in other_unh)) if inv_now <= 1e-9 else 0.0
                 avail_decision = max(0.0, cash - other_res) if inv_now <= 1e-9 else cash
                 anti_corr_full = inv_now <= 1e-9 and len(other_unh) >= MAX_UNHEDGED_WINDOWS
-                # Идея 1.1: на сыром spot_at_start (до Gamma price_to_beat) запрещаем FOK-снайп
-                # и выдерживаем первые SPOT_STRIKE_WARMUP_SEC (10 с) окна, пока стакан стабилизируется.
+                # Идея 1.1: если spot_at_start отключён — блокируем любые входы до Gamma price_to_beat;
+                # если включён — запрещаем FOK-снайп и выдерживаем первые SPOT_STRIKE_WARMUP_SEC окна.
                 effective_allow_fok = bool(allow_fok and (SPOT_STRIKE_ALLOW_FOK or strike_source == "gamma_ptb"))
-                spot_start_warmup = (
+                spot_start_blocked = (
                     strike_source == "spot_at_start"
-                    and (float(now) - float(start_ts)) < SPOT_STRIKE_WARMUP_SEC - 1e-9
+                    and (
+                        (not SPOT_STRIKE_ENABLED)
+                        or ((float(now) - float(start_ts)) < SPOT_STRIKE_WARMUP_SEC - 1e-9)
+                    )
                 )
 
                 actions = base_mm.next_actions_fair(
@@ -856,13 +867,13 @@ class PFairV2Book:
                             self._log_idea_conn(conn, now, frame, start_ts, "btc_lead_cancel", f"btc->cancel {toxic}")
                             break
 
-                if inv_now <= 1e-9 and spot_start_warmup:
+                if inv_now <= 1e-9 and spot_start_blocked:
                     actions["snipe"] = None
                     actions["places"] = [p for p in (actions.get("places") or []) if p.get("role") != "entry"]
                     actions["place"] = actions["places"][0] if actions["places"] else None
                     for order in open_orders:
                         if order.get("role") == "entry" and not any(oid == order["id"] for oid, _ in actions["cancel"]):
-                            actions["cancel"].append((order["id"], "прогрев окна 10с (spot_at_start)"))
+                            actions["cancel"].append((order["id"], "ждём официальный Gamma price_to_beat"))
 
                 if frame not in TRADE_FRAMES or anti_corr_full:
                     had_entry_intent = (actions["snipe"] is not None) or any(
@@ -1214,7 +1225,7 @@ class PFairV2Book:
         return {
             "strategy": "pfair_v2",
             "config": {
-                "spotAtStart": True,
+                "spotAtStart": SPOT_STRIKE_ENABLED,
                 "spotStartWarmupSec": SPOT_STRIKE_WARMUP_SEC,
                 "spotStartAllowFok": SPOT_STRIKE_ALLOW_FOK,
                 "btcLeadToxic": True,
@@ -1495,8 +1506,11 @@ def _self_check() -> None:
     p_t = fair_prob_up_v2(50250.0, 50000.0, 2.5, 1600.0, use_student_t=True, df=5.0, twap_pad=30.0)
     assert p_t < p_n and 0.90 < p_t < 0.99
 
-    # 2. Идея 1.1: SpotStrikeTracker — приоритет Gamma над локальным spot_at_start
-    st_tr = SpotStrikeTracker(max_capture_delay=30.0)
+    # 2. Идея 1.1: SpotStrikeTracker — по умолчанию отключена (только официальный Gamma price_to_beat)
+    st_off = SpotStrikeTracker(max_capture_delay=30.0)
+    assert st_off.resolve("1h", 1_700_000_000, 1_700_000_003.0, None, 48000.0) == (None, "none")
+    assert st_off.resolve("1h", 1_700_000_000, 1_700_000_090.0, 48001.5, 48050.0) == (48001.5, "gamma_ptb")
+    st_tr = SpotStrikeTracker(max_capture_delay=30.0, enabled=True)
     k1, s1 = st_tr.resolve("1h", 1_700_000_000, 1_700_000_003.0, None, 48000.0)
     assert k1 == 48000.0 and s1 == "spot_at_start"
     k2, s2 = st_tr.resolve("1h", 1_700_000_000, 1_700_000_090.0, 48001.5, 48050.0)
@@ -1522,13 +1536,13 @@ def _self_check() -> None:
     w2 = {"up_token": "U2", "down_token": "D2", "condition_id": "c2", "slug": "eth-1h"}
     w3 = {"up_token": "U3", "down_token": "D3", "condition_id": "c3", "slug": "sol-1h"}
 
-    # Первые 10 с окна на сыром spot_at_start вход заблокирован (стакан устаканивается)
-    r_early = book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 5.0, w1, q_eq, None, None, None, 0.50, "spot_at_start", True)
-    assert not r_early["events"] and len(book.open_orders(ws, "1h")) == 0
+    # При отключённом spot_at_start любые входы на нём заблокированы (даже после 10 с)
+    r_spot = book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 15.0, w1, q_eq, None, None, None, 0.50, "spot_at_start", True)
+    assert not r_spot["events"] and len(book.open_orders(ws, "1h")) == 0
 
-    # После 10 с открываем 1-ю ногу на 1h (через spot_at_start) и на eth-1h -> 2 нехеджированных окна!
-    book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 11.0, w1, q_eq, None, None, None, 0.50, "spot_at_start", True)
-    r1 = book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 13.0, w1, q_up_fill, None, None, None, 0.50, "spot_at_start", True)
+    # На официальном gamma_ptb открываем 1-ю ногу на 1h и на eth-1h -> 2 нехеджированных окна!
+    book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 11.0, w1, q_eq, None, None, None, 0.50, "gamma_ptb", True)
+    r1 = book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 13.0, w1, q_up_fill, None, None, None, 0.50, "gamma_ptb", True)
     assert r1["filled"]
 
     book.apply_tick(ws, ws + 3600, "eth-1h", 60.0, ws + 5.0, w2, q_eq, None, None, None, 0.50, "gamma_ptb", True)
@@ -1540,7 +1554,6 @@ def _self_check() -> None:
     r3 = book.apply_tick(ws, ws + 3600, "sol-1h", 60.0, ws + 14.0, w3, q_eq, None, None, None, 0.50, "gamma_ptb", True)
     assert not any("place entry" in e for e in r3["events"]) and len(book.open_orders(ws, "sol-1h")) == 0
     assert book.summary()["ideas"]["counts"]["anti_corr_block"] >= 1
-    assert book.summary()["ideas"]["counts"]["spot_start_entry"] >= 1
 
     # Как только 1h добирает хедж -> срабатывает мгновенный on-chain MERGE (кэш и слот СРАЗУ освобождаются)!
     cash_before_merge = book.summary()["cash"]

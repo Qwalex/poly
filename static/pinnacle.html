@@ -158,14 +158,14 @@ const untilStart = (ts) => {
 };
 
 const TZ_OFFSET_SEC = -new Date().getTimezoneOffset() * 60;
-const tv = { chart: null, series: null, fittedOnce: false, points: [], latestEquity: 500 };
+const tv = { chart: null, series: null, fittedOnce: false, points: [], latestEquity: 50, start: 50 };
 
 function renderHud(equity, timeSec = null) {
-  const eq = Number(equity ?? tv.latestEquity ?? 500);
+  const eq = Number(equity ?? tv.latestEquity ?? tv.start);
   const dt = timeSec != null
     ? `<span class="muted">${new Date((timeSec - TZ_OFFSET_SEC) * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</span>`
     : "";
-  document.getElementById("tv-hud").innerHTML = `<strong>${money(eq)}</strong><span>${signedMoney(eq - 500)}</span>${dt}`;
+  document.getElementById("tv-hud").innerHTML = `<strong>${money(eq)}</strong><span>${signedMoney(eq - tv.start)}</span>${dt}`;
 }
 
 function initTv() {
@@ -180,7 +180,7 @@ function initTv() {
     crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
   });
   tv.series = tv.chart.addBaselineSeries({
-    baseValue: { type: "price", price: 500 },
+    baseValue: { type: "price", price: tv.start },
     topLineColor: "#26a69a", topFillColor1: "rgba(38,166,154,0.28)", topFillColor2: "rgba(38,166,154,0.02)",
     bottomLineColor: "#ef5350", bottomFillColor1: "rgba(239,83,80,0.02)", bottomFillColor2: "rgba(239,83,80,0.28)",
     lineWidth: 2,
@@ -205,9 +205,11 @@ function setRange(r) {
 document.querySelectorAll("#tv-ranges button").forEach((b) => { b.onclick = () => setRange(b.dataset.range); });
 document.getElementById("tv-fit").onclick = () => setRange("all");
 
-function updateTv(raw, equity) {
+function updateTv(raw, equity, startCash) {
+  if (startCash != null && Number.isFinite(Number(startCash))) tv.start = Number(startCash);
   initTv();
   tv.latestEquity = equity;
+  if (tv.series) tv.series.applyOptions({ baseValue: { type: "price", price: tv.start } });
   const m = new Map();
   for (const r of raw || []) {
     const ms = new Date(r.observed_at).getTime();
@@ -267,7 +269,7 @@ async function paint() {
   `;
 
   document.getElementById("equity-now").textContent = money(paper.equity);
-  updateTv(paper.curve || [], paper.equity);
+  updateTv(paper.curve || [], paper.equity, paper.start);
 
   const totalPnl = Number(paper.equity || 50) - Number(paper.start || 50);
   const paperStats = [

@@ -125,7 +125,7 @@ function initTvChart() {
     rightPriceScale: { borderColor: "#263042" },
   });
   tv.series = tv.chart.addBaselineSeries({
-    baseValue: { type: "price", price: 500 },
+    baseValue: { type: "price", price: tv.start || 100 },
     topLineColor: "#26a69a",
     topFillColor1: "rgba(38,166,154,0.28)",
     topFillColor2: "rgba(38,166,154,0.02)",
@@ -152,8 +152,10 @@ function applyRange(range) {
   tv.chart.timeScale().setVisibleRange({ from: Math.max(tv.points[0].time, last - sec), to: last });
 }
 
-function updateTvChart(rawPoints, equity) {
+function updateTvChart(rawPoints, equity, startCash) {
+  if (startCash != null && Number.isFinite(Number(startCash))) tv.start = Number(startCash);
   initTvChart();
+  if (tv.series && tv.start != null) tv.series.applyOptions({ baseValue: { type: "price", price: tv.start } });
   tv.points = normPoints(rawPoints);
   if (tv.series && tv.points.length) {
     tv.series.setData(tv.points);
@@ -162,7 +164,8 @@ function updateTvChart(rawPoints, equity) {
       tv.fittedOnce = true;
     }
   }
-  const diff = Number(equity || 500) - 500;
+  const base = Number(tv.start || 100);
+  const diff = Number(equity ?? base) - base;
   document.getElementById("tv-hud").innerHTML = `<strong>${money(equity)}</strong><span>${signed(diff)}</span>`;
 }
 
@@ -206,7 +209,7 @@ async function paint() {
   document.getElementById("stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
   if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", data.perf);
   document.getElementById("equity-now").textContent = money(equity);
-  updateTvChart(data.curve || [], equity);
+  updateTvChart(data.curve || [], equity, startCash);
 
   document.getElementById("slip-note").textContent = `У каждого лидера свой независимый бюджет ($50 или $100) · ROI/APR/APY и прогноз считаются ровно от его бюджета · макс. токен ${Math.round((data.maxPosShare || 0.15) * 100)}%, событие 20%, слиппедж ≤ ${Math.round((data.maxSlippage || 0.03) * 100)}¢`;
   document.getElementById("leaders-table").innerHTML = table([

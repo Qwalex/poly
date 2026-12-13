@@ -43,12 +43,15 @@ class TestPFairV2Math(unittest.TestCase):
         self.assertTrue(2.0 < sig < 8.0, f"unexpected calibrated sigma={sig}")
 
     def test_spot_strike_tracker_priority(self) -> None:
-        tr = pv2.SpotStrikeTracker(max_capture_delay=30.0)
         st = 1_700_000_000
-        # В :00:02 Gamma ещё None -> мгновенный локальный spot_at_start
+        # По умолчанию (SPOT_STRIKE_ENABLED=False) сырой spot_at_start отключён — ждём Gamma price_to_beat
+        tr_off = pv2.SpotStrikeTracker(max_capture_delay=30.0)
+        self.assertEqual(tr_off.resolve("1h", st, st + 2.0, None, 48000.5), (None, "none"))
+        self.assertEqual(tr_off.resolve("1h", st, st + 65.0, 48001.2, 48099.0), (48001.2, "gamma_ptb"))
+        # При явном enabled=True: в :00:02 локальный spot_at_start, при появлении Gamma — gamma_ptb
+        tr = pv2.SpotStrikeTracker(max_capture_delay=30.0, enabled=True)
         k, src = tr.resolve("1h", st, st + 2.0, None, 48000.5)
         self.assertEqual((k, src), (48000.5, "spot_at_start"))
-        # Как только Gamma отдала price_to_beat -> мгновенно переключаемся на gamma_ptb
         k2, src2 = tr.resolve("1h", st, st + 65.0, 48001.2, 48099.0)
         self.assertEqual((k2, src2), (48001.2, "gamma_ptb"))
         # Если старт был поздно (>30с) без Gamma -> не выдумываем страйк
@@ -84,15 +87,14 @@ class TestPFairV2BookIntegration(unittest.TestCase):
         w2 = {"up_token": "U2", "down_token": "D2", "condition_id": "c2", "slug": "eth-1h"}
         w3 = {"up_token": "U3", "down_token": "D3", "condition_id": "c3", "slug": "sol-1h"}
 
-        # 2 окна открывают 1-ю ногу (spot_at_start после 10с прогрева, gamma_ptb сразу)
-        for fr, w, src, t0 in (("1h", w1, "spot_at_start", 11.0), ("eth-1h", w2, "gamma_ptb", 4.0)):
-            self.book.apply_tick(self.ws, self.ws + 3600, fr, 60.0, self.ws + t0, w, self.q_eq, None, None, None, 0.50, src, True)
-            r = self.book.apply_tick(self.ws, self.ws + 3600, fr, 60.0, self.ws + t0 + 2.0, w, self.q_up_fill, None, None, None, 0.50, src, True)
+        # 2 окна открывают 1-ю ногу на официальном gamma_ptb
+        for fr, w, t0 in (("1h", w1, 4.0), ("eth-1h", w2, 4.0)):
+            self.book.apply_tick(self.ws, self.ws + 3600, fr, 60.0, self.ws + t0, w, self.q_eq, None, None, None, 0.50, "gamma_ptb", True)
+            r = self.book.apply_tick(self.ws, self.ws + 3600, fr, 60.0, self.ws + t0 + 2.0, w, self.q_up_fill, None, None, None, 0.50, "gamma_ptb", True)
             self.assertTrue(r["filled"])
 
         s = self.book.summary()
         self.assertEqual(s["unhedgedCount"], 2)
-        self.assertGreaterEqual(s["ideas"]["counts"]["spot_start_entry"], 1)
 
         # 3-е окно заблокировано анти-корреляцией (MAX_UNHEDGED_WINDOWS=2)
         r3 = self.book.apply_tick(self.ws, self.ws + 3600, "sol-1h", 60.0, self.ws + 14.0, w3, self.q_eq, None, None, None, 0.50, "gamma_ptb", True)
@@ -144,20 +146,15 @@ class TestPFairV2BookIntegration(unittest.TestCase):
         self.assertTrue(r_hit["filled"])
         self.assertTrue(any("snipe fok up @0.54" in e for e in r_hit["events"]))
 
-    def test_spot_start_warmup_10s_and_no_fok(self) -> None:
+    def test_spot_start_disabled_blocks_entries_until_gamma(self) -> None:
         w = {"up_token": "US1", "down_token": "DS1", "condition_id": "cs1", "slug": "btc-1h-s"}
         q_stale = {"up_bid": 0.46, "up_ask": 0.47, "down_bid": 0.52, "down_ask": 0.53}
-        # 0..10с на сыром spot_at_start: ни FOK, ни пассивных лимиток (защита от базиса на старте часа)
-        for dt in (2.8, 6.0, 9.5):
+        # При SPOT_STRIKE_ENABLED=False на сыром spot_at_start заблокированы и лимитки, и FOK на любом шаге окна
+        for dt in (2.8, 12.0, 65.0):
             r = self.book.apply_tick(self.ws, self.ws + 3600, "1h", 60.0, self.ws + dt, w, q_stale, None, None, None, 0.50, "spot_at_start", allow_fok=True)
             self.assertEqual(r["events"], [])
             self.assertEqual(len(self.book.open_orders(self.ws, "1h")), 0)
-        # После 10с на spot_at_start: FOK по-прежнему ЗАПРЕЩЁН (даже при p_fair - ask >= 0.03), но пассивная лимитка ставится!
-        r_after = self.book.apply_tick(self.ws, self.ws + 3600, "1h", 60.0, self.ws + 10.2, w, q_stale, None, None, None, 0.50, "spot_at_start", allow_fok=True)
-        self.assertFalse(any("queue fok" in e for e in r_after["events"]))
-        self.assertTrue(any("place entry" in e for e in r_after["events"]))
-        self.assertGreaterEqual(len(self.book.open_orders(self.ws, "1h")), 1)
-        # При официальном gamma_ptb в первые 3с и лимитка, и FOK разрешены сразу
+        # При официальном gamma_ptb и лимитка, и FOK разрешены сразу
         w_g = {"up_token": "UG1", "down_token": "DG1", "condition_id": "cg1", "slug": "eth-1h-g"}
         r_g = self.book.apply_tick(self.ws, self.ws + 3600, "eth-1h", 60.0, self.ws + 3.0, w_g, q_stale, None, None, None, 0.55, "gamma_ptb", allow_fok=True)
         self.assertTrue(any("queue fok" in e for e in r_g["events"]))
