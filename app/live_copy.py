@@ -131,6 +131,97 @@ def get_exchange():
         return _EXCHANGE_SINGLETON
 
 
+_FAIL_DECISIONS = frozenset({"rejected", "error", "unconfirmed", "skipped"})
+
+
+def _clip_market(title: str, outcome: str) -> str:
+    head = " · ".join(part for part in (str(outcome or "").strip(), str(title or "").strip()) if part)
+    head = " ".join(head.split())
+    if len(head) > 180:
+        head = head[:179] + "…"
+    return head or "—"
+
+
+def _safe_reason(reason: str) -> str:
+    text = str(reason or "")
+    try:
+        from app.trading import _safe
+        text = _safe(text)
+    except Exception:
+        text = text[:280]
+    token = (os.environ.get("TG_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if token and len(token) >= 8:
+        text = text.replace(token, "***")
+    return " ".join(text.split())[:280]
+
+
+def fill_text(
+    *,
+    title: str,
+    outcome: str,
+    side: str,
+    stake: float,
+    price: float,
+    leader: float | None,
+    delayed: bool = False,
+) -> str:
+    head = "Живая копия: отложенный ордер исполнился" if delayed else f"Живая копия: купил {side or 'BUY'}"
+    lines = [head, _clip_market(title, outcome), f"{float(stake):.2f} $ @ {float(price):.3f}"]
+    if leader is not None:
+        try:
+            leader_px = float(leader)
+        except (TypeError, ValueError):
+            leader_px = None
+        if leader_px is not None and math.isfinite(leader_px):
+            lines.append(f"лидер {leader_px:.3f}")
+    if delayed:
+        lines.append("подтверждено по трейдам CLOB")
+    return "\n".join(lines)
+
+
+def fail_text(*, title: str, outcome: str, reason: str) -> str:
+    why = _safe_reason(reason) or "без текста"
+    return "\n".join([
+        "Живая копия: ордер не исполнен",
+        _clip_market(title, outcome),
+        f"причина: {why}",
+    ])
+
+
+def settle_text(
+    *,
+    title: str,
+    outcome: str,
+    pnl: float,
+    stake: float,
+    proceeds: float,
+    won: bool,
+) -> str:
+    word = "выигрыш" if won else "проигрыш"
+    return "\n".join([
+        f"Живая копия: {word} {float(pnl):+.2f} $",
+        _clip_market(title, outcome),
+        f"ставка {float(stake):.2f} $ · выплата {float(proceeds):.2f} $",
+    ])
+
+
+def toggle_text(enabled: bool) -> str:
+    return "Живая копия: включена" if enabled else "Живая копия: на паузе"
+
+
+def _deliver(text: str) -> None:
+    try:
+        from app.telegram_bot import notify_text
+        notify_text(text)
+    except Exception:
+        log.info("живая копия: телеграм не отправлен")
+
+
+def _ping(text: str) -> None:
+    """После записи в SQLite. Сеть к Telegram не стоит на пути ордера."""
+    threading.Thread(target=_deliver, args=(text,), daemon=True, name="live-tg").start()
+
+
 class LiveCopyBook:
     """Изолированная книга реальной торговли по одному (или списку) проверенному лидеру."""
 
@@ -274,6 +365,7 @@ class LiveCopyBook:
     def set_enabled(self, enabled: bool) -> dict:
         with self._lock, self._connect() as conn:
             conn.execute("update config set enabled = ? where id = 1", (1 if enabled else 0,))
+        _ping(toggle_text(enabled))
         return self.summary()
 
     def refresh_wallet(self, exchange: Any | None = None) -> dict:
@@ -580,6 +672,18 @@ class LiveCopyBook:
                     )
                 self._record_snapshot(conn)
 
+        if decision == "filled" and filled_usd > 0:
+            _ping(fill_text(
+                title=plan["title"],
+                outcome=plan["outcome"],
+                side="BUY",
+                stake=filled_usd,
+                price=fill_price if fill_price else plan["ask_px"],
+                leader=leader_price,
+            ))
+        elif decision in _FAIL_DECISIONS:
+            _ping(fail_text(title=plan["title"], outcome=plan["outcome"], reason=reason))
+
         return {
             "dedupeKey": key,
             "decision": decision,
@@ -678,7 +782,16 @@ class LiveCopyBook:
                         ),
                     )
                 self._record_snapshot(conn)
-                recovered += 1
+            _ping(fill_text(
+                title=str(row.get("title") or ""),
+                outcome=str(row.get("outcome") or ""),
+                side=str(row.get("side") or "BUY"),
+                stake=usd,
+                price=px,
+                leader=row.get("leader_price"),
+                delayed=True,
+            ))
+            recovered += 1
         return recovered
 
     def settle(self) -> int:
@@ -700,6 +813,7 @@ class LiveCopyBook:
                 resolutions[cid] = fetch_market_resolution(cid)
 
         settled = 0
+        notices: list[str] = []
         with self._lock, self._connect() as conn:
             for r in opened:
                 tok = r["token_id"]
@@ -717,6 +831,14 @@ class LiveCopyBook:
                         (_now(), payout_px, pnl, reason, payout_px, tok),
                     )
                     conn.execute("delete from follows where token_id = ?", (tok,))
+                    notices.append(settle_text(
+                        title=str(r.get("title") or ""),
+                        outcome=str(r.get("outcome") or ""),
+                        pnl=pnl,
+                        stake=float(r["stake"]),
+                        proceeds=proceeds,
+                        won=payout_px >= 0.5,
+                    ))
                     settled += 1
                     continue
                 q = quotes.get(tok)
@@ -728,6 +850,8 @@ class LiveCopyBook:
                             (float(mk), tok),
                         )
             self._record_snapshot(conn)
+        for text in notices:
+            _ping(text)
         return settled
 
     def summary(self) -> dict:
@@ -809,7 +933,10 @@ class LiveCopyBook:
 
 
 def _self_check() -> None:
-    import tempfile
+    global _ping
+    sent: list[str] = []
+    previous = _ping
+    _ping = sent.append
 
     class MockExchange:
         def __init__(self) -> None:
@@ -827,9 +954,24 @@ def _self_check() -> None:
             st = preview["stake"]
             return {"status": "filled", "order_id": f"ord-{self.posts}", "filled_usd": st, "shares": st / px, "fill_price": px}
 
+    class SkipExchange(MockExchange):
+        def preview(self, token: str, ask: float, slippage: float, stake: float) -> dict:
+            row = super().preview(token, ask, slippage, stake)
+            row["skip"] = "no spending allowance"
+            return row
+
+    try:
+        _check_book(MockExchange, SkipExchange, sent)
+    finally:
+        _ping = previous
+
+
+def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
+    import tempfile
+
     folder = Path(tempfile.mkdtemp())
     book = LiveCopyBook(folder / "live.sqlite")
-    ex = MockExchange()
+    ex = mock_cls()
     book.refresh_wallet(exchange=ex)
     s0 = book.summary()
     assert s0["enabled"] is True and s0["budget"] == 20.0 and s0["walletBalance"] == 34.35
@@ -848,20 +990,86 @@ def _self_check() -> None:
         "usdcSize": 1500.0,
         "size": 2205.88,
     }
-    # 1. Чужой лидер игнорируется
+    # 1. Чужой лидер игнорируется и в чат не пишется
     assert book.apply([{**cmd, "dedupeKey": "tx-other", "wallet": "0x0000"}], quotes={"tok-live-1": {"ask": 0.69}}, exchange=ex) == []
+    assert sent == []
     # 2. Живая покупка wangyou1288
     r1 = book.apply([cmd], quotes={"tok-live-1": {"ask": 0.69}}, exchange=ex)[0]
     assert r1["decision"] == "filled" and r1["orderId"] == "ord-1" and ex.posts == 1
-    # 3. Повтор того же dedupeKey НЕ отправляет второй ордер
+    assert len(sent) == 1
+    assert sent[0].startswith("Живая копия: купил BUY")
+    assert "Yes · Will X happen?" in sent[0]
+    assert "3.00 $ @ 0.690" in sent[0]
+    assert "лидер 0.680" in sent[0]
+    # 3. Повтор того же dedupeKey НЕ отправляет второй ордер и не дублирует сообщение
     r_dup = book.apply([cmd], quotes={"tok-live-1": {"ask": 0.69}}, exchange=ex)[0]
-    assert r_dup["duplicate"] is True and ex.posts == 1
-    # 4. Пауза блокирует новые ордера
+    assert r_dup["duplicate"] is True and ex.posts == 1 and len(sent) == 1
+    # 4. Срыв после резерва (биржа не взяла ордер) пишется в чат
+    skip_ex = skip_cls()
+    r_skip = book.apply(
+        [{**cmd, "dedupeKey": "tx-skip", "tokenId": "tok-live-skip", "price": 0.40}],
+        quotes={"tok-live-skip": {"ask": 0.41}},
+        exchange=skip_ex,
+    )[0]
+    assert r_skip["decision"] == "skipped" and skip_ex.posts == 0
+    assert len(sent) == 2
+    assert sent[1].startswith("Живая копия: ордер не исполнен")
+    assert "Yes · Will X happen?" in sent[1]
+    assert "причина: no spending allowance" in sent[1]
+    # 5. Пауза блокирует новые ордера. Сам пропуск фильтра в чат не идёт.
     book.set_enabled(False)
+    assert sent[-1] == "Живая копия: на паузе"
+    paused_at = len(sent)
     r_pause = book.apply([{**cmd, "dedupeKey": "tx-2", "tokenId": "tok-live-2"}], quotes={"tok-live-2": {"ask": 0.50}}, exchange=ex)[0]
-    assert r_pause["decision"] == "paused" and ex.posts == 1
+    assert r_pause["decision"] == "paused" and ex.posts == 1 and len(sent) == paused_at
     s1 = book.summary()
     assert len(s1["open"]) == 1 and s1["cash"] < 20.0 and s1["perf"]["roiPct"] is not None
+
+    book.reconcile_orders = lambda exchange=None: 0
+    saved_quotes = fetch_clob_quotes
+    saved_res = fetch_market_resolution
+    globals()["fetch_clob_quotes"] = lambda tokens: {}
+    globals()["fetch_market_resolution"] = lambda cid: {"tok-live-1": 1.0} if cid == "cond-1" else None
+    before_settle = len(sent)
+    try:
+        closed_n = book.settle()
+    finally:
+        globals()["fetch_clob_quotes"] = saved_quotes
+        globals()["fetch_market_resolution"] = saved_res
+    assert closed_n == 1 and len(sent) == before_settle + 1
+    assert sent[-1].startswith("Живая копия: выигрыш")
+    assert "Yes · Will X happen?" in sent[-1]
+    assert "ставка " in sent[-1] and "выплата " in sent[-1]
+
+    late = fill_text(title="Will X happen?", outcome="Yes", side="BUY", stake=1.05, price=0.42, leader=0.40, delayed=True)
+    assert late.startswith("Живая копия: отложенный ордер исполнился")
+    assert "1.05 $ @ 0.420" in late and "лидер 0.400" in late
+    assert late.endswith("подтверждено по трейдам CLOB")
+    win = settle_text(title="Will X happen?", outcome="Yes", pnl=0.42, stake=1.05, proceeds=1.47, won=True)
+    assert win.startswith("Живая копия: выигрыш +0.42 $")
+    assert "ставка 1.05 $ · выплата 1.47 $" in win
+    loss = settle_text(title="Will X happen?", outcome="No", pnl=-0.80, stake=1.05, proceeds=0.0, won=False)
+    assert loss.startswith("Живая копия: проигрыш -0.80 $")
+
+    sentinel = "supersecretkeyvalue"
+    saved_secret = os.environ.get("POLYMARKET_API_SECRET")
+    os.environ["POLYMARKET_API_SECRET"] = sentinel
+    try:
+        hidden = fail_text(title="T", outcome="No", reason=f"err {sentinel}")
+    finally:
+        if saved_secret is None:
+            os.environ.pop("POLYMARKET_API_SECRET", None)
+        else:
+            os.environ["POLYMARKET_API_SECRET"] = saved_secret
+    assert sentinel not in hidden and "***" in hidden
+
+    from app import telegram_bot as tg
+    saved_creds = tg.credentials
+    tg.credentials = lambda: ("", set())
+    try:
+        assert tg.notify_text("не должно уйти в сеть") is False
+    finally:
+        tg.credentials = saved_creds
     print("live_copy ok")
 
 

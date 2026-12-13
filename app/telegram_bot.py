@@ -83,11 +83,11 @@ def _redact(text: str, token: str) -> str:
     return text[-1500:]
 
 
-_ENV_KEYS = ("TG_TOKEN", "TG_CHAT_ID", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+_ENV_KEYS = ("TG_TOKEN", "TG_CHAT_ID", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "USER_ID")
 
 
 def load_telegram_env() -> None:
-    """TG_TOKEN и TELEGRAM_* из .env. Уже заданные переменные не затирает, значения не пишет в лог."""
+    """TG_TOKEN, TELEGRAM_* и USER_ID из .env. Уже заданные переменные не затирает, значения не пишет в лог."""
     path = Path(__file__).resolve().parent.parent / ".env"
     if not path.is_file():
         return
@@ -105,13 +105,52 @@ def load_telegram_env() -> None:
 def credentials() -> tuple[str, set[int]]:
     load_telegram_env()
     token = (os.environ.get("TG_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
-    raw = os.environ.get("TG_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID") or ""
+    raw = (os.environ.get("TG_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    if not raw:
+        raw = (os.environ.get("USER_ID") or "").strip()
     chats: set[int] = set()
     for part in raw.replace(";", ",").split(","):
         part = part.strip()
         if part.lstrip("-").isdigit():
             chats.add(int(part))
     return token, chats
+
+
+def notify_text(text: str) -> bool:
+    """Синхронно шлёт обычный текст в чаты из credentials. Сбой чата не поднимает исключение."""
+    token, chats = credentials()
+    body = (text or "").strip()
+    if not token or not chats or not body:
+        if body and (not token or not chats):
+            log.info("телеграм: сообщение не отправлено, нет токена или чата")
+        return False
+    ok = False
+    try:
+        with httpx.Client(timeout=8.0, trust_env=False) as client:
+            for chat in sorted(chats):
+                try:
+                    response = client.post(
+                        f"https://api.telegram.org/bot{token}/sendMessage",
+                        json={
+                            "chat_id": chat,
+                            "text": body[:4000],
+                            "disable_web_page_preview": True,
+                        },
+                    )
+                    try:
+                        data = response.json()
+                    except Exception:
+                        data = {}
+                    if response.status_code == 200 and data.get("ok"):
+                        ok = True
+                    else:
+                        desc = data.get("description") or response.status_code
+                        log.warning("телеграм: не отправилось в %s: %s", chat, _redact(str(desc), token))
+                except Exception as exc:
+                    log.warning("телеграм: не отправилось в %s: %s", chat, _redact(str(exc), token))
+    except Exception as exc:
+        log.warning("телеграм: отправка не удалась: %s", _redact(str(exc), token))
+    return ok
 
 
 def esc(value) -> str:
