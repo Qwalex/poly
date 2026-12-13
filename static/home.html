@@ -30,6 +30,17 @@
     .kpi-val { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 4px; }
     .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
 
+    .sys-banner {
+      background: linear-gradient(135deg, rgba(96, 165, 250, 0.08), rgba(34, 197, 94, 0.05));
+      border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px;
+    }
+    .sys-item-lbl { font-size: 11.5px; color: var(--muted); }
+    .sys-item-val { font-size: 16px; font-weight: 600; margin-top: 3px; font-variant-numeric: tabular-nums; }
+    .sys-item-sub { font-size: 12px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .sys-item a { color: var(--text); text-decoration: none; }
+    .sys-item a:hover { color: var(--accent); }
+
     .toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
     .seg { display: inline-flex; gap: 4px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 3px; }
     .seg button {
@@ -120,6 +131,7 @@
 </header>
 
 <main>
+  <section class="sys-banner" id="sys-banner" aria-label="Работа системы и успехи"></section>
   <section class="kpi-grid" id="kpi-grid" aria-label="Общие показатели"></section>
 
   <section class="toolbar">
@@ -154,6 +166,7 @@
             <th>Кэш</th>
             <th>PnL</th>
             <th>ROI</th>
+            <th>Срок / темп</th>
             <th>Открыто</th>
             <th>Закрыто (WR)</th>
             <th>Обновлено</th>
@@ -202,6 +215,84 @@
     if (sec < 3600) return Math.floor(sec / 60) + "м назад";
     if (sec < 86400) return Math.floor(sec / 3600) + "ч назад";
     return Math.floor(sec / 86400) + "д назад";
+  }
+
+  function fmtDuration(sec) {
+    if (sec == null || !Number.isFinite(Number(sec)) || sec < 0) return "—";
+    const s = Math.floor(Number(sec));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return h > 0 ? `${d}д ${h}ч` : `${d}д`;
+    if (h > 0) return m > 0 ? `${h}ч ${m}м` : `${h}ч`;
+    return Math.max(1, m) + "м";
+  }
+
+  function fmtDateShort(iso) {
+    if (!iso) return "—";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return "—";
+    return new Date(t).toLocaleDateString("ru-RU", { day: "numeric", month: "short", year: "numeric" });
+  }
+
+  function fmtPace(perf) {
+    if (!perf || !perf.ready || perf.dayUsd == null) return "";
+    const tilde = perf.preliminary ? "~" : "";
+    return `${tilde}${signedUsd(perf.dayUsd)}/д`;
+  }
+
+  function renderSystemBanner(sys, totals) {
+    const el = document.getElementById("sys-banner");
+    if (!sys) { el.innerHTML = ""; return; }
+
+    const runStr = fmtDuration(sys.runningSec);
+    const sinceStr = sys.startedAt ? `с ${fmtDateShort(sys.startedAt)}` : "нет данных";
+    const mktExtra = sys.marketsRunningSec && sys.marketsRunningSec > (sys.runningSec || 0) + 3600
+      ? ` · рынки ${fmtDuration(sys.marketsRunningSec)}` : "";
+    const upStr = fmtDuration(sys.serverUptimeSec);
+
+    const pp = sys.paperPerf;
+    const lp = sys.livePerf;
+    const pPace = pp && pp.ready && pp.dayUsd != null
+      ? `<span class="${clsOf(pp.dayUsd)}">${pp.preliminary ? "~" : ""}${signedUsd(pp.dayUsd)}/д (${signedPct(pp.dayPct)}/д)</span>`
+      : '<span class="muted">накопление данных</span>';
+    const lPace = lp && lp.ready && lp.dayUsd != null
+      ? ` · реал <span class="${clsOf(lp.dayUsd)}">${lp.preliminary ? "~" : ""}${signedUsd(lp.dayUsd)}/д</span>`
+      : "";
+    const pMonth = pp && pp.ready && pp.monthPct != null
+      ? `Ориентир бумага/мес: <span class="${clsOf(pp.monthUsd)}">${pp.preliminary ? "~" : ""}${signedUsd(pp.monthUsd)} (${signedPct(pp.monthPct)})</span>`
+      : "Прогноз появится после 1ч+ работы";
+
+    const wrStr = sys.winratePct != null ? `${sys.winratePct}%` : "—";
+    const bestPnl = sys.bestByPnl
+      ? `<a href="${esc(sys.bestByPnl.href)}">${esc(sys.bestByPnl.title)}</a> <span class="${clsOf(sys.bestByPnl.pnl)}">${signedUsd(sys.bestByPnl.pnl)}</span>`
+      : "—";
+    const bestRoi = sys.bestByRoi
+      ? `ROI: <a href="${esc(sys.bestByRoi.href)}">${esc(sys.bestByRoi.title)}</a> <span class="${clsOf(sys.bestByRoi.roiPct)}">${signedPct(sys.bestByRoi.roiPct)}</span>`
+      : "";
+
+    el.innerHTML = `
+      <div class="sys-item">
+        <div class="sys-item-lbl">Время работы стратегий</div>
+        <div class="sys-item-val">${runStr} <span class="muted" style="font-size:12px;font-weight:400">(${sinceStr})</span></div>
+        <div class="sys-item-sub">Сервер аптайм: ${upStr}${mktExtra}</div>
+      </div>
+      <div class="sys-item">
+        <div class="sys-item-lbl">Успехи за это время</div>
+        <div class="sys-item-val">${sys.profitableCount || 0} из ${sys.tradingStrategies || 0} стратегий в плюсе</div>
+        <div class="sys-item-sub">Закрыто ${sys.totalClosed || 0} сделок/окон · WR ${wrStr}</div>
+      </div>
+      <div class="sys-item">
+        <div class="sys-item-lbl">Средний темп (бумага / реал)</div>
+        <div class="sys-item-val" style="font-size:14.5px">${pPace}${lPace}</div>
+        <div class="sys-item-sub">${pMonth}</div>
+      </div>
+      <div class="sys-item">
+        <div class="sys-item-lbl">Лидеры за время работы</div>
+        <div class="sys-item-val" style="font-size:14.5px">${bestPnl}</div>
+        <div class="sys-item-sub">${bestRoi}</div>
+      </div>
+    `;
   }
 
   function sparkSvg(pts, startVal) {
@@ -316,6 +407,9 @@
       const wrStr = c.winratePct != null ? `${c.winratePct}%` : "—";
       const openStr = c.openOrders ? `${c.openPositions} / ${c.openOrders} орд.` : String(c.openPositions || 0);
       const altLink = c.altHref ? `<a href="${esc(c.altHref)}">рынки →</a>` : "";
+      const runTag = c.runningSec != null ? `в работе ${fmtDuration(c.runningSec)}` : "";
+      const paceStr = fmtPace(c.perf);
+      const footLeft = [runTag, paceStr, c.note || ""].filter(Boolean).join(" · ");
 
       return `
         <article class="strat-card ${cardCls}">
@@ -348,7 +442,7 @@
             </div>
           </div>
           <div class="strat-foot">
-            <span>${esc(c.note || "")}</span>
+            <span>${esc(footLeft)}</span>
             <span class="strat-links">${altLink}<a href="${esc(c.href)}">открыть →</a></span>
           </div>
         </article>
@@ -361,6 +455,10 @@
     document.getElementById("hub-tbody").innerHTML = items.map((c) => {
       const wr = c.winratePct != null ? ` (${c.winratePct}%)` : "";
       const openStr = c.openOrders ? `${c.openPositions} + ${c.openOrders}о` : String(c.openPositions || 0);
+      const pace = fmtPace(c.perf);
+      const ageCell = c.runningSec != null
+        ? `${fmtDuration(c.runningSec)}` + (pace ? ` · <span class="${clsOf(c.perf.dayUsd)}">${pace}</span>` : "")
+        : "—";
       return `
         <tr>
           <td><a href="${esc(c.href)}">${esc(c.title)}</a></td>
@@ -370,6 +468,7 @@
           <td>${usd(c.cash)}</td>
           <td class="${clsOf(c.pnl)}">${signedUsd(c.pnl)}</td>
           <td class="${clsOf(c.roiPct)}">${signedPct(c.roiPct)}</td>
+          <td>${ageCell}</td>
           <td>${openStr}</td>
           <td>${c.closedCount || 0}${wr}</td>
           <td class="muted">${relTime(c.updatedAt)}</td>
@@ -380,6 +479,7 @@
 
   function renderAll(data) {
     lastData = data;
+    renderSystemBanner(data.system, data.totals || {});
     renderKpi(data.totals || {});
     renderCards(data.strategies || []);
     renderTable(data.strategies || []);

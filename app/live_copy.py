@@ -84,10 +84,12 @@ DEFAULT_LEADER_NAME = "wangyou1288"
 DEFAULT_LEADER_SLOT = "paper-4"
 DEFAULT_BUDGET = 20.0
 MIN_STAKE = 1.05          # $1.00 минимум CLOB V2 + буфер $0.05 на комиссию/округление
-ACCUM_FLOOR = 0.75        # на $10 округляем долю >= $0.75 до MIN_STAKE, чтобы не пропускать входы
-MAX_POS_SHARE = 0.20      # макс. 20% бюджета ($2.00) на один токен
-MAX_EVENT_POSITIONS = 2   # макс. 2 позиции на одно событие
-MAX_EVENT_SHARE = 0.30    # макс. 30% бюджета ($3.00) на одно событие
+ACCUM_FLOOR = 0.75        # на $20 округляем долю >= $0.75 до MIN_STAKE, чтобы не пропускать входы
+MAX_POS_SHARE = 0.35      # макс. 35% бюджета на один токен (чтобы 5× conviction-ставка лидера не обрезалась)
+MAX_EVENT_POSITIONS = 2   # макс. 2 активные позиции на одно событие
+MAX_EVENT_SHARE = 0.50    # макс. 50% бюджета на одно событие (многокартовые матчи)
+DECIDED_LOW = 0.03        # марк <= 0.03 или >= 0.97: карта фактически решена, ждёт on-chain резолва
+DECIDED_HIGH = 0.97
 BUY_MIN_PX = 0.03
 BUY_MAX_PX = 0.90
 MAX_SLIPPAGE = 0.03       # макс. слиппедж относительно цены лидера
@@ -503,14 +505,22 @@ class LiveCopyBook:
 
             room_event = room_pos
             if event_slug:
-                ev = conn.execute(
-                    """select count(*) as cnt, coalesce(sum(stake), 0) as s
+                ev_rows = conn.execute(
+                    """select stake, shares, price, mark
                        from positions where status = 'open' and event_slug = ? and token_id <> ?""",
                     (event_slug, token),
-                ).fetchone()
-                ev_cnt, ev_stake = int(ev["cnt"] or 0), float(ev["s"] or 0.0)
+                ).fetchall()
+                ev_cnt = 0
+                ev_stake = 0.0
+                for er in ev_rows:
+                    mk = er["mark"]
+                    if mk is not None and (float(mk) <= DECIDED_LOW or float(mk) >= DECIDED_HIGH):
+                        continue
+                    ev_cnt += 1
+                    cur_px = float(mk) if mk is not None else float(er["price"])
+                    ev_stake += min(float(er["stake"]), float(er["shares"]) * cur_px)
                 if not is_open and ev_cnt >= MAX_EVENT_POSITIONS:
-                    return _log_skip("event_cap", f"уже {ev_cnt} позиций в этом событии")
+                    return _log_skip("event_cap", f"уже {ev_cnt} активных позиций в этом событии")
                 max_event = _cents(max(MIN_STAKE, equity * MAX_EVENT_SHARE))
                 room_event = max(0.0, max_event - (ev_stake + already_stake))
                 if room_event + 1e-9 < MIN_STAKE:
@@ -1040,6 +1050,50 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
     assert sent[-1].startswith("Живая копия: выигрыш")
     assert "Yes · Will X happen?" in sent[-1]
     assert "ставка " in sent[-1] and "выплата " in sent[-1]
+
+    # 6. Пропорциональность 5×-ставки и игнорирование уже решённой карты (mark <= 0.03) в event_cap
+    book.set_enabled(True)
+    r_m3 = book.apply(
+        [{
+            **cmd,
+            "dedupeKey": "cs2-map3",
+            "tokenId": "tok-map3",
+            "conditionId": "cond-map3",
+            "title": "CS2: NAVI vs FURIA - Map 3",
+            "outcome": "FURIA",
+            "eventSlug": "cs2-navi-furia",
+            "price": 0.63,
+            "portfolioUsdc": 36000.0,
+            "usdcSize": 2050.0,
+            "size": 3254.0,
+        }],
+        quotes={"tok-map3": {"ask": 0.63}},
+        exchange=ex,
+    )[0]
+    assert r_m3["decision"] == "filled"
+    # Карта 3 проиграна (mark упал до 0.01), но on-chain ещё не закрыта (status='open').
+    with book._lock, book._connect() as conn:
+        conn.execute("update positions set mark = 0.01 where token_id = 'tok-map3'")
+    r_m4 = book.apply(
+        [{
+            **cmd,
+            "dedupeKey": "cs2-map4",
+            "tokenId": "tok-map4",
+            "conditionId": "cond-map4",
+            "title": "CS2: NAVI vs FURIA - Map 4",
+            "outcome": "FURIA",
+            "eventSlug": "cs2-navi-furia",
+            "price": 0.56,
+            "portfolioUsdc": 36000.0,
+            "usdcSize": 9950.0,
+            "size": 17768.0,
+        }],
+        quotes={"tok-map4": {"ask": 0.56}},
+        exchange=ex,
+    )[0]
+    assert r_m4["decision"] == "filled"
+    # Ставка на Map 4 (5× лидера) должна быть не меньше 4× от Map 3 и не упираться в старый event_cap!
+    assert r_m4["stake"] >= r_m3["stake"] * 4.0, f"m3={r_m3['stake']}, m4={r_m4['stake']}"
 
     late = fill_text(title="Will X happen?", outcome="Yes", side="BUY", stake=1.05, price=0.42, leader=0.40, delayed=True)
     assert late.startswith("Живая копия: отложенный ордер исполнился")

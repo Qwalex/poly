@@ -17,10 +17,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.perf_metrics import _parse_ts, compute_perf
+
 log = logging.getLogger("app.home_summary")
 
 CACHE_TTL = 10.0
 MIN_FORCE_INTERVAL = 2.0
+_PROCESS_START = time.time()
 
 _LOCK = threading.Lock()
 _CACHE_AT = 0.0
@@ -29,6 +32,28 @@ _CACHE_PAYLOAD: dict[str, Any] | None = None
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _running_sec(started_at: str | float | int | None, now_ts: float) -> int | None:
+    st = _parse_ts(started_at)
+    if st is None:
+        return None
+    return max(0, int(now_ts - st))
+
+
+def _compact_perf(start: float | None, pnl: float | None, started_at: str | float | int | None, now_ts: float) -> dict[str, Any] | None:
+    if start is None or pnl is None or start <= 0:
+        return None
+    p = compute_perf(start, pnl, started_at, now_ts=now_ts)
+    return {
+        "days": p["days"],
+        "ready": p["ready"],
+        "preliminary": p["preliminary"],
+        "dayUsd": p["dayUsd"],
+        "dayPct": p["dayPct"],
+        "monthUsd": p["monthUsd"],
+        "monthPct": p["monthPct"],
+    }
 
 
 def _open_ro(path: Path) -> sqlite3.Connection | None:
@@ -146,6 +171,9 @@ def _offline_card(
         "winratePct": None,
         "closedUnit": "сделок",
         "sparkline": [],
+        "startedAt": None,
+        "runningSec": None,
+        "perf": None,
         "updatedAt": None,
     }
 
@@ -227,6 +255,7 @@ def _read_live_copy() -> dict[str, Any]:
             "closedUnit": "сделок",
             "walletBalance": round(wallet_bal, 2) if wallet_bal is not None else None,
             "sparkline": spark,
+            "startedAt": cfg["started_at"],
             "updatedAt": (last_ord["ts"] if last_ord else None) or cl["last_at"] or cfg["started_at"],
         }
     finally:
@@ -336,6 +365,7 @@ def _read_copytrade() -> dict[str, Any]:
             "winratePct": _winrate(wins, closed_cnt),
             "closedUnit": "сделок",
             "sparkline": spark,
+            "startedAt": acc["started_at"],
             "updatedAt": (last_sig["ts"] if last_sig else None) or last_closed or acc["started_at"],
         }
     finally:
@@ -416,6 +446,7 @@ def _read_window_maker(
             "winratePct": _winrate(wins, closed_cnt),
             "closedUnit": "окон",
             "sparkline": spark,
+            "startedAt": acc["started_at"],
             "updatedAt": updated,
         }
     finally:
@@ -495,6 +526,7 @@ def _read_pinnacle() -> dict[str, Any]:
             "winratePct": _winrate(wins, closed_cnt),
             "closedUnit": "ставок",
             "sparkline": spark,
+            "startedAt": acc["started_at"],
             "updatedAt": cl["last_at"] or acc["started_at"],
         }
     finally:
@@ -569,6 +601,7 @@ def _read_paper_engine(
             "winratePct": _winrate(wins, closed_cnt),
             "closedUnit": "ставок",
             "sparkline": spark,
+            "startedAt": acc["started_at"],
             "updatedAt": updated,
         }
     finally:
@@ -594,6 +627,7 @@ def _read_markets_auto(state: dict, host) -> dict[str, Any]:
     live_bets = 0
     live_wins = 0
     live_pnl = 0.0
+    first_ts = None
     last_ts = None
 
     for path, _keys in host.journals():
@@ -617,6 +651,7 @@ def _read_markets_auto(state: dict, host) -> dict[str, Any]:
                               COUNT(*) AS cnt,
                               COALESCE(SUM(CASE WHEN COALESCE(won, 0) = 1 THEN 1 ELSE 0 END), 0) AS wins,
                               COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                              MIN(created_at) AS first_ts,
                               MAX(updated_at) AS ts
                        FROM auto_bets
                        WHERE status = 'filled' AND outcome IS NOT NULL
@@ -630,6 +665,8 @@ def _read_markets_auto(state: dict, host) -> dict[str, Any]:
                         paper_bets += int(r["cnt"] or 0)
                         paper_wins += int(r["wins"] or 0)
                         paper_pnl += float(r["pnl"] or 0.0)
+                    if r["first_ts"] and (first_ts is None or int(r["first_ts"]) < first_ts):
+                        first_ts = int(r["first_ts"])
                     if r["ts"] and (last_ts is None or int(r["ts"]) > last_ts):
                         last_ts = int(r["ts"])
         finally:
@@ -638,6 +675,7 @@ def _read_markets_auto(state: dict, host) -> dict[str, Any]:
     total_bets = paper_bets + live_bets
     total_wins = paper_wins + live_wins
     total_pnl = paper_pnl + live_pnl
+    started_iso = datetime.fromtimestamp(first_ts, timezone.utc).isoformat(timespec="seconds") if first_ts else None
     updated_iso = datetime.fromtimestamp(last_ts, timezone.utc).isoformat(timespec="seconds") if last_ts else None
 
     note_parts = [f"Рынков: {total_markets}", f"подтверждено: {verified_cnt}"]
@@ -678,6 +716,7 @@ def _read_markets_auto(state: dict, host) -> dict[str, Any]:
         "liveBets": live_bets,
         "livePnl": round(live_pnl, 2),
         "sparkline": [],
+        "startedAt": started_iso,
         "updatedAt": updated_iso,
     }
 
@@ -750,8 +789,14 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
             log.warning("home_summary %s failed: %r", key, exc)
             cards.append(_offline_card(key, key, f"/{key}", "paper", "Ошибка чтения", 0.0, str(exc)[:80]))
 
+    now_ts = time.time()
+    for c in cards:
+        c["runningSec"] = _running_sec(c.get("startedAt"), now_ts)
+        c["perf"] = _compact_perf(c.get("start"), c.get("pnl"), c.get("startedAt"), now_ts)
+
     paper_cards = [c for c in cards if c["mode"] == "paper" and c["available"]]
     live_cards = [c for c in cards if c["mode"] == "live" and c["available"]]
+    trading_cards = paper_cards + live_cards
     markets_card = next((c for c in cards if c["key"] == "markets"), None)
 
     paper_start = sum(float(c["start"] or 0.0) for c in paper_cards)
@@ -770,12 +815,72 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
     live_enabled = any(c["status"] == "active" for c in live_cards)
     live_wallet = next((c.get("walletBalance") for c in live_cards if c.get("walletBalance") is not None), None)
 
+    def _earliest_iso(items: list[dict[str, Any]]) -> str | None:
+        best_ts = None
+        best_iso = None
+        for item in items:
+            raw = item.get("startedAt")
+            ts = _parse_ts(raw)
+            if ts is not None and (best_ts is None or ts < best_ts):
+                best_ts = ts
+                best_iso = raw
+        return best_iso
+
+    paper_started_at = _earliest_iso(paper_cards)
+    live_started_at = _earliest_iso(live_cards)
+    system_started_at = _earliest_iso(trading_cards) or _earliest_iso(cards)
+    markets_started_at = markets_card.get("startedAt") if markets_card else None
+
+    profitable_cnt = sum(1 for c in trading_cards if (c.get("pnl") or 0.0) > 0)
+    best_pnl_card = max(trading_cards, key=lambda c: float(c.get("pnl") or -1e9), default=None)
+    best_roi_card = max(
+        [c for c in trading_cards if c.get("roiPct") is not None],
+        key=lambda c: float(c["roiPct"]),
+        default=None,
+    )
+    total_closed_tr = sum(int(c.get("closedCount") or 0) for c in trading_cards)
+    total_wins_tr = sum(int(c.get("wins") or 0) for c in trading_cards)
+
     gen_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     return {
         "generatedAt": _now_iso(),
         "genMs": gen_ms,
         "cacheTtlSec": int(CACHE_TTL),
+        "system": {
+            "startedAt": system_started_at,
+            "runningSec": _running_sec(system_started_at, now_ts),
+            "marketsStartedAt": markets_started_at,
+            "marketsRunningSec": _running_sec(markets_started_at, now_ts),
+            "serverUptimeSec": max(0, int(now_ts - _PROCESS_START)),
+            "tradingStrategies": len(trading_cards),
+            "profitableCount": profitable_cnt,
+            "totalClosed": total_closed_tr,
+            "totalWins": total_wins_tr,
+            "winratePct": _winrate(total_wins_tr, total_closed_tr),
+            "paperPerf": _compact_perf(paper_start, paper_pnl, paper_started_at, now_ts),
+            "livePerf": _compact_perf(live_start, live_pnl, live_started_at, now_ts),
+            "bestByPnl": (
+                {
+                    "title": best_pnl_card["title"],
+                    "href": best_pnl_card["href"],
+                    "pnl": best_pnl_card["pnl"],
+                    "roiPct": best_pnl_card["roiPct"],
+                }
+                if best_pnl_card
+                else None
+            ),
+            "bestByRoi": (
+                {
+                    "title": best_roi_card["title"],
+                    "href": best_roi_card["href"],
+                    "pnl": best_roi_card["pnl"],
+                    "roiPct": best_roi_card["roiPct"],
+                }
+                if best_roi_card
+                else None
+            ),
+        },
         "totals": {
             "paper": {
                 "strategies": len(paper_cards),

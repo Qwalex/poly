@@ -51,10 +51,12 @@ def leader_default_budget(wallet: str) -> float:
 START_CASH = 100.0
 MIN_STAKE = 1.0
 MIN_LIMIT_SHARES = 5.0
-MAX_POS_SHARE = 0.15
+MAX_POS_SHARE = 0.35
 MAX_LEADER_SHARE = 1.00
 MAX_EVENT_POSITIONS = 2
-MAX_EVENT_SHARE = 0.20
+MAX_EVENT_SHARE = 0.50
+DECIDED_LOW = 0.03
+DECIDED_HIGH = 0.97
 BUY_MIN_PX = 0.03
 BUY_MAX_PX = 0.90
 MAX_SLIPPAGE = 0.03
@@ -71,8 +73,8 @@ REASONS = {
     "opened": "открыта доля по CLOB ask",
     "added": "добор доли по CLOB ask",
     "accum": "доля лидера ещё меньше 1 $",
-    "pos_cap": "лимит 10 % на позицию",
-    "leader_cap": "лимит 20 % на лидера",
+    "pos_cap": "лимит 35 % на позицию",
+    "leader_cap": "лимит на лидера",
     "event_cap": "лимит позиций на одно событие",
     "no_cash": "нет свободного доллара",
     "no_size": "нет размера ставки лидера",
@@ -476,13 +478,22 @@ class CopyBook:
     def _event_open_stats(self, conn: sqlite3.Connection, leader_wallet: str, event_slug: str, exclude_token: str = "") -> tuple[int, float]:
         if not event_slug:
             return 0, 0.0
-        row = conn.execute(
-            """select count(*) as cnt, coalesce(sum(stake), 0) as s
+        rows = conn.execute(
+            """select stake, shares, price, mark
                from positions
                where status = 'open' and leader_wallet = ? and event_slug = ? and token_id <> ?""",
             (leader_wallet, event_slug, exclude_token),
-        ).fetchone()
-        return int(row["cnt"] or 0), float(row["s"] or 0.0)
+        ).fetchall()
+        cnt = 0
+        active_stake = 0.0
+        for row in rows:
+            mk = row["mark"]
+            if mk is not None and (float(mk) <= DECIDED_LOW or float(mk) >= DECIDED_HIGH):
+                continue
+            cnt += 1
+            cur_px = float(mk) if mk is not None else float(row["price"])
+            active_stake += min(float(row["stake"]), float(row["shares"]) * cur_px)
+        return cnt, active_stake
 
     def _remember(
         self,
@@ -1146,10 +1157,20 @@ def _self_check() -> None:
     )[0]
     assert r_ev1["decision"] == "opened" and r_ev2["decision"] == "opened" and r_ev3["decision"] == "event_cap"
 
+    # 8. Завершённая, но ещё не зарезолвленная карта (mark <= 0.03) не режет event_cap следующей карты
+    with book._lock, book._connect() as conn:
+        conn.execute("update positions set mark = 0.01 where token_id = 'tok_ev1'")
+    r_ev4 = book.apply(
+        [cmd(dedupeKey="ev4", wallet=w2, leaderSlot="paper-2", leaderName="Weather", tokenId="tok_ev4", eventSlug="ev-same", usdcSize=600, size=1200)],
+        quotes={"tok_ev4": {"bid": 0.49, "ask": 0.50}},
+        require_live_quote=True,
+    )[0]
+    assert r_ev4["decision"] == "opened"
+
     s = book.summary()
     assert s["avgSlippageCents"] is not None
     assert any(l["wallet"] == w1 and l["openCount"] == 1 for l in s["leaders"])
-    assert any(l["wallet"] == w2 and l["openCount"] == 3 for l in s["leaders"])
+    assert any(l["wallet"] == w2 and l["openCount"] == 4 for l in s["leaders"])
 
 
 if __name__ == "__main__":
