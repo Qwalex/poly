@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>polyhistory — Сводка всех стратегий</title>
+  <link rel="stylesheet" href="/static/style.css?v=19">
+  <script>
+    (function () {
+      const h = location.hash || "";
+      if (/^#(5m|15m|1h|4h|1d|(eth|sol|xrp|xau)\/(5m|15m|1h|4h|1d))$/i.test(h)) {
+        location.replace("/markets" + h);
+      }
+    })();
+  </script>
+  <style>
+    .nav-links { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .nav-links a.active { color: var(--text); font-weight: 600; }
+    .header-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+    .btn-lite {
+      background: transparent; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 4px 10px; cursor: pointer; font: inherit; font-size: 12px;
+    }
+    .btn-lite:hover { border-color: var(--accent); color: var(--accent); }
+    .btn-lite:disabled { opacity: 0.5; cursor: default; }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .kpi-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+    .kpi-label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .kpi-val { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 4px; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
+
+    .toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+    .seg { display: inline-flex; gap: 4px; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 3px; }
+    .seg button {
+      background: transparent; border: 0; color: var(--muted); padding: 4px 10px;
+      border-radius: 6px; cursor: pointer; font: inherit; font-size: 12px;
+    }
+    .seg button.active { background: var(--border); color: var(--text); font-weight: 500; }
+
+    .strat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+    .strat-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+      display: flex; flex-direction: column; gap: 10px; transition: border-color 0.15s ease;
+    }
+    .strat-card:hover { border-color: #3a4254; }
+    .strat-card.is-live { border-left: 3px solid var(--up); }
+    .strat-card.is-paused { border-left: 3px solid #f59e0b; }
+    .strat-card.is-offline { opacity: 0.72; }
+
+    .strat-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .strat-title { font-size: 15px; font-weight: 600; color: var(--text); text-decoration: none; }
+    .strat-title:hover { color: var(--accent); }
+    .strat-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600;
+      padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap;
+    }
+    .pill.live { color: #86efac; border-color: rgba(34, 197, 94, 0.4); background: rgba(34, 197, 94, 0.1); }
+    .pill.paper { color: #93c5fd; border-color: rgba(96, 165, 250, 0.35); background: rgba(96, 165, 250, 0.08); }
+    .pill.signals { color: #d8b4fe; border-color: rgba(192, 132, 252, 0.35); background: rgba(192, 132, 252, 0.08); }
+    .pill.paused { color: #fcd34d; border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.1); }
+    .pill.offline { color: var(--muted); background: rgba(139, 147, 163, 0.08); }
+
+    .dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; background: currentColor; }
+
+    .strat-mid { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; }
+    .strat-eq { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.15; }
+    .strat-pnl { font-size: 13px; font-variant-numeric: tabular-nums; margin-top: 2px; }
+    .spark { width: 116px; height: 32px; flex-shrink: 0; display: block; }
+
+    .metrics-row {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+      padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; font-variant-numeric: tabular-nums;
+    }
+    .m-lbl { color: var(--muted); font-size: 11px; }
+    .m-val { color: var(--text); font-weight: 500; }
+
+    .strat-foot {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      font-size: 11.5px; color: var(--muted);
+    }
+    .strat-links { display: flex; gap: 10px; align-items: center; flex-shrink: 0; }
+    .strat-links a { color: var(--accent); text-decoration: none; font-weight: 500; }
+    .strat-links a:hover { text-decoration: underline; }
+
+    .table-wrap { overflow-x: auto; }
+    table.hub-table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+    table.hub-table th, table.hub-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+    table.hub-table th:first-child, table.hub-table td:first-child,
+    table.hub-table th:nth-child(2), table.hub-table td:nth-child(2) { text-align: left; }
+    table.hub-table th { color: var(--muted); font-weight: 500; font-size: 12px; }
+    table.hub-table tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
+    table.hub-table a { color: var(--text); text-decoration: none; font-weight: 500; }
+    table.hub-table a:hover { color: var(--accent); }
+  </style>
+</head>
+<body>
+<header>
+  <div class="header-main">
+    <h1>polyhistory</h1>
+    <nav class="nav-links" aria-label="Навигация">
+      <a class="overview-link active" href="/">главная</a>
+      <a class="overview-link" href="/markets">рынки</a>
+      <a class="overview-link" href="/overview">сводка</a>
+      <a class="overview-link" href="/copy">копирование</a>
+      <a class="overview-link" href="/live">реал</a>
+      <a class="overview-link" href="/momoney">окна</a>
+      <a class="overview-link" href="/pfair">p_fair+</a>
+      <a class="overview-link" href="/pinnacle">pinnacle</a>
+      <a class="overview-link" href="/weather">погода</a>
+      <a class="overview-link" href="/barrier">барьеры</a>
+    </nav>
+  </div>
+  <div class="header-meta">
+    <span id="meta-info">загрузка…</span>
+    <button id="refresh-btn" type="button" class="btn-lite">Обновить</button>
+  </div>
+</header>
+
+<main>
+  <section class="kpi-grid" id="kpi-grid" aria-label="Общие показатели"></section>
+
+  <section class="toolbar">
+    <div class="seg" id="filter-seg" role="tablist" aria-label="Фильтр">
+      <button type="button" data-filter="all" class="active">Все</button>
+      <button type="button" data-filter="paper">Бумага</button>
+      <button type="button" data-filter="live">Реал</button>
+      <button type="button" data-filter="signals">Сигналы</button>
+    </div>
+    <div class="seg" id="sort-seg" role="tablist" aria-label="Сортировка">
+      <button type="button" data-sort="default" class="active">По порядку</button>
+      <button type="button" data-sort="pnl">PnL $</button>
+      <button type="button" data-sort="roi">ROI %</button>
+    </div>
+  </section>
+
+  <section class="strat-grid" id="strat-grid" aria-label="Стратегии"></section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Сводная таблица стратегий</h2>
+      <span class="muted small" id="table-note"></span>
+    </div>
+    <div class="table-wrap">
+      <table class="hub-table">
+        <thead>
+          <tr>
+            <th>Стратегия</th>
+            <th>Режим</th>
+            <th>Старт</th>
+            <th>Баланс</th>
+            <th>Кэш</th>
+            <th>PnL</th>
+            <th>ROI</th>
+            <th>Открыто</th>
+            <th>Закрыто (WR)</th>
+            <th>Обновлено</th>
+          </tr>
+        </thead>
+        <tbody id="hub-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  const POLL_MS = 20000;
+  let lastData = null;
+  let lastFetchedAt = 0;
+  let activeFilter = "all";
+  let activeSort = "default";
+  let inFlight = false;
+
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+
+  const usd = (v) => (v == null || Number.isNaN(Number(v))) ? "—" : "$" + Number(v).toFixed(2);
+  const signedUsd = (v) => {
+    if (v == null || Number.isNaN(Number(v))) return "—";
+    const n = Number(v);
+    return (n > 0 ? "+$" : n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
+  };
+  const signedPct = (v) => {
+    if (v == null || Number.isNaN(Number(v))) return "—";
+    const n = Number(v);
+    return (n > 0 ? "+" : "") + n.toFixed(2) + "%";
+  };
+  const clsOf = (v) => (v == null || Number(v) === 0) ? "muted" : (Number(v) > 0 ? "up" : "down");
+
+  function relTime(iso) {
+    if (!iso) return "—";
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return "—";
+    const sec = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (sec < 60) return sec + "с назад";
+    if (sec < 3600) return Math.floor(sec / 60) + "м назад";
+    if (sec < 86400) return Math.floor(sec / 3600) + "ч назад";
+    return Math.floor(sec / 86400) + "д назад";
+  }
+
+  function sparkSvg(pts, startVal) {
+    if (!pts || pts.length < 2) {
+      return '<svg class="spark" viewBox="0 0 116 32" aria-hidden="true"><line x1="2" y1="16" x2="114" y2="16" stroke="#262b36" stroke-width="1" stroke-dasharray="3 3"/></svg>';
+    }
+    const vals = pts.map(Number).filter(Number.isFinite);
+    if (vals.length < 2) return "";
+    let mn = Math.min(...vals);
+    let mx = Math.max(...vals);
+    if (startVal != null && Number.isFinite(Number(startVal))) {
+      mn = Math.min(mn, Number(startVal));
+      mx = Math.max(mx, Number(startVal));
+    }
+    const span = mx - mn || 1;
+    const w = 112, h = 26, ox = 2, oy = 3;
+    const coords = vals.map((v, i) => {
+      const x = ox + (i / (vals.length - 1)) * w;
+      const y = oy + (1 - (v - mn) / span) * h;
+      return x.toFixed(1) + "," + y.toFixed(1);
+    }).join(" ");
+    const diff = vals[vals.length - 1] - (startVal != null ? Number(startVal) : vals[0]);
+    const color = diff > 0 ? "#22c55e" : diff < 0 ? "#ef4444" : "#60a5fa";
+    let baseLine = "";
+    if (startVal != null && Number.isFinite(Number(startVal))) {
+      const by = (oy + (1 - (Number(startVal) - mn) / span) * h).toFixed(1);
+      baseLine = `<line x1="2" y1="${by}" x2="114" y2="${by}" stroke="#2d3444" stroke-width="1" stroke-dasharray="2 2"/>`;
+    }
+    return `<svg class="spark" viewBox="0 0 116 32" aria-hidden="true">${baseLine}<polyline fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" points="${coords}"/></svg>`;
+  }
+
+  function pillHtml(c) {
+    if (!c.available) return '<span class="pill offline"><span class="dot"></span>нет данных</span>';
+    if (c.mode === "live") {
+      return c.status === "active"
+        ? '<span class="pill live"><span class="dot"></span>РЕАЛ · ВКЛ</span>'
+        : '<span class="pill paused"><span class="dot"></span>РЕАЛ · ПАУЗА</span>';
+    }
+    if (c.mode === "signals") {
+      return c.status === "active"
+        ? '<span class="pill live"><span class="dot"></span>АВТО · ВКЛ</span>'
+        : '<span class="pill signals"><span class="dot"></span>СИГНАЛЫ</span>';
+    }
+    return '<span class="pill paper"><span class="dot"></span>БУМАГА</span>';
+  }
+
+  function renderKpi(totals) {
+    const p = totals.paper || {};
+    const l = totals.live || {};
+    const m = totals.markets || {};
+    const wr = p.winratePct != null ? ` · WR ${p.winratePct}%` : "";
+    const liveBadge = l.enabled
+      ? '<span class="pill live"><span class="dot"></span>ВКЛ</span>'
+      : '<span class="pill paused"><span class="dot"></span>ПАУЗА</span>';
+    const walletSub = l.walletBalance != null ? ` · кошелёк ${usd(l.walletBalance)}` : "";
+
+    document.getElementById("kpi-grid").innerHTML = `
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Бумажный портфель (${p.strategies || 0})</span><span class="${clsOf(p.roiPct)}">${signedPct(p.roiPct)}</span></div>
+        <div class="kpi-val">${usd(p.equity)}</div>
+        <div class="kpi-sub">Старт ${usd(p.start)} · PnL <span class="${clsOf(p.pnl)}">${signedUsd(p.pnl)}</span></div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Реальная торговля</span>${liveBadge}</div>
+        <div class="kpi-val">${usd(l.equity)}</div>
+        <div class="kpi-sub">Бюджет ${usd(l.start)} · PnL <span class="${clsOf(l.pnl)}">${signedUsd(l.pnl)}</span>${walletSub}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Активность (бумага)</span><span>Кэш ${usd(p.cash)}</span></div>
+        <div class="kpi-val">${p.openPositions || 0} поз. / ${p.openOrders || 0} орд.</div>
+        <div class="kpi-sub">В позициях ${usd(p.locked)} · закрыто ${p.closedCount || 0}${wr}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Рынки Up/Down</span><span>${m.autoRunning ? "авто ВКЛ" : "авто СТОП"}</span></div>
+        <div class="kpi-val">${m.count || 0} рынков</div>
+        <div class="kpi-sub">Подтверждённых стратегий: ${m.verified || 0} · <a href="/overview" class="overview-link">сводка →</a></div>
+      </div>
+    `;
+  }
+
+  function filteredList(list) {
+    let items = list.slice();
+    if (activeFilter !== "all") {
+      items = items.filter((c) => c.mode === activeFilter);
+    }
+    if (activeSort === "pnl") {
+      items.sort((a, b) => (b.pnl ?? -1e9) - (a.pnl ?? -1e9));
+    } else if (activeSort === "roi") {
+      items.sort((a, b) => (b.roiPct ?? -1e9) - (a.roiPct ?? -1e9));
+    }
+    return items;
+  }
+
+  function renderCards(list) {
+    const items = filteredList(list);
+    const grid = document.getElementById("strat-grid");
+    if (!items.length) {
+      grid.innerHTML = '<div class="card muted">Нет стратегий по выбранному фильтру.</div>';
+      return;
+    }
+
+    grid.innerHTML = items.map((c) => {
+      const cardCls = !c.available ? "is-offline" : (c.mode === "live" ? (c.status === "active" ? "is-live" : "is-paused") : "");
+      const pnlCls = clsOf(c.pnl);
+      const isSignals = c.mode === "signals";
+      const mainVal = isSignals
+        ? (c.closedCount ? signedUsd(c.pnl) : `${c.marketsCount || 0} рынков`)
+        : usd(c.equity);
+      const mainSub = isSignals
+        ? `бумага ${signedUsd(c.paperPnl)} (${c.paperBets || 0}) · реал ${signedUsd(c.livePnl)} (${c.liveBets || 0})`
+        : `<span class="${pnlCls}">${signedUsd(c.pnl)} (${signedPct(c.roiPct)})</span>`;
+      const wrStr = c.winratePct != null ? `${c.winratePct}%` : "—";
+      const openStr = c.openOrders ? `${c.openPositions} / ${c.openOrders} орд.` : String(c.openPositions || 0);
+      const altLink = c.altHref ? `<a href="${esc(c.altHref)}">рынки →</a>` : "";
+
+      return `
+        <article class="strat-card ${cardCls}">
+          <div class="strat-head">
+            <div>
+              <a class="strat-title" href="${esc(c.href)}">${esc(c.title)}</a>
+              <div class="strat-sub">${esc(c.subtitle)}</div>
+            </div>
+            ${pillHtml(c)}
+          </div>
+          <div class="strat-mid">
+            <div>
+              <div class="strat-eq">${mainVal}</div>
+              <div class="strat-pnl">${mainSub}</div>
+            </div>
+            ${isSignals ? "" : sparkSvg(c.sparkline, c.start)}
+          </div>
+          <div class="metrics-row">
+            <div>
+              <div class="m-lbl">${isSignals ? "Подтвержд." : "Старт / Кэш"}</div>
+              <div class="m-val">${isSignals ? `${c.verifiedCount || 0} / ${c.marketsCount || 0}` : `${usd(c.start)} / ${usd(c.cash)}`}</div>
+            </div>
+            <div>
+              <div class="m-lbl">${isSignals ? "Авто-режимы" : "Открыто"}</div>
+              <div class="m-val">${isSignals ? `Б:${c.enabledPaper || 0} · Р:${c.enabledLive || 0}` : openStr}</div>
+            </div>
+            <div>
+              <div class="m-lbl">Закрыто (${esc(c.closedUnit)})</div>
+              <div class="m-val">${c.closedCount || 0} (${wrStr})</div>
+            </div>
+          </div>
+          <div class="strat-foot">
+            <span>${esc(c.note || "")}</span>
+            <span class="strat-links">${altLink}<a href="${esc(c.href)}">открыть →</a></span>
+          </div>
+        </article>
+      `;
+    }).join("");
+  }
+
+  function renderTable(list) {
+    const items = filteredList(list);
+    document.getElementById("hub-tbody").innerHTML = items.map((c) => {
+      const wr = c.winratePct != null ? ` (${c.winratePct}%)` : "";
+      const openStr = c.openOrders ? `${c.openPositions} + ${c.openOrders}о` : String(c.openPositions || 0);
+      return `
+        <tr>
+          <td><a href="${esc(c.href)}">${esc(c.title)}</a></td>
+          <td>${pillHtml(c)}</td>
+          <td>${usd(c.start)}</td>
+          <td>${usd(c.equity)}</td>
+          <td>${usd(c.cash)}</td>
+          <td class="${clsOf(c.pnl)}">${signedUsd(c.pnl)}</td>
+          <td class="${clsOf(c.roiPct)}">${signedPct(c.roiPct)}</td>
+          <td>${openStr}</td>
+          <td>${c.closedCount || 0}${wr}</td>
+          <td class="muted">${relTime(c.updatedAt)}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+
+  function renderAll(data) {
+    lastData = data;
+    renderKpi(data.totals || {});
+    renderCards(data.strategies || []);
+    renderTable(data.strategies || []);
+    const dt = new Date(data.generatedAt || Date.now());
+    const hhmmss = dt.toLocaleTimeString("ru-RU", { hour12: false });
+    const cacheTag = data.cached ? `кэш ${data.cacheAgeSec}с` : `свежо ${data.genMs}мс`;
+    document.getElementById("meta-info").textContent = `обновлено ${hhmmss} · ${cacheTag}`;
+    document.getElementById("table-note").textContent = `кэш сервера ${data.cacheTtlSec || 10}с · автообновление 20с (только при активной вкладке)`;
+  }
+
+  async function load(force = false) {
+    if (inFlight) return;
+    inFlight = true;
+    const btn = document.getElementById("refresh-btn");
+    btn.disabled = true;
+    try {
+      const url = force ? "/api/home?refresh=1" : "/api/home";
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      lastFetchedAt = Date.now();
+      renderAll(data);
+    } catch (err) {
+      document.getElementById("meta-info").textContent = "ошибка загрузки: " + err.message;
+    } finally {
+      btn.disabled = false;
+      inFlight = false;
+    }
+  }
+
+  document.getElementById("refresh-btn").addEventListener("click", () => load(true));
+
+  document.getElementById("filter-seg").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-filter]");
+    if (!btn) return;
+    activeFilter = btn.dataset.filter;
+    for (const b of document.querySelectorAll("#filter-seg button")) {
+      b.classList.toggle("active", b === btn);
+    }
+    if (lastData) {
+      renderCards(lastData.strategies || []);
+      renderTable(lastData.strategies || []);
+    }
+  });
+
+  document.getElementById("sort-seg").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-sort]");
+    if (!btn) return;
+    activeSort = btn.dataset.sort;
+    for (const b of document.querySelectorAll("#sort-seg button")) {
+      b.classList.toggle("active", b === btn);
+    }
+    if (lastData) {
+      renderCards(lastData.strategies || []);
+      renderTable(lastData.strategies || []);
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && Date.now() - lastFetchedAt >= 15000) {
+      load(false);
+    }
+  });
+
+  setInterval(() => {
+    if (!document.hidden) load(false);
+  }, POLL_MS);
+
+  load(false);
+})();
+</script>
+</body>
+</html>

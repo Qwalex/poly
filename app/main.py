@@ -887,7 +887,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/overview", "/copy", "/live", "/momoney", "/pfair", "/pinnacle", "/weather", "/barrier") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/pfair", "/pinnacle", "/weather", "/barrier") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -902,6 +902,17 @@ def _html_page(name: str) -> HTMLResponse:
 
 
 @app.get("/")
+def home() -> HTMLResponse:
+    return _html_page("home.html")
+
+
+@app.get("/api/home")
+async def home_state(refresh: bool = False) -> dict:
+    from app.home_summary import build_home_summary
+    return await asyncio.to_thread(build_home_summary, state, HOST, refresh)
+
+
+@app.get("/markets")
 def index() -> HTMLResponse:
     return _html_page("index.html")
 

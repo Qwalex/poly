@@ -1,0 +1,826 @@
+"""Сверхлёгкий кэшированный агрегатор сводки по всем стратегиям для главной страницы `/`.
+
+Правила производительности:
+- Только read-only SQLite с коротким timeout (1.5 с), без блокировок записи.
+- Никаких HTTP-запросов, бэктестов, сканов ws_ticks или snapshots.
+- Спарклайн баланса выбирается точечно по PK (O(32) даже при 100k+ строках).
+- Результат кэшируется в памяти на 10 секунд (под Lock).
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("app.home_summary")
+
+CACHE_TTL = 10.0
+MIN_FORCE_INTERVAL = 2.0
+
+_LOCK = threading.Lock()
+_CACHE_AT = 0.0
+_CACHE_PAYLOAD: dict[str, Any] | None = None
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _open_ro(path: Path) -> sqlite3.Connection | None:
+    if not path or not path.exists():
+        return None
+    try:
+        uri = f"file:{path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.5, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 1500")
+        return conn
+    except Exception:
+        return None
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _sparkline(
+    conn: sqlite3.Connection,
+    table: str,
+    col: str = "equity",
+    max_points: int = 32,
+) -> list[float]:
+    """Точечная выборка до max_points значений по PK за O(max_points)."""
+    if not _table_exists(conn, table):
+        return []
+    bounds = conn.execute(f"SELECT MIN(id) AS mn, MAX(id) AS mx, COUNT(*) AS n FROM {table}").fetchone()
+    if not bounds or not bounds["n"]:
+        return []
+    n = int(bounds["n"])
+    if n <= max_points:
+        rows = conn.execute(f"SELECT {col} FROM {table} ORDER BY id ASC").fetchall()
+        return [round(float(r[0]), 2) for r in rows if r[0] is not None]
+
+    mn = int(bounds["mn"])
+    mx = int(bounds["mx"])
+    span = mx - mn
+    if span <= 0:
+        return []
+    step = span / (max_points - 1)
+    # Берём ближайшие id >= target по PK-индексу
+    pts: list[float] = []
+    last_id = -1
+    for i in range(max_points):
+        target = mn + int(round(i * step))
+        row = conn.execute(
+            f"SELECT id, {col} FROM {table} WHERE id >= ? ORDER BY id ASC LIMIT 1",
+            (target,),
+        ).fetchone()
+        if row and int(row["id"]) != last_id and row[col] is not None:
+            last_id = int(row["id"])
+            pts.append(round(float(row[col]), 2))
+    return pts
+
+
+def _append_current(spark: list[float], start: float, equity: float) -> list[float]:
+    out = list(spark)
+    if not out:
+        out.append(round(start, 2))
+    cur = round(equity, 2)
+    if not out or abs(out[-1] - cur) >= 0.005:
+        out.append(cur)
+    elif len(out) == 1:
+        out.append(cur)
+    return out[-36:]
+
+
+def _roi_pct(pnl: float, start: float) -> float | None:
+    if start <= 0:
+        return None
+    return round((pnl / start) * 100.0, 2)
+
+
+def _winrate(wins: int, closed: int) -> float | None:
+    if closed <= 0:
+        return None
+    return round((wins / closed) * 100.0, 1)
+
+
+def _offline_card(
+    key: str,
+    title: str,
+    href: str,
+    mode: str,
+    subtitle: str,
+    start: float,
+    note: str = "БД не найдена",
+) -> dict[str, Any]:
+    return {
+        "key": key,
+        "title": title,
+        "href": href,
+        "mode": mode,
+        "status": "offline",
+        "available": False,
+        "subtitle": subtitle,
+        "note": note,
+        "start": round(start, 2),
+        "cash": None,
+        "equity": None,
+        "locked": None,
+        "pnl": None,
+        "roiPct": None,
+        "openPositions": 0,
+        "openOrders": 0,
+        "closedCount": 0,
+        "wins": 0,
+        "winratePct": None,
+        "closedUnit": "сделок",
+        "sparkline": [],
+        "updatedAt": None,
+    }
+
+
+def _read_live_copy() -> dict[str, Any]:
+    from app.live_copy import DEFAULT_BUDGET, db_path
+
+    subtitle = "Живой CLOB FAK · wangyou1288"
+    conn = _open_ro(db_path())
+    if conn is None:
+        return _offline_card("live", "Реальный копитрейдинг", "/live", "live", subtitle, DEFAULT_BUDGET)
+    try:
+        cfg = conn.execute(
+            "SELECT enabled, budget, leader_name, leader_slot, started_at, wallet_balance, last_error FROM config WHERE id = 1"
+        ).fetchone()
+        if not cfg:
+            return _offline_card("live", "Реальный копитрейдинг", "/live", "live", subtitle, DEFAULT_BUDGET)
+
+        enabled = bool(int(cfg["enabled"]))
+        budget = float(cfg["budget"] or DEFAULT_BUDGET)
+        leader = cfg["leader_name"] or "—"
+        slot = cfg["leader_slot"] or ""
+        wallet_bal = float(cfg["wallet_balance"]) if cfg["wallet_balance"] is not None else None
+        last_error = str(cfg["last_error"] or "").strip()
+
+        op = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(stake + COALESCE(fee, 0)), 0) AS cost,
+                      COALESCE(SUM(shares * COALESCE(mark, price)), 0) AS val
+               FROM positions WHERE status = 'open'"""
+        ).fetchone()
+        cl = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN COALESCE(pnl, 0) > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                      MAX(closed_at) AS last_at
+               FROM positions WHERE status = 'closed'"""
+        ).fetchone()
+        last_ord = conn.execute("SELECT MAX(created_at) AS ts FROM orders").fetchone()
+
+        open_cnt = int(op["cnt"] or 0)
+        open_cost = float(op["cost"] or 0.0)
+        open_val = float(op["val"] or 0.0)
+        closed_cnt = int(cl["cnt"] or 0)
+        wins = int(cl["wins"] or 0)
+        closed_pnl = float(cl["pnl"] or 0.0)
+
+        cash = max(0.0, budget + closed_pnl - open_cost)
+        equity = max(0.0, cash + open_val)
+        pnl = equity - budget
+        spark = _append_current(_sparkline(conn, "equity_snapshots"), budget, equity)
+
+        note = f"Лидер: {leader}" + (f" ({slot})" if slot else "")
+        if wallet_bal is not None:
+            note += f" · кошелёк ${wallet_bal:.2f}"
+        if last_error:
+            note += " · есть ошибка"
+
+        return {
+            "key": "live",
+            "title": "Реальный копитрейдинг",
+            "href": "/live",
+            "mode": "live",
+            "status": "active" if enabled else "paused",
+            "available": True,
+            "subtitle": f"Живой CLOB FAK · {leader}",
+            "note": note,
+            "start": round(budget, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "locked": round(open_val, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, budget),
+            "openPositions": open_cnt,
+            "openOrders": 0,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "сделок",
+            "walletBalance": round(wallet_bal, 2) if wallet_bal is not None else None,
+            "sparkline": spark,
+            "updatedAt": (last_ord["ts"] if last_ord else None) or cl["last_at"] or cfg["started_at"],
+        }
+    finally:
+        conn.close()
+
+
+def _read_copytrade() -> dict[str, Any]:
+    from app.copytrade import START_CASH, db_path, leader_default_budget
+
+    subtitle = "Корзина OOS-лидеров · CLOB ask/bid"
+    conn = _open_ro(db_path())
+    if conn is None:
+        return _offline_card("copy", "Бумажное копирование", "/copy", "paper", subtitle, START_CASH)
+    try:
+        acc = conn.execute("SELECT cash, started_at FROM account WHERE id = 1").fetchone()
+        if not acc:
+            return _offline_card("copy", "Бумажное копирование", "/copy", "paper", subtitle, START_CASH)
+
+        leaders = conn.execute("SELECT wallet, budget FROM leaders").fetchall()
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)")}
+        fee_expr = "COALESCE(fee, 0)" if "fee" in cols else "0"
+
+        op_rows = conn.execute(
+            f"""SELECT LOWER(leader_wallet) AS lw,
+                       COUNT(*) AS cnt,
+                       COALESCE(SUM(stake + {fee_expr}), 0) AS cost,
+                       COALESCE(SUM(shares * COALESCE(mark, price)), 0) AS val
+                FROM positions WHERE status = 'open'
+                GROUP BY LOWER(leader_wallet)"""
+        ).fetchall()
+        cl_rows = conn.execute(
+            """SELECT LOWER(leader_wallet) AS lw,
+                      COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN COALESCE(pnl, 0) > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                      MAX(closed_at) AS last_at
+               FROM positions WHERE status = 'closed'
+               GROUP BY LOWER(leader_wallet)"""
+        ).fetchall()
+        last_sig = conn.execute("SELECT MAX(created_at) AS ts FROM signals").fetchone()
+
+        op_map = {r["lw"]: r for r in op_rows}
+        cl_map = {r["lw"]: r for r in cl_rows}
+
+        total_start = 0.0
+        total_cash = 0.0
+        total_equity = 0.0
+        total_locked = 0.0
+        open_cnt = 0
+        closed_cnt = 0
+        wins = 0
+        last_closed = None
+
+        for lr in leaders:
+            lw = (lr["wallet"] or "").lower()
+            budget = float(lr["budget"] if lr["budget"] is not None else leader_default_budget(lw))
+            op = op_map.get(lw)
+            cl = cl_map.get(lw)
+            op_cost = float(op["cost"]) if op else 0.0
+            op_val = float(op["val"]) if op else 0.0
+            cl_pnl = float(cl["pnl"]) if cl else 0.0
+            l_cash = max(0.0, budget + cl_pnl - op_cost)
+            l_eq = max(0.0, l_cash + op_val)
+            total_start += budget
+            total_cash += l_cash
+            total_equity += l_eq
+            total_locked += op_val
+            if op:
+                open_cnt += int(op["cnt"] or 0)
+            if cl:
+                closed_cnt += int(cl["cnt"] or 0)
+                wins += int(cl["wins"] or 0)
+                if cl["last_at"] and (last_closed is None or cl["last_at"] > last_closed):
+                    last_closed = cl["last_at"]
+
+        if total_start <= 0.0:
+            total_start = START_CASH
+            total_cash = float(acc["cash"])
+            total_locked = sum(float(r["val"]) for r in op_rows)
+            total_equity = total_cash + total_locked
+            open_cnt = sum(int(r["cnt"] or 0) for r in op_rows)
+            closed_cnt = sum(int(r["cnt"] or 0) for r in cl_rows)
+            wins = sum(int(r["wins"] or 0) for r in cl_rows)
+
+        pnl = total_equity - total_start
+        spark = _append_current(_sparkline(conn, "equity_snapshots"), total_start, total_equity)
+
+        return {
+            "key": "copy",
+            "title": "Бумажное копирование",
+            "href": "/copy",
+            "mode": "paper",
+            "status": "active",
+            "available": True,
+            "subtitle": f"Корзина из {len(leaders) or 4} лидеров · CLOB ask/bid",
+            "note": f"Лидеров: {len(leaders)} · слиппедж ≤ 3¢",
+            "start": round(total_start, 2),
+            "cash": round(total_cash, 2),
+            "equity": round(total_equity, 2),
+            "locked": round(total_locked, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, total_start),
+            "openPositions": open_cnt,
+            "openOrders": 0,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "сделок",
+            "sparkline": spark,
+            "updatedAt": (last_sig["ts"] if last_sig else None) or last_closed or acc["started_at"],
+        }
+    finally:
+        conn.close()
+
+
+def _read_window_maker(
+    key: str,
+    title: str,
+    href: str,
+    subtitle: str,
+    path: Path,
+    start_cash: float,
+    note: str,
+) -> dict[str, Any]:
+    conn = _open_ro(path)
+    if conn is None:
+        return _offline_card(key, title, href, "paper", subtitle, start_cash)
+    try:
+        acc = conn.execute("SELECT cash, started_at FROM account WHERE id = 1").fetchone()
+        if not acc:
+            return _offline_card(key, title, href, "paper", subtitle, start_cash)
+        cash = float(acc["cash"])
+
+        op = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(shares * COALESCE(mark, price)), 0) AS val
+               FROM positions WHERE status = 'open'"""
+        ).fetchone()
+        cl = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN wpnl > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(wpnl), 0) AS pnl,
+                      MAX(last_at) AS last_at
+               FROM (
+                 SELECT start_ts, frame, SUM(COALESCE(pnl, 0)) AS wpnl, MAX(closed_at) AS last_at
+                 FROM positions
+                 WHERE status = 'closed'
+                 GROUP BY start_ts, frame
+               )"""
+        ).fetchone()
+        ord_cnt = 0
+        if _table_exists(conn, "paper_orders"):
+            r_ord = conn.execute("SELECT COUNT(*) FROM paper_orders WHERE status = 'open'").fetchone()
+            ord_cnt = int(r_ord[0] or 0) if r_ord else 0
+
+        open_cnt = int(op["cnt"] or 0)
+        open_val = float(op["val"] or 0.0)
+        closed_cnt = int(cl["cnt"] or 0)
+        wins = int(cl["wins"] or 0)
+
+        equity = cash + open_val
+        pnl = equity - start_cash
+        spark = _append_current(_sparkline(conn, "equity"), start_cash, equity)
+
+        last_eq = conn.execute("SELECT MAX(observed_at) AS ts FROM equity").fetchone() if _table_exists(conn, "equity") else None
+        updated = (last_eq["ts"] if last_eq and last_eq["ts"] else None) or cl["last_at"] or acc["started_at"]
+
+        return {
+            "key": key,
+            "title": title,
+            "href": href,
+            "mode": "paper",
+            "status": "active",
+            "available": True,
+            "subtitle": subtitle,
+            "note": note,
+            "start": round(start_cash, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "locked": round(open_val, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, start_cash),
+            "openPositions": open_cnt,
+            "openOrders": ord_cnt,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "окон",
+            "sparkline": spark,
+            "updatedAt": updated,
+        }
+    finally:
+        conn.close()
+
+
+def _read_pinnacle() -> dict[str, Any]:
+    from app.pinnacle_clv import START_CASH, db_path
+
+    subtitle = "Pre-game CLV · NBA, NHL, NFL, CS2, Tennis, UFC"
+    conn = _open_ro(db_path())
+    if conn is None:
+        return _offline_card("pinnacle", "Pinnacle ↔ Polymarket", "/pinnacle", "paper", subtitle, START_CASH)
+    try:
+        acc = conn.execute("SELECT cash, started_at FROM paper_account WHERE id = 1").fetchone()
+        if not acc:
+            return _offline_card("pinnacle", "Pinnacle ↔ Polymarket", "/pinnacle", "paper", subtitle, START_CASH)
+        cash = float(acc["cash"])
+
+        op = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(shares * COALESCE(mark, entry_px)), 0) AS val
+               FROM paper_bets WHERE status = 'open'"""
+        ).fetchone()
+        cl = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN COALESCE(pnl, 0) > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                      MAX(closed_at) AS last_at
+               FROM paper_bets WHERE status = 'closed'"""
+        ).fetchone()
+
+        open_cnt = int(op["cnt"] or 0)
+        open_val = float(op["val"] or 0.0)
+        closed_cnt = int(cl["cnt"] or 0)
+        wins = int(cl["wins"] or 0)
+        equity = cash + open_val
+        pnl = equity - START_CASH
+
+        # Строим лёгкий спарклайн по последним 30 закрытым ставкам
+        tail = conn.execute(
+            """SELECT pnl FROM paper_bets
+               WHERE status = 'closed' AND pnl IS NOT NULL
+               ORDER BY closed_at DESC LIMIT 30"""
+        ).fetchall()
+        spark: list[float] = []
+        if tail:
+            # Идём назад от текущего closed_equity = START_CASH + total_closed_pnl
+            cur_cl = START_CASH + float(cl["pnl"] or 0.0)
+            rev = [round(cur_cl, 2)]
+            for r in tail:
+                cur_cl -= float(r["pnl"] or 0.0)
+                rev.append(round(cur_cl, 2))
+            rev.reverse()
+            spark = rev
+        spark = _append_current(spark, START_CASH, equity)
+
+        return {
+            "key": "pinnacle",
+            "title": "Pinnacle ↔ Polymarket",
+            "href": "/pinnacle",
+            "mode": "paper",
+            "status": "active",
+            "available": True,
+            "subtitle": subtitle,
+            "note": "Steam ≥ 2.5¢ & edge ≥ 2¢ · ставка 2%",
+            "start": round(START_CASH, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "locked": round(open_val, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, START_CASH),
+            "openPositions": open_cnt,
+            "openOrders": 0,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "ставок",
+            "sparkline": spark,
+            "updatedAt": cl["last_at"] or acc["started_at"],
+        }
+    finally:
+        conn.close()
+
+
+def _read_paper_engine(
+    key: str,
+    title: str,
+    href: str,
+    subtitle: str,
+    note: str,
+    path: Path,
+    start_cash: float,
+) -> dict[str, Any]:
+    conn = _open_ro(path)
+    if conn is None:
+        return _offline_card(key, title, href, "paper", subtitle, start_cash)
+    try:
+        acc = conn.execute("SELECT cash, started_at FROM paper_account WHERE id = 1").fetchone()
+        if not acc:
+            return _offline_card(key, title, href, "paper", subtitle, start_cash)
+        cash = float(acc["cash"])
+
+        op = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(shares * COALESCE(mark, entry_px)), 0) AS val
+               FROM paper_bets WHERE status = 'open'"""
+        ).fetchone()
+        cl = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN COALESCE(pnl, 0) > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                      MAX(closed_at) AS last_at
+               FROM paper_bets WHERE status = 'closed'"""
+        ).fetchone()
+        ord_cnt = 0
+        if _table_exists(conn, "paper_orders"):
+            r_ord = conn.execute("SELECT COUNT(*) FROM paper_orders WHERE status = 'open'").fetchone()
+            ord_cnt = int(r_ord[0] or 0) if r_ord else 0
+
+        open_cnt = int(op["cnt"] or 0)
+        open_val = float(op["val"] or 0.0)
+        closed_cnt = int(cl["cnt"] or 0)
+        wins = int(cl["wins"] or 0)
+        equity = cash + open_val
+        pnl = equity - start_cash
+        spark = _append_current(_sparkline(conn, "equity_snapshots"), start_cash, equity)
+
+        last_eq = conn.execute("SELECT MAX(observed_at) AS ts FROM equity_snapshots").fetchone() if _table_exists(conn, "equity_snapshots") else None
+        updated = (last_eq["ts"] if last_eq and last_eq["ts"] else None) or cl["last_at"] or acc["started_at"]
+
+        return {
+            "key": key,
+            "title": title,
+            "href": href,
+            "mode": "paper",
+            "status": "active",
+            "available": True,
+            "subtitle": subtitle,
+            "note": note,
+            "start": round(start_cash, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "locked": round(open_val, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, start_cash),
+            "openPositions": open_cnt,
+            "openOrders": ord_cnt,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "ставок",
+            "sparkline": spark,
+            "updatedAt": updated,
+        }
+    finally:
+        conn.close()
+
+
+def _read_markets_auto(state: dict, host) -> dict[str, Any]:
+    """Сводка по рынкам Up/Down (/markets, /overview) и их автоставкам."""
+    tfs = state.get("tfs") or {}
+    total_markets = len(tfs) or len(getattr(host, "frames", {}))
+    verified_cnt = 0
+    for slot in tfs.values():
+        col = slot.get("collector")
+        if col and getattr(col, "strategy", None):
+            verified_cnt += 1
+
+    running_any = False
+    enabled_paper = 0
+    enabled_live = 0
+    paper_bets = 0
+    paper_wins = 0
+    paper_pnl = 0.0
+    live_bets = 0
+    live_wins = 0
+    live_pnl = 0.0
+    last_ts = None
+
+    for path, _keys in host.journals():
+        conn = _open_ro(path)
+        if conn is None:
+            continue
+        try:
+            if _table_exists(conn, "auto_state"):
+                row = conn.execute("SELECT running FROM auto_state WHERE id = 1").fetchone()
+                if row and int(row["running"]):
+                    running_any = True
+            if _table_exists(conn, "auto_config"):
+                for r in conn.execute("SELECT enabled, mode FROM auto_config WHERE enabled = 1"):
+                    if r["mode"] == "live":
+                        enabled_live += 1
+                    else:
+                        enabled_paper += 1
+            if _table_exists(conn, "auto_bets"):
+                for r in conn.execute(
+                    """SELECT mode,
+                              COUNT(*) AS cnt,
+                              COALESCE(SUM(CASE WHEN COALESCE(won, 0) = 1 THEN 1 ELSE 0 END), 0) AS wins,
+                              COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                              MAX(updated_at) AS ts
+                       FROM auto_bets
+                       WHERE status = 'filled' AND outcome IS NOT NULL
+                       GROUP BY mode"""
+                ):
+                    if r["mode"] == "live":
+                        live_bets += int(r["cnt"] or 0)
+                        live_wins += int(r["wins"] or 0)
+                        live_pnl += float(r["pnl"] or 0.0)
+                    else:
+                        paper_bets += int(r["cnt"] or 0)
+                        paper_wins += int(r["wins"] or 0)
+                        paper_pnl += float(r["pnl"] or 0.0)
+                    if r["ts"] and (last_ts is None or int(r["ts"]) > last_ts):
+                        last_ts = int(r["ts"])
+        finally:
+            conn.close()
+
+    total_bets = paper_bets + live_bets
+    total_wins = paper_wins + live_wins
+    total_pnl = paper_pnl + live_pnl
+    updated_iso = datetime.fromtimestamp(last_ts, timezone.utc).isoformat(timespec="seconds") if last_ts else None
+
+    note_parts = [f"Рынков: {total_markets}", f"подтверждено: {verified_cnt}"]
+    if running_any:
+        note_parts.append(f"авто: ВКЛ (бумага {enabled_paper}, реал {enabled_live})")
+    else:
+        note_parts.append("авто: СТОП")
+
+    return {
+        "key": "markets",
+        "title": "Рынки Up/Down и автоставки",
+        "href": "/overview",
+        "altHref": "/markets",
+        "mode": "signals",
+        "status": "active" if running_any else "idle",
+        "available": True,
+        "subtitle": "BTC, ETH, SOL, XRP, XAU · 5m/15m/1h/4h/1d",
+        "note": " · ".join(note_parts),
+        "start": None,
+        "cash": None,
+        "equity": None,
+        "locked": None,
+        "pnl": round(total_pnl, 2),
+        "roiPct": None,
+        "openPositions": 0,
+        "openOrders": 0,
+        "closedCount": total_bets,
+        "wins": total_wins,
+        "winratePct": _winrate(total_wins, total_bets),
+        "closedUnit": "ставок",
+        "marketsCount": total_markets,
+        "verifiedCount": verified_cnt,
+        "autoRunning": running_any,
+        "enabledPaper": enabled_paper,
+        "enabledLive": enabled_live,
+        "paperBets": paper_bets,
+        "paperPnl": round(paper_pnl, 2),
+        "liveBets": live_bets,
+        "livePnl": round(live_pnl, 2),
+        "sparkline": [],
+        "updatedAt": updated_iso,
+    }
+
+
+def _collect_fresh(state: dict, host) -> dict[str, Any]:
+    t0 = time.perf_counter()
+
+    from app import barrier_engine, momoney, pfair_v2, weather_engine
+
+    cards: list[dict[str, Any]] = []
+    collectors = (
+        ("live", _read_live_copy),
+        ("copy", _read_copytrade),
+        (
+            "momoney",
+            lambda: _read_window_maker(
+                "momoney",
+                "Мейкер-замок (momoney)",
+                "/momoney",
+                "BTC/ETH/SOL/XRP 1h · fair_maker + MERGE",
+                momoney.db_path(),
+                momoney.START_CASH,
+                "Коридор 0.15–0.85 · хедж 0.94→0.98",
+            ),
+        ),
+        (
+            "pfair",
+            lambda: _read_window_maker(
+                "pfair",
+                "p_fair+ (эксперимент)",
+                "/pfair",
+                "BTC/ETH/SOL/XRP 1h · Student-t + instant MERGE",
+                pfair_v2.db_path(),
+                pfair_v2.START_CASH,
+                "Student-t (df=5) · кросс-токсик BTC",
+            ),
+        ),
+        ("pinnacle", _read_pinnacle),
+        (
+            "weather",
+            lambda: _read_paper_engine(
+                "weather",
+                "Погодный ансамбль",
+                "/weather",
+                "Open-Meteo 122 + METAR · дневная T° городов",
+                "Мейкер с запасом 8¢ · тейкер выкл.",
+                weather_engine.db_path(),
+                weather_engine.START_CASH,
+            ),
+        ),
+        (
+            "barrier",
+            lambda: _read_paper_engine(
+                "barrier",
+                "Крипто-барьеры (Deribit IV)",
+                "/barrier",
+                "BTC/ETH one-touch · горизонты 7d и 1m",
+                "Мейкер с запасом 5¢ · VRP ×0.85",
+                barrier_engine.db_path(),
+                barrier_engine.START_CASH,
+            ),
+        ),
+        ("markets", lambda: _read_markets_auto(state, host)),
+    )
+
+    for key, fn in collectors:
+        try:
+            cards.append(fn())
+        except Exception as exc:
+            log.warning("home_summary %s failed: %r", key, exc)
+            cards.append(_offline_card(key, key, f"/{key}", "paper", "Ошибка чтения", 0.0, str(exc)[:80]))
+
+    paper_cards = [c for c in cards if c["mode"] == "paper" and c["available"]]
+    live_cards = [c for c in cards if c["mode"] == "live" and c["available"]]
+    markets_card = next((c for c in cards if c["key"] == "markets"), None)
+
+    paper_start = sum(float(c["start"] or 0.0) for c in paper_cards)
+    paper_equity = sum(float(c["equity"] or 0.0) for c in paper_cards)
+    paper_cash = sum(float(c["cash"] or 0.0) for c in paper_cards)
+    paper_locked = sum(float(c["locked"] or 0.0) for c in paper_cards)
+    paper_pnl = paper_equity - paper_start
+    paper_open_pos = sum(int(c["openPositions"] or 0) for c in paper_cards)
+    paper_open_ord = sum(int(c["openOrders"] or 0) for c in paper_cards)
+    paper_closed = sum(int(c["closedCount"] or 0) for c in paper_cards)
+    paper_wins = sum(int(c["wins"] or 0) for c in paper_cards)
+
+    live_start = sum(float(c["start"] or 0.0) for c in live_cards)
+    live_equity = sum(float(c["equity"] or 0.0) for c in live_cards)
+    live_pnl = live_equity - live_start
+    live_enabled = any(c["status"] == "active" for c in live_cards)
+    live_wallet = next((c.get("walletBalance") for c in live_cards if c.get("walletBalance") is not None), None)
+
+    gen_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    return {
+        "generatedAt": _now_iso(),
+        "genMs": gen_ms,
+        "cacheTtlSec": int(CACHE_TTL),
+        "totals": {
+            "paper": {
+                "strategies": len(paper_cards),
+                "start": round(paper_start, 2),
+                "equity": round(paper_equity, 2),
+                "cash": round(paper_cash, 2),
+                "locked": round(paper_locked, 2),
+                "pnl": round(paper_pnl, 2),
+                "roiPct": _roi_pct(paper_pnl, paper_start),
+                "openPositions": paper_open_pos,
+                "openOrders": paper_open_ord,
+                "closedCount": paper_closed,
+                "wins": paper_wins,
+                "winratePct": _winrate(paper_wins, paper_closed),
+            },
+            "live": {
+                "enabled": live_enabled,
+                "start": round(live_start, 2),
+                "equity": round(live_equity, 2),
+                "pnl": round(live_pnl, 2),
+                "roiPct": _roi_pct(live_pnl, live_start),
+                "walletBalance": live_wallet,
+            },
+            "markets": {
+                "count": markets_card.get("marketsCount", 0) if markets_card else 0,
+                "verified": markets_card.get("verifiedCount", 0) if markets_card else 0,
+                "autoRunning": markets_card.get("autoRunning", False) if markets_card else False,
+            },
+        },
+        "strategies": cards,
+    }
+
+
+def build_home_summary(state: dict, host, force: bool = False) -> dict[str, Any]:
+    global _CACHE_AT, _CACHE_PAYLOAD
+    now = time.monotonic()
+    with _LOCK:
+        age = now - _CACHE_AT
+        if _CACHE_PAYLOAD is not None:
+            if not force and age < CACHE_TTL:
+                return {**_CACHE_PAYLOAD, "cached": True, "cacheAgeSec": round(age, 1)}
+            if force and age < MIN_FORCE_INTERVAL:
+                return {**_CACHE_PAYLOAD, "cached": True, "cacheAgeSec": round(age, 1)}
+
+        payload = _collect_fresh(state, host)
+        _CACHE_PAYLOAD = payload
+        _CACHE_AT = time.monotonic()
+        return {**payload, "cached": False, "cacheAgeSec": 0.0}

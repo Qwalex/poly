@@ -10,7 +10,8 @@
 <header>
   <div class="header-main">
     <h1 data-i18n="Summary">Summary</h1>
-    <a class="overview-link" href="/" data-i18n="to markets">to markets</a>
+    <a class="overview-link" href="/">главная</a>
+    <a class="overview-link" href="/markets" data-i18n="to markets">to markets</a>
     <a class="overview-link" href="/copy">копирование</a>
     <a class="overview-link" href="/live">реал</a>
     <a class="overview-link" href="/momoney">окна</a>
@@ -137,9 +138,9 @@ const AUTO_TEXT = {
 };
 
 function marketHref(row) {
-  if (!row.key || !String(row.key).includes("-")) return `/#${row.frame || row.key || "5m"}`;
+  if (!row.key || !String(row.key).includes("-")) return `/markets#${row.frame || row.key || "5m"}`;
   const [asset, frame] = String(row.key).split("-");
-  return `/#${asset}/${frame}`;
+  return `/markets#${asset}/${frame}`;
 }
 
 function roiHtml(v) {
@@ -417,9 +418,9 @@ function modeLabel(tf) {
 }
 
 function modeHref(tf) {
-  if (!tf || !String(tf).includes("-")) return `/#${tf || "5m"}`;
+  if (!tf || !String(tf).includes("-")) return `/markets#${tf || "5m"}`;
   const [asset, frame] = String(tf).split("-");
-  return `/#${asset}/${frame}`;
+  return `/markets#${asset}/${frame}`;
 }
 
 function forecastIndicators(row, tf) {
