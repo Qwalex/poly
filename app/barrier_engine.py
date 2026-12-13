@@ -38,8 +38,6 @@ log = logging.getLogger("barrier_engine")
 _SUMMARY_LOCK = threading.Lock()
 _SUMMARY_CACHE: dict[str, tuple[float, dict]] = {}
 SUMMARY_CACHE_TTL = 15.0
-_BT_CACHE: dict[tuple[str, int], tuple[float, dict]] = {}
-BT_CACHE_TTL = 300.0
 
 GAMMA_BASE = "https://gamma-api.polymarket.com"
 CLOB_BASE = "https://clob.polymarket.com"
@@ -463,6 +461,13 @@ class BarrierStore:
                   cash real not null,
                   equity real not null
                 );
+
+                create table if not exists backtest_cache (
+                  id integer primary key check (id = 1),
+                  resolved_n integer not null,
+                  updated_at real not null,
+                  payload text not null
+                );
                 """
             )
             now = _now_iso()
@@ -708,6 +713,30 @@ class BarrierStore:
             )
             self._record_equity(conn)
 
+    def refresh_backtest_cache(self, now: float) -> bool:
+        """Пересчитывает кэш бэктеста только при изменении числа закрытых групп (в процессе сборщика)."""
+        with self._connect() as conn:
+            n = int(conn.execute(
+                """select count(*) from (
+                       select distinct asset || ':' || expiry_date || ':' || direction
+                       from markets where outcome in ('Yes', 'No')
+                   )"""
+            ).fetchone()[0])
+            row = conn.execute("select resolved_n from backtest_cache where id = 1").fetchone()
+            if row is not None and int(row["resolved_n"]) == n:
+                return False
+            bt = compute_backtest_data(conn)
+            conn.execute(
+                """insert into backtest_cache (id, resolved_n, updated_at, payload)
+                   values (1, ?, ?, ?)
+                   on conflict(id) do update set
+                     resolved_n = excluded.resolved_n,
+                     updated_at = excluded.updated_at,
+                     payload = excluded.payload""",
+                (n, float(now), json.dumps(bt, ensure_ascii=False)),
+            )
+            return True
+
 
 def resolve_finished(http: httpx.Client, store: BarrierStore, now: float) -> int:
     resolved = 0
@@ -778,6 +807,10 @@ def run_once(store: BarrierStore, http: httpx.Client, do_resolve: bool = True) -
 
     stats = store.process_cycle(rows, now)
     resolved = resolve_finished(http, store, now) if do_resolve else 0
+    try:
+        store.refresh_backtest_cache(now)
+    except Exception:
+        log.warning("barrier: не удалось обновить backtest_cache", exc_info=True)
     return {"markets": len(mkts), "priced": len(rows), "resolved": resolved, "spots": {k: round(v["spot"], 1) for k, v in surfaces.items()}, **stats}
 
 
@@ -888,15 +921,26 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
     return {"resolvedGroups": tot, "trainGroups": len(train_g), "testGroups": len(test_g), "minConfirm": MIN_CONFIRM, "ready": True, "strategies": out}
 
 
-def _cached_backtest(conn: sqlite3.Connection, key: tuple[str, int], now: float) -> dict:
-    with _SUMMARY_LOCK:
-        hit = _BT_CACHE.get(key)
-        if hit is not None and (now - hit[0]) < BT_CACHE_TTL:
-            return hit[1]
-    res = compute_backtest_data(conn)
-    with _SUMMARY_LOCK:
-        _BT_CACHE[key] = (now, res)
-    return res
+def _empty_backtest() -> dict:
+    return {
+        "resolvedGroups": 0, "trainGroups": 0, "testGroups": 0,
+        "minConfirm": MIN_CONFIRM, "ready": False, "strategies": [],
+    }
+
+
+def _read_backtest_cache(conn: sqlite3.Connection) -> dict:
+    """Готовый JSON сборщика. Симуляцию на запросе страницы не запускает."""
+    try:
+        row = conn.execute("select payload from backtest_cache where id = 1").fetchone()
+    except sqlite3.OperationalError:
+        return _empty_backtest()
+    if row is None or not row[0]:
+        return _empty_backtest()
+    try:
+        data = json.loads(row[0])
+    except json.JSONDecodeError:
+        return _empty_backtest()
+    return data if isinstance(data, dict) else _empty_backtest()
 
 
 def dashboard_summary(path: Path | None = None) -> dict:
@@ -914,7 +958,7 @@ def dashboard_summary(path: Path | None = None) -> dict:
             "online": False, "lastTs": None, "ageSec": None,
             "totalMarkets": 0, "resolvedMarkets": 0, "totalSnapshots": 0,
             "spots": {}, "liveEdges": [], "byBucket": [], "orders": [],
-            "backtest": {"resolvedGroups": 0, "trainGroups": 0, "testGroups": 0, "minConfirm": MIN_CONFIRM, "ready": False, "strategies": []},
+            "backtest": _empty_backtest(),
             "paper": {
                 "start": START_CASH, "cash": START_CASH, "equity": START_CASH, "stake": 2.0,
                 "closedPnl": 0.0, "openPnl": 0.0, "wins": 0, "losses": 0,
@@ -927,8 +971,12 @@ def dashboard_summary(path: Path | None = None) -> dict:
     try:
         tot_m = int(conn.execute("select count(*) from markets").fetchone()[0])
         res_m = int(conn.execute("select count(*) from markets where outcome in ('Yes','No')").fetchone()[0])
-        tot_s = int(conn.execute("select count(*) from snapshots").fetchone()[0])
-        last_ts = conn.execute("select max(ts) from snapshots").fetchone()[0]
+        # Снимки только дописываются. max(id) — поиск по первичному ключу, не полный проход.
+        last_snap = conn.execute(
+            "select id, ts from snapshots where id = (select max(id) from snapshots)"
+        ).fetchone()
+        tot_s = int(last_snap["id"]) if last_snap is not None else 0
+        last_ts = None if last_snap is None else last_snap["ts"]
         age_sec = None if last_ts is None else max(0.0, round(now - float(last_ts), 1))
 
         acc = conn.execute("select cash, started_at from paper_account where id = 1").fetchone()
@@ -985,9 +1033,13 @@ def dashboard_summary(path: Path | None = None) -> dict:
         latest = conn.execute(
             """select m.asset, m.direction, m.strike, m.horizon, m.expiry_date, m.title, m.liq,
                       s.ts, s.spot, s.iv, s.p_fair_yes, s.yes_bid, s.yes_ask, s.no_bid, s.no_ask, s.edge_yes, s.edge_no
-               from snapshots s
-               join (select condition_id, max(id) as max_id from snapshots where ts >= ? group by condition_id) last on last.max_id = s.id
-               join markets m on m.condition_id = s.condition_id
+               from markets m
+               join snapshots s on s.id = (
+                   select s2.id from snapshots s2
+                   where s2.condition_id = m.condition_id and s2.ts >= ?
+                   order by s2.ts desc, s2.id desc
+                   limit 1
+               )
                where m.outcome is null
                  and ((s.yes_ask between 0.06 and 0.94) or (s.no_ask between 0.06 and 0.94))
                order by max(ifnull(s.edge_yes, -9), ifnull(s.edge_no, -9)) desc
@@ -1034,7 +1086,7 @@ def dashboard_summary(path: Path | None = None) -> dict:
             "liveEdges": live_edges,
             "byBucket": by_bucket,
             "orders": orders,
-            "backtest": _cached_backtest(conn, (cache_key, res_m), now),
+            "backtest": _read_backtest_cache(conn),
             "paper": {
                 "start": START_CASH,
                 "cash": round(cash, 2),
@@ -1090,6 +1142,18 @@ def _self_check() -> None:
     store.set_outcome("bc1", "Yes")
     s = dashboard_summary(store.path)
     assert s["paper"]["wins"] == 1 and s["paper"]["equity"] > START_CASH
+    assert s["totalSnapshots"] == 2
+    assert s["backtest"]["ready"] is False and s["backtest"]["resolvedGroups"] == 0
+    now = time.time()
+    open_row = {**row, "condition_id": "bc2", "title": "open market", "yes_token": "by2", "no_token": "bn2"}
+    store.process_cycle([open_row], now)
+    s = dashboard_summary(store.path)
+    assert s["totalSnapshots"] == 3
+    assert any(e["title"] == "open market" for e in s["liveEdges"])
+    assert store.refresh_backtest_cache(now) is True
+    assert store.refresh_backtest_cache(now) is False
+    s = dashboard_summary(store.path)
+    assert s["backtest"]["resolvedGroups"] == 1 and s["backtest"]["ready"] is False
     json.dumps(s, allow_nan=False)
 
 
@@ -1115,6 +1179,7 @@ def main() -> None:
             print(f"  {e['asset']} {e['horizon']} {e['direction']} ${e['strike']:.0f} [{e['side']}/{e['dirView']}] IV={e['ivPct']}% Fair={e['pFair']:.3f} vs {e['bid']}/{e['ask']} edge={e['askEdge']} liq=${e['liq']}")
         return
     if args.cmd == "backtest":
+        store.refresh_backtest_cache(time.time())
         print(json.dumps(dashboard_summary(store.path)["backtest"], ensure_ascii=False, indent=2))
         return
 

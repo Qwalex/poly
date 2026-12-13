@@ -736,8 +736,8 @@ def load_ws_windows(momoney_db: Path, poly_db: Path, frame: str, span_sec: int) 
                 if row_s is not None:
                     ref_spots[st] = float(row_s["btc_mid"])
     if poly_db.exists():
-    with _open_ro(poly_db) as pconn:
-        placeholders = ",".join("?" for _ in starts)
+        with _open_ro(poly_db) as pconn:
+            placeholders = ",".join("?" for _ in starts)
             for r in pconn.execute(
                 f"""select start_ts, outcome, price_to_beat, final_price
                     from windows
@@ -750,7 +750,7 @@ def load_ws_windows(momoney_db: Path, poly_db: Path, frame: str, span_sec: int) 
                     "outcome": str(r["outcome"]),
                     "price_to_beat": r["price_to_beat"] if r["price_to_beat"] is not None else prev.get("price_to_beat"),
                     "final_price": r["final_price"] if r["final_price"] is not None else prev.get("final_price"),
-        }
+                }
     by_start: dict[int, list[dict]] = {}
     for r in tick_rows:
         st = int(r["start_ts"])

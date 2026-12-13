@@ -60,6 +60,7 @@ REST_FALLBACK_INTERVAL = 3.0
 
 TRADE_FRAMES = ("1h", "eth-1h", "sol-1h", "xrp-1h")
 CORRELATED_15M = ("15m", "eth-15m")
+MAX_UNHEDGED_WINDOWS = 2  # на 4×1h не больше двух незакрытых первых ног одновременно
 
 # Параметры входа по фреймам: (entry_lo, entry_hi, max_entry_elapsed_sec)
 FRAME_ENTRY = {
@@ -1479,6 +1480,27 @@ class MoMoneyBook:
                 return True
         return False
 
+    def _unhedged_window_count_conn(
+        self,
+        conn: sqlite3.Connection,
+        exclude_frame: str | None = None,
+        exclude_start_ts: int | None = None,
+    ) -> int:
+        """Число других окон с ровно одной открытой стороной (замок и стоп не считаются)."""
+        rows = conn.execute(
+            """select frame, start_ts, count(distinct side) as sides
+               from positions
+               where status = 'open'
+               group by frame, start_ts
+               having sides = 1"""
+        ).fetchall()
+        count = 0
+        for row in rows:
+            if exclude_frame is not None and row["frame"] == exclude_frame and int(row["start_ts"] or 0) == int(exclude_start_ts or 0):
+                continue
+            count += 1
+        return count
+
     def _stop_sell_conn(self, conn: sqlite3.Connection, start_ts: int, frame: str, side: str, sell_px: float) -> float | None:
         row = conn.execute(
             """select * from positions
@@ -1644,6 +1666,9 @@ class MoMoneyBook:
                     f_side = pending_req["side"]
                     live_ask = _price(book_quotes.get(f"{f_side}_ask"))
                     if live_ask is not None and live_ask <= float(pending_req["limit_px"]) + 1e-9:
+                        if self._unhedged_window_count_conn(conn, frame, start_ts) >= MAX_UNHEDGED_WINDOWS:
+                            live_ask = None
+                    if live_ask is not None and live_ask <= float(pending_req["limit_px"]) + 1e-9:
                         cash_now, eq_now = self._balances_conn(conn)
                         other_res = self._hedge_reserve_conn(conn, frame, start_ts)
                         avail_entry = max(0.0, cash_now - other_res)
@@ -1709,6 +1734,14 @@ class MoMoneyBook:
                         stake = MIN_STAKE
                     # Жёсткий резерв кэша под хедж: первая нога не может съесть резерв других окон или собственного хеджа.
                     if order["role"] == "entry" and _invested(state) <= 1e-9:
+                        if self._unhedged_window_count_conn(conn, frame, start_ts) >= MAX_UNHEDGED_WINDOWS:
+                            conn.execute(
+                                """update paper_orders
+                                   set status = 'cancelled', cancel_reason = 'анти-корреляция 1h: уже 2 незакрытые ноги'
+                                   where id = ?""",
+                                (order["id"],),
+                            )
+                            continue
                         cash_now, _eq_now = self._balances_conn(conn)
                         other_res = self._hedge_reserve_conn(conn, frame, start_ts)
                         own_res = own_hedge_need(stake / fill_px, fill_px)
@@ -1815,6 +1848,13 @@ class MoMoneyBook:
                         o_need = o_stake + own_hedge_need(o_stake / float(order["limit_px"]), float(order["limit_px"]))
                         if avail_for_decision + 1e-9 < o_need:
                             actions["cancel"].append((order["id"], "резерв кэша под хедж"))
+                if _invested(state) <= 1e-9 and self._unhedged_window_count_conn(conn, frame, start_ts) >= MAX_UNHEDGED_WINDOWS:
+                    actions["snipe"] = None
+                    actions["places"] = [p for p in actions["places"] if p.get("role") != "entry"]
+                    actions["place"] = actions["places"][0] if actions["places"] else None
+                    for order in open_orders:
+                        if order.get("role") == "entry" and not any(oid == order["id"] for oid, _ in actions["cancel"]):
+                            actions["cancel"].append((order["id"], "анти-корреляция 1h: уже 2 незакрытые ноги"))
                 if _invested(state) <= 1e-9 and self._has_unhedged_peer_conn(conn, frame):
                     actions["snipe"] = None
                     actions["places"] = [p for p in actions["places"] if p.get("role") != "entry"]
@@ -2779,6 +2819,8 @@ def _self_check() -> None:
     assert book.window_state(shared, "15m")["slots"] == {"early"}
     assert book.window_state(shared, "5m")["main_stake"] == 1
     assert book.window_state(shared, "15m")["main_stake"] == 1
+    book.settle("U5", "U5")
+    book.settle("U15", "U15")
 
     # 11. Интеграционный прогон apply_tick: 5m, 15m и eth-15m отключены для торгов; 1h проходит цикл 0,94 -> MERGE.
     w_start = 1_700_001_200
@@ -2806,7 +2848,6 @@ def _self_check() -> None:
     assert r3["filled"] and any("merge" in e for e in r3["events"])
     assert window_lock(book.window_state(w_start, "1h")) > 0
     assert len(book.open_orders(w_start, "1h")) == 0
-    assert book.settle("U15", "U15")
 
     # 12. Проверка ступени 0,94 -> 0,98 и глубокой стоп-продажи bid <= 0,12 (на 0,24 не паникует!).
     held_late = _empty_state()
@@ -2941,6 +2982,24 @@ def _self_check() -> None:
     ra3 = small_book.apply_tick(w_s, w_s + 3600, "1h", 60.0, w_s + 20.0, win_a, q_s_hedge, None, p_fair_up=0.50, strategy="fair")
     assert ra3["filled"] and any("merge" in e for e in ra3["events"])
     assert small_book.summary()["hedgeReserve"] == 0.0
+
+    # 15. На 4×1h одновременно не больше двух незакрытых первых ног; хедж уже открытой ноги не блокируется.
+    cap_book = MoMoneyBook(folder / "mo_cap.sqlite")
+    q_cap = {"up_bid": 0.50, "up_ask": 0.51, "down_bid": 0.49, "down_ask": 0.50}
+    q_cap_fill = {"up_bid": 0.46, "up_ask": 0.47, "down_bid": 0.52, "down_ask": 0.53}
+    w_cap = 1_700_030_000
+    for fr, token in (("1h", "A"), ("eth-1h", "B")):
+        win_cap = {"up_token": f"U{token}", "down_token": f"D{token}", "condition_id": f"c{token}", "slug": f"{fr}-cap"}
+        cap_book.apply_tick(w_cap, w_cap + 3600, fr, 60.0, w_cap + 4.0, win_cap, q_cap, None, p_fair_up=0.50, strategy="fair")
+        filled_cap = cap_book.apply_tick(w_cap, w_cap + 3600, fr, 60.0, w_cap + 6.0, win_cap, q_cap_fill, None, p_fair_up=0.50, strategy="fair")
+        assert filled_cap["filled"]
+    win_c = {"up_token": "UC", "down_token": "DC", "condition_id": "cC", "slug": "sol-1h-cap"}
+    blocked = cap_book.apply_tick(w_cap, w_cap + 3600, "sol-1h", 60.0, w_cap + 8.0, win_c, q_cap, None, p_fair_up=0.50, strategy="fair")
+    assert not any("place entry" in e for e in blocked["events"]) and len(cap_book.open_orders(w_cap, "sol-1h")) == 0
+    win_a_cap = {"up_token": "UA", "down_token": "DA", "condition_id": "cA", "slug": "1h-cap"}
+    q_cap_hedge = {"up_bid": 0.52, "up_ask": 0.53, "down_bid": 0.46, "down_ask": 0.47}
+    hedged_cap = cap_book.apply_tick(w_cap, w_cap + 3600, "1h", 60.0, w_cap + 12.0, win_a_cap, q_cap_hedge, None, p_fair_up=0.50, strategy="fair")
+    assert any("hedge" in e for e in hedged_cap["events"])
 
 
 if __name__ == "__main__":

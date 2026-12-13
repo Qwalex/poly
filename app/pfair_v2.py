@@ -56,6 +56,8 @@ MARKETS = (
 
 # Параметры идей из p_fair_ideas.md
 SPOT_STRIKE_MAX_AGE_SEC = 30.0     # Идея 1.1: фиксируем локальный spot_at_start в первые 30 с часа
+SPOT_STRIKE_WARMUP_SEC = 10.0      # Идея 1.1: первые 10 с окна на сыром spot_at_start не входим (стакан устаканивается)
+SPOT_STRIKE_ALLOW_FOK = False      # Идея 1.1: FOK-снайп разрешён только при официальном Gamma price_to_beat
 MAX_UNHEDGED_WINDOWS = 2           # Идея 1.3: не более 2 одновременных неперекрытых первых ног
 INSTANT_MERGE_ENABLED = True       # Идея 1.4: мгновенный симулированный on-chain MERGE после замка
 ONCHAIN_MERGE_GAS_USD = 0.002      # Идея 1.4: консервативный газ Polygon за CTF.mergePositions
@@ -710,8 +712,10 @@ class PFairV2Book:
             pending_req = self._pending_fok.get(win_key)
             if pending_req is not None and now >= float(pending_req["arrive_at"]) - 1e-9:
                 self._pending_fok.pop(win_key, None)
+                fok_src_ok = SPOT_STRIKE_ALLOW_FOK or (pending_req.get("strike_source") == "gamma_ptb")
                 if (
-                    tokens
+                    fok_src_ok
+                    and tokens
                     and book_quotes
                     and base_mm._invested(state) <= 1e-9
                     and not state.get("skipped")
@@ -832,10 +836,17 @@ class PFairV2Book:
                 other_res = base_mm._cents(sum(u["reserve"] for u in other_unh)) if inv_now <= 1e-9 else 0.0
                 avail_decision = max(0.0, cash - other_res) if inv_now <= 1e-9 else cash
                 anti_corr_full = inv_now <= 1e-9 and len(other_unh) >= MAX_UNHEDGED_WINDOWS
+                # Идея 1.1: на сыром spot_at_start (до Gamma price_to_beat) запрещаем FOK-снайп
+                # и выдерживаем первые SPOT_STRIKE_WARMUP_SEC (10 с) окна, пока стакан стабилизируется.
+                effective_allow_fok = bool(allow_fok and (SPOT_STRIKE_ALLOW_FOK or strike_source == "gamma_ptb"))
+                spot_start_warmup = (
+                    strike_source == "spot_at_start"
+                    and (float(now) - float(start_ts)) < SPOT_STRIKE_WARMUP_SEC - 1e-9
+                )
 
                 actions = base_mm.next_actions_fair(
                     mins_left, book_quotes, avail_decision, equity, state, open_orders,
-                    p_fair_up, toxic, span, frame, now, bad_ping, allow_fok=allow_fok,
+                    p_fair_up, toxic, span, frame, now, bad_ping, allow_fok=effective_allow_fok,
                 )
 
                 # Телеметрия идеи 1.2: фиксируем, когда именно кросс-импульс BTC снял входную лимитку на альте!
@@ -844,6 +855,14 @@ class PFairV2Book:
                         if "токсич" in reason.lower() or "импульс" in reason.lower():
                             self._log_idea_conn(conn, now, frame, start_ts, "btc_lead_cancel", f"btc->cancel {toxic}")
                             break
+
+                if inv_now <= 1e-9 and spot_start_warmup:
+                    actions["snipe"] = None
+                    actions["places"] = [p for p in (actions.get("places") or []) if p.get("role") != "entry"]
+                    actions["place"] = actions["places"][0] if actions["places"] else None
+                    for order in open_orders:
+                        if order.get("role") == "entry" and not any(oid == order["id"] for oid, _ in actions["cancel"]):
+                            actions["cancel"].append((order["id"], "прогрев окна 10с (spot_at_start)"))
 
                 if frame not in TRADE_FRAMES or anti_corr_full:
                     had_entry_intent = (actions["snipe"] is not None) or any(
@@ -1196,6 +1215,8 @@ class PFairV2Book:
             "strategy": "pfair_v2",
             "config": {
                 "spotAtStart": True,
+                "spotStartWarmupSec": SPOT_STRIKE_WARMUP_SEC,
+                "spotStartAllowFok": SPOT_STRIKE_ALLOW_FOK,
                 "btcLeadToxic": True,
                 "maxUnhedged": MAX_UNHEDGED_WINDOWS,
                 "instantMerge": self.instant_merge,
@@ -1401,12 +1422,14 @@ async def run_loop(resolve) -> None:
                 tox, tox_src = cross_coin_toxic(coin, feeds.hub.toxic(coin), btc_toxic)
 
                 # Не дергаем SQLite вхолостую, если стакан/спот не менялись и нет летящего FOK
+                spot_ready = (strike_src == "gamma_ptb") or ((now - start) >= SPOT_STRIKE_WARMUP_SEC)
                 sig_tuple = (
                     start,
                     quotes["up_bid"], quotes["up_ask"], quotes["down_bid"], quotes["down_ask"],
                     round(spot_mid, 4) if spot_mid is not None else None,
                     tox,
                     strike_src,
+                    spot_ready,
                 )
                 has_pending_fok = (tf.key, start) in book._pending_fok
                 if (
@@ -1446,7 +1469,8 @@ async def run_loop(resolve) -> None:
                             "toxicSource": tox_src,
                             "at": round(now, 1),
                         }
-                    runtime.iv.observe(coin, now, spot_mid, strike, up_mid, sec_left)
+                    if strike_src == "gamma_ptb":
+                        runtime.iv.observe(coin, now, spot_mid, strike, up_mid, sec_left)
 
                 res = await asyncio.to_thread(
                     book.apply_tick,
@@ -1498,9 +1522,13 @@ def _self_check() -> None:
     w2 = {"up_token": "U2", "down_token": "D2", "condition_id": "c2", "slug": "eth-1h"}
     w3 = {"up_token": "U3", "down_token": "D3", "condition_id": "c3", "slug": "sol-1h"}
 
-    # Открываем 1-ю ногу на 1h (через spot_at_start) и на eth-1h -> 2 нехеджированных окна!
-    book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 5.0, w1, q_eq, None, None, None, 0.50, "spot_at_start", True)
-    r1 = book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 7.0, w1, q_up_fill, None, None, None, 0.50, "spot_at_start", True)
+    # Первые 10 с окна на сыром spot_at_start вход заблокирован (стакан устаканивается)
+    r_early = book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 5.0, w1, q_eq, None, None, None, 0.50, "spot_at_start", True)
+    assert not r_early["events"] and len(book.open_orders(ws, "1h")) == 0
+
+    # После 10 с открываем 1-ю ногу на 1h (через spot_at_start) и на eth-1h -> 2 нехеджированных окна!
+    book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 11.0, w1, q_eq, None, None, None, 0.50, "spot_at_start", True)
+    r1 = book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 13.0, w1, q_up_fill, None, None, None, 0.50, "spot_at_start", True)
     assert r1["filled"]
 
     book.apply_tick(ws, ws + 3600, "eth-1h", 60.0, ws + 5.0, w2, q_eq, None, None, None, 0.50, "gamma_ptb", True)
@@ -1509,14 +1537,14 @@ def _self_check() -> None:
     assert book.summary()["unhedgedCount"] == 2
 
     # 3-е окно (sol-1h) БЛОКИРУЕТСЯ анти-корреляцией (2 из 2 слотов заняты)!
-    r3 = book.apply_tick(ws, ws + 3600, "sol-1h", 60.0, ws + 9.0, w3, q_eq, None, None, None, 0.50, "gamma_ptb", True)
+    r3 = book.apply_tick(ws, ws + 3600, "sol-1h", 60.0, ws + 14.0, w3, q_eq, None, None, None, 0.50, "gamma_ptb", True)
     assert not any("place entry" in e for e in r3["events"]) and len(book.open_orders(ws, "sol-1h")) == 0
     assert book.summary()["ideas"]["counts"]["anti_corr_block"] >= 1
     assert book.summary()["ideas"]["counts"]["spot_start_entry"] >= 1
 
     # Как только 1h добирает хедж -> срабатывает мгновенный on-chain MERGE (кэш и слот СРАЗУ освобождаются)!
     cash_before_merge = book.summary()["cash"]
-    r1_m = book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 12.0, w1, q_dn_hedge, None, None, None, 0.50, "gamma_ptb", True)
+    r1_m = book.apply_tick(ws, ws + 3600, "1h", 60.0, ws + 16.0, w1, q_dn_hedge, None, None, None, 0.50, "gamma_ptb", True)
     assert r1_m["filled"] and any("instant merge" in e for e in r1_m["events"])
     s_after = book.summary()
     assert s_after["unhedgedCount"] == 1
@@ -1525,11 +1553,11 @@ def _self_check() -> None:
     assert s_after["split"]["pairedCount"] == 1 and s_after["split"]["pairedPnl"] > 0
 
     # Теперь sol-1h СРАЗУ получает разрешение на вход!
-    r3_ok = book.apply_tick(ws, ws + 3600, "sol-1h", 60.0, ws + 15.0, w3, q_eq, None, None, None, 0.50, "gamma_ptb", True)
+    r3_ok = book.apply_tick(ws, ws + 3600, "sol-1h", 60.0, ws + 18.0, w3, q_eq, None, None, None, 0.50, "gamma_ptb", True)
     assert any("place entry" in e for e in r3_ok["events"])
 
     # Кросс-токсичность BTC снимает входную лимитку на падающей стороне sol-1h
-    r3_tox = book.apply_tick(ws, ws + 3600, "sol-1h", 60.0, ws + 16.0, w3, q_eq, "down", "btc_lead", None, 0.50, "gamma_ptb", True)
+    r3_tox = book.apply_tick(ws, ws + 3600, "sol-1h", 60.0, ws + 19.0, w3, q_eq, "down", "btc_lead", None, 0.50, "gamma_ptb", True)
     assert all(o["side"] != "down" for o in book.open_orders(ws, "sol-1h"))
     assert book.summary()["ideas"]["counts"]["btc_lead_cancel"] >= 1
 
