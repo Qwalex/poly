@@ -275,6 +275,31 @@ def own_hedge_need(shares: float, entry_px: float, pair_max: float = PAIR_MAX_LA
     return _cents(need + 0.05)
 
 
+ENTRY_HEDGE_GAS_USD = 0.002  # как в /pfair (ONCHAIN_MERGE_GAS_USD): единый порог входа 0,79 на лоте 5 шаров
+ENTRY_MIN_LOCK_USD = 0.05
+
+
+def is_entry_hedgeable(
+    stake: float,
+    shares: float,
+    entry_px: float,
+    pair_max: float = PAIR_MAX,
+    min_lock_usd: float = ENTRY_MIN_LOCK_USD,
+) -> bool:
+    """Первая нога допустима, только если после неё возможен замок > 0 с минимальным хеджем MIN_STAKE (1 $).
+
+    На лоте 5 шаров это отсекает входы >= 0,79: 3,95 $ + 1,00 $ хеджа уже не оставляют прибыли.
+    Правка 2026-12-15 (перенос из /pfair), проверка результата — docs/experiments.md.
+    """
+    px = _price(entry_px)
+    if px is None or float(shares) <= 1e-9 or float(stake) <= 1e-9:
+        return False
+    if px >= float(pair_max) - 0.01:
+        return False
+    min_total_cost = float(stake) + MIN_STAKE + ENTRY_HEDGE_GAS_USD
+    return (float(shares) - min_total_cost) >= float(min_lock_usd) - 1e-9
+
+
 def risk_params(frame: str = "15m") -> tuple[float, float, float]:
     """(шаг 0,90->0,94 в сек, шаг 0,94->0,98 в сек, цена bid для стоп-продажи односторонней ноги)."""
     return FRAME_RISK.get(frame, (90.0, 240.0, 0.25))
@@ -726,6 +751,8 @@ def next_actions_fair(
             if best_snipe is not None:
                 _edge, side, a_s, fair_lim = best_snipe
                 stake = entry_stake(equity, cash, a_s)
+                if stake is not None and not is_entry_hedgeable(stake, stake / a_s, a_s):
+                    stake = None
                 if stake is not None:
                     for order in open_orders:
                         result["cancel"].append((order["id"], "FOK-снайп по p_fair"))
@@ -784,7 +811,7 @@ def next_actions_fair(
                 if lim_px < entry_lo - 1e-9 or lim_px > entry_hi + 1e-9:
                     continue
                 stake = entry_stake(equity, cash, lim_px)
-                if stake is None:
+                if stake is None or not is_entry_hedgeable(stake, stake / lim_px, lim_px):
                     continue
                 result["places"].append({
                     "side": side,
@@ -3015,6 +3042,19 @@ def _self_check() -> None:
     q_cap_hedge = {"up_bid": 0.52, "up_ask": 0.53, "down_bid": 0.46, "down_ask": 0.47}
     hedged_cap = cap_book.apply_tick(w_cap, w_cap + 3600, "1h", 60.0, w_cap + 12.0, win_a_cap, q_cap_hedge, None, p_fair_up=0.50, strategy="fair")
     assert any("hedge" in e for e in hedged_cap["events"])
+
+    # 16. Вход, после которого замок невозможен (5 шаров, цена >= 0,79), не открывается ни лимиткой, ни FOK.
+    assert is_entry_hedgeable(2.50, 5.0, 0.50) is True
+    assert is_entry_hedgeable(3.90, 5.0, 0.78) is True
+    assert is_entry_hedgeable(3.95, 5.0, 0.79) is False
+    assert is_entry_hedgeable(4.20, 5.0, 0.84) is False
+    assert is_entry_hedgeable(2.0, 5.0, None) is False
+    q_hi = {"up_bid": 0.84, "up_ask": 0.85, "down_bid": 0.14, "down_ask": 0.16}
+    act_hi = next_actions_fair(30.0, q_hi, 35.0, 35.0, _empty_state(), [], 0.90, frame="1h", span=60.0, now=1000.0)
+    assert act_hi["snipe"] is None and not any(p["role"] == "entry" and p["limit_px"] >= 0.79 for p in act_hi["places"])
+    q_mid = {"up_bid": 0.60, "up_ask": 0.61, "down_bid": 0.38, "down_ask": 0.40}
+    act_mid = next_actions_fair(30.0, q_mid, 35.0, 35.0, _empty_state(), [], 0.62, frame="1h", span=60.0, now=1000.0)
+    assert any(p["side"] == "up" and p["limit_px"] == 0.59 for p in act_mid["places"])
 
 
 if __name__ == "__main__":
