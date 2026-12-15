@@ -205,6 +205,7 @@ async function paint() {
     ["Свободно / в сделках", `${money(cash)} / ${money(openStakeTotal)}`],
     ["Лидеров (бюджеты)", `${leaders.length} (${cnt100}×100$ · ${cnt50}×50$)`],
     ["Итоговый PnL", signed(totalPnl)],
+    ["Комиссии Polymarket", money(data.feesPaid || 0)],
     ["Открыто / входов", `${(data.open || []).length} / ${data.openedCount || 0}`],
     ["Ср. слиппедж", data.avgSlippageCents == null ? "—" : `${data.avgSlippageCents >= 0 ? "+" : ""}${data.avgSlippageCents} ¢`],
   ];

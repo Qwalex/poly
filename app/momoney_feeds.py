@@ -34,6 +34,8 @@ SPOT_STEP_BY_COIN = {"btc": 5.0, "eth": 0.30, "sol": 0.05, "xrp": 0.002}
 CLOB_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 WS_STALE = 3.0
 TICK_KEEP = 48 * 3600
+TICK_KEEP_1H = 14 * 86400  # торгуемые 1h: ≥ 100 окон для проверки 2/3 → 1/3 (rules.md)
+TICK_KEEP_1H_FRAMES = ("1h", "eth-1h", "sol-1h", "xrp-1h")
 
 
 def _num(value) -> float | None:
@@ -730,9 +732,21 @@ class ClobMarketFeed:
                 await asyncio.sleep(1)
 
 
+class _FanoutEvent(asyncio.Event):
+    """wake для momoney + зеркальное событие mirror для независимых потребителей (p_fair+)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mirror = asyncio.Event()
+
+    def set(self) -> None:
+        super().set()
+        self.mirror.set()
+
+
 class FeedHub:
     def __init__(self) -> None:
-        self.wake = asyncio.Event()
+        self.wake = _FanoutEvent()
         self.bitstamp = BitstampTickerFeed(self.wake)
         self.deribit = DeribitTickerFeed(self.wake)
         self.kraken = KrakenTickerFeed(self.wake)
@@ -946,4 +960,13 @@ def insert_tick(conn, start_ts: int, row: dict) -> None:
 
 
 def prune_ticks(conn, now: float) -> None:
-    conn.execute("delete from ws_ticks where ts < ?", (now - TICK_KEEP,))
+    """Короткие/фоновые фреймы храним TICK_KEEP, торгуемые 1h — TICK_KEEP_1H (набор выборки для 2/3 → 1/3)."""
+    placeholders = ",".join("?" for _ in TICK_KEEP_1H_FRAMES)
+    conn.execute(
+        f"delete from ws_ticks where frame not in ({placeholders}) and ts < ?",
+        (*TICK_KEEP_1H_FRAMES, now - TICK_KEEP),
+    )
+    conn.execute(
+        f"delete from ws_ticks where frame in ({placeholders}) and ts < ?",
+        (*TICK_KEEP_1H_FRAMES, now - TICK_KEEP_1H),
+    )

@@ -29,8 +29,10 @@ import httpx
 
 try:
     from app.perf_metrics import compute_perf
+    from app.poly_fees import FEE_RATE_SPORTS, calc_taker_fee, fee_per_share, taker_buy_net_return
 except ImportError:
     from perf_metrics import compute_perf
+    from poly_fees import FEE_RATE_SPORTS, calc_taker_fee, fee_per_share, taker_buy_net_return
 
 log = logging.getLogger("pinnacle_clv")
 
@@ -434,6 +436,7 @@ class ClvStore:
                   steam_10m real not null default 0,
                   stake real not null,
                   shares real not null,
+                  fee real not null default 0,
                   mark real,
                   opened_at text not null,
                   status text not null default 'open',
@@ -453,6 +456,9 @@ class ClvStore:
                 );
                 """
             )
+            cols = {r[1] for r in conn.execute("pragma table_info(paper_bets)")}
+            if "fee" not in cols:
+                conn.execute("alter table paper_bets add column fee real not null default 0")
             conn.execute(
                 "insert or ignore into paper_account (id, cash, started_at) values (1, ?, ?)",
                 (START_CASH, _now_iso()),
@@ -564,14 +570,15 @@ class ClvStore:
                 ):
                     if ask is None or ask < 0.08 or ask > 0.92:
                         continue
+                    edge_net = edge - fee_per_share(float(ask), FEE_RATE_SPORTS)
                     trig = None
-                    if steam >= PAPER_STEAM_MIN and edge >= PAPER_STEAM_EDGE:
+                    if steam >= PAPER_STEAM_MIN and edge_net >= PAPER_STEAM_EDGE:
                         trig = "steam_2c"
-                    elif PAPER_ENABLE_VALUE and edge >= PAPER_VALUE_EDGE:
+                    elif PAPER_ENABLE_VALUE and edge_net >= PAPER_VALUE_EDGE:
                         trig = "value_3c"
                     if trig is not None:
-                        if chosen is None or edge > chosen[1]:
-                            chosen = (sidx, edge, steam, float(ask), pf, trig)
+                        if chosen is None or edge_net > chosen[1]:
+                            chosen = (sidx, edge_net, steam, float(ask), pf, trig)
                 if chosen is None:
                     continue
                 cash, equity = self._paper_balances_conn(conn)
@@ -582,19 +589,26 @@ class ClvStore:
                 if stake + 1e-9 < MIN_STAKE:
                     continue
                 sidx, _edge, steam, ask, pf, trig = chosen
+                fee = calc_taker_fee(stake, ask, FEE_RATE_SPORTS)
+                if stake + fee > cash + 1e-9:
+                    denom = 1.0 + FEE_RATE_SPORTS * (1.0 - ask)
+                    stake = _cents(cash / denom) if denom > 0 else _cents(cash)
+                    if stake + 1e-9 < MIN_STAKE:
+                        continue
+                    fee = calc_taker_fee(stake, ask, FEE_RATE_SPORTS)
                 shares = stake / ask
                 pick = item[f"o{sidx}"]
                 b_init = item.get(f"bid{sidx}")
                 mk_init = (float(b_init) + ask) / 2.0 if b_init is not None else ask
-                conn.execute("update paper_account set cash = cash - ? where id = 1", (stake,))
+                conn.execute("update paper_account set cash = cash - ? where id = 1", (stake + fee,))
                 conn.execute(
                     """insert into paper_bets (
                          condition_id, pin_matchup_id, sport, market_type, title, side_idx, pick,
-                         trigger, entry_px, pin_fair_entry, steam_10m, stake, shares, mark, opened_at, status
-                       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')""",
+                         trigger, entry_px, pin_fair_entry, steam_10m, stake, shares, fee, mark, opened_at, status
+                       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')""",
                     (
                         cid, mid, item["sport"], item["market_type"], item["title"], sidx, pick,
-                        trig, ask, pf, steam, stake, shares, mk_init, _now_iso(),
+                        trig, ask, pf, steam, stake, shares, fee, mk_init, _now_iso(),
                     ),
                 )
                 existing_cids.add(cid)
@@ -627,18 +641,19 @@ class ClvStore:
             ).fetchone()
             if bet is None:
                 return
+            bet_fee = float(bet["fee"] if "fee" in bet.keys() and bet["fee"] is not None else 0.0)
             if outcome == "void":
                 conn.execute("update paper_account set cash = cash + ? where id = 1", (float(bet["stake"]),))
                 conn.execute(
-                    "update paper_bets set status = 'void', closed_at = ?, pnl = 0.0 where condition_id = ?",
-                    (now_iso, condition_id),
+                    "update paper_bets set status = 'void', closed_at = ?, pnl = ? where condition_id = ?",
+                    (now_iso, -bet_fee, condition_id),
                 )
                 return
             m = conn.execute("select close_p0, close_p1 from matches where condition_id = ?", (condition_id,)).fetchone()
             sidx = int(bet["side_idx"])
             won = (str(outcome) == str(sidx))
             proceeds = float(bet["shares"]) if won else 0.0
-            pnl = proceeds - float(bet["stake"])
+            pnl = proceeds - float(bet["stake"]) - bet_fee
             close_pin = None if m is None else _finite_or_none(m[f"close_p{sidx}"])
             clv = None if close_pin is None else (close_pin - float(bet["entry_px"]))
             conn.execute("update paper_account set cash = cash + ? where id = 1", (proceeds,))
@@ -1061,9 +1076,10 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                 ask = s[f"ask{side_idx}"]
                 if edge is None or ask is None or ask <= 0.05 or ask >= 0.95:
                     continue
-                if edge >= min_edge and steam >= min_steam:
+                edge_net = float(edge) - fee_per_share(float(ask), FEE_RATE_SPORTS)
+                if edge_net >= min_edge and steam >= min_steam:
                     won = (m["outcome"] == str(side_idx))
-                    ret = (1.0 / ask - 1.0) if won else -1.0
+                    ret = taker_buy_net_return(won, float(ask), FEE_RATE_SPORTS)
                     close_p = m[f"close_p{side_idx}"]
                     clv = (float(close_p) - ask) if close_p is not None else None
                     return (ret, clv)
@@ -1186,7 +1202,8 @@ def _paper_summary_conn(conn: sqlite3.Connection) -> dict:
         item = dict(r)
         mk = float(item["mark"]) if item["mark"] is not None else float(item["entry_px"])
         val = float(item["shares"]) * mk
-        pnl = val - float(item["stake"])
+        fee = float(item.get("fee") or 0.0)
+        pnl = val - float(item["stake"]) - fee
         open_val += val
         open_pnl += pnl
         item["value"] = round(val, 2)
@@ -1221,6 +1238,7 @@ def _paper_summary_conn(conn: sqlite3.Connection) -> dict:
         "stake": _cents(max(MIN_STAKE, equity * PAPER_STAKE_PCT)),
         "closedPnl": round(closed_pnl, 2),
         "openPnl": round(open_pnl, 2),
+        "feesPaid": round(sum(float(r["fee"] or 0.0) for r in list(opened_rows) + list(closed_all)), 4),
         "wins": wins,
         "losses": losses,
         "avgClv": round(sum(clvs) / len(clvs), 4) if clvs else None,
@@ -1556,13 +1574,14 @@ def _self_check() -> None:
             "edge0_ask": 0.00, "edge1_ask": -0.02,
         }
         store.record_batch([item_pre], base_ts + i * 3600)
-        item = dict(item_pre, pin_p0=0.55, pin_p1=0.45, edge0_ask=0.03, edge1_ask=-0.05)
+        item = dict(item_pre, pin_p0=0.56, pin_p1=0.44, edge0_ask=0.04, edge1_ask=-0.06)
         store.record_batch([item], base_ts + i * 3600 + 120)
         store.set_outcome(cid, "0" if i % 2 == 0 else "1")
     with store._connect(readonly=True) as conn:
         assert conn.execute("select count(*) from matches").fetchone()[0] == 12
         assert conn.execute("select count(*) from snapshots").fetchone()[0] == 24
         assert conn.execute("select count(*) from paper_bets where trigger = 'steam_2c'").fetchone()[0] == 12
+        assert float(conn.execute("select sum(fee) from paper_bets").fetchone()[0]) > 0.0
     summary = dashboard_summary(store.path)
     assert summary["totalMatches"] == 12 and summary["resolvedMatches"] == 12
     assert summary["backtest"]["ready"] and len(summary["backtest"]["strategies"]) == 4

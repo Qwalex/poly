@@ -704,7 +704,6 @@ class Predictor:
         self.tables: dict | None = None
         self.tables_at = 0
         self.up_bias: dict | None = None
-        self._blank_reason: str | None = None
 
     def load(self, conn: sqlite3.Connection) -> None:
         self.model = db.get_meta(conn, "model")
@@ -717,41 +716,13 @@ class Predictor:
             self.tables_at = int(time.time())
         self.up_bias = db.up_price_bias(conn, int(time.time()) - TEST_DAYS * 86400)
 
-    def _note_blank(self, reason: str) -> None:
-        """Один раз на причину: пустой прогноз иначе не отличить от котировки."""
-        if self._blank_reason == reason:
-            return
-        self._blank_reason = reason
-        log.info("модель %s пустая: %s", self.tf.key, reason)
-
-    def _trained_indicator_bar(self) -> int | None:
-        """Бар, на котором учили веса. Нет ключа или 0 — текущий шаг индикатора, не бар режима.
-
-        Явно записанный чужой шаг по-прежнему отказывает: короткий RSI на длинном ряду — другая величина.
-        """
-        if not self.model:
-            return None
-        raw = self.model.get("indicator_bar")
-        if raw in (None, "", 0, "0"):
-            return self.tf.indicator_seconds
-        try:
-            return int(raw)
-        except (TypeError, ValueError):
-            return self.tf.indicator_seconds
-
     def model_probability(self, bars_ts, opens, closes, start_ts: int, elapsed: int, spot: float,
                           streak: int) -> float | None:
         """bars_* — бары режима по возрастанию, последний может быть незакрытым (его close = спот)."""
-        trained = self._trained_indicator_bar()
-        need = model_history_bars(self.tf)
-        if not self.model:
-            self._note_blank("модель не загружена")
-            return None
-        if trained != self.tf.indicator_seconds:
-            self._note_blank(f"бар индикатора {trained} не совпал с {self.tf.indicator_seconds}")
-            return None
-        if len(bars_ts) < need:
-            self._note_blank(f"ряд короче прогрева ({len(bars_ts)} из {need})")
+        # Старая модель училась на баре режима. Пока её не переучили на старшем шаге, прогноз не отдаём:
+        # веса от короткого RSI на длинном ряду — другая величина.
+        trained = (self.model or {}).get("indicator_bar", self.tf.bar)
+        if not self.model or trained != self.tf.indicator_seconds or len(bars_ts) < model_history_bars(self.tf):
             return None
         bar, window = self.tf.bar, self.tf.window
         ind = Indicators.from_klines(bars_ts, opens, closes, bar=bar,
@@ -764,7 +735,6 @@ class Predictor:
         x, ok = _feature_matrix(ind, np.array([start_ts]), np.array([e_floor]), np.array([spot]),
                                 np.array([float(streak)]), self.tf)
         if not ok[0]:
-            self._note_blank("нет бара на отметке входа")
             return None
         # Ход с точным прошедшим временем, сигма — по последнему закрытому бару.
         ref = ind.mid[ind.index(np.array([start_ts - bar]))[0][0]]
@@ -775,19 +745,10 @@ class Predictor:
         x[0, FEATURES.index("drift_z")] = drift
         x[0, FEATURES.index("elapsed")] = frac
         x[0, FEATURES.index("drift_x_elapsed")] = drift * frac
-        w = np.array(self.model["weights"], dtype=float)
-        mean = np.array(self.model["mean"], dtype=float)
-        std = np.array(self.model["std"], dtype=float)
-        if w.shape != (x.shape[1] + 1,) or mean.shape != (x.shape[1],) or std.shape != (x.shape[1],):
-            self._note_blank("длина весов не совпала с признаками")
-            return None
-        z = (x[0] - mean) / std
+        w = np.array(self.model["weights"])
+        z = (x[0] - np.array(self.model["mean"])) / np.array(self.model["std"])
         p = float(_sigmoid(np.array([w[0] + z @ w[1:]]))[0])
-        if not math.isfinite(p):
-            self._note_blank("вероятность не число")
-            return None
-        self._blank_reason = None
-        return p
+        return p if math.isfinite(p) else None
 
     def system_probability(self, p_market: float | None, p_model: float | None, elapsed: int) -> float | None:
         """Итоговый прогноз: модель + рынок; без одного из них — то, что есть."""

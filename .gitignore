@@ -4,3 +4,5 @@ __pycache__/
 data/
 .env
 docker-compose.override.yml
+
+reports/

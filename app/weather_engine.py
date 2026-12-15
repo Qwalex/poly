@@ -24,13 +24,16 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 
 try:
     from app.perf_metrics import compute_perf
+    from app.poly_fees import FEE_RATE_WEATHER, calc_taker_fee, taker_buy_net_return, taker_sell_net_proceeds
 except ImportError:
     from perf_metrics import compute_perf
+    from poly_fees import FEE_RATE_WEATHER, calc_taker_fee, taker_buy_net_return, taker_sell_net_proceeds
 
 log = logging.getLogger("weather_engine")
 
@@ -39,6 +42,7 @@ CLOB_BASE = "https://clob.polymarket.com"
 ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 METAR_URL = "https://aviationweather.gov/api/data/metar"
+HKO_RHRREAD_URL = "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=rhrread&lang=en"
 METNO_URL = "https://api.met.no/weatherapi/locationforecast/2.0/complete"
 NOAA_POINTS_URL = "https://api.weather.gov/points/{lat:.4f},{lon:.4f}"
 YANDEX_URL = "https://api.weather.yandex.ru/v2/forecast"
@@ -67,66 +71,101 @@ MIN_HOURS_LEFT = 8.0     # не входим после локального д�
 STOP_PROB_DROP = 0.15
 STOP_BID_MARGIN = 0.04
 MAX_POS_PER_CITY_DAY = 2
+MAX_OPEN_NO_PER_CITY = 2     # не набираем однотипные No подряд по одному городу на несколько дней
 MAX_DAY_EXPOSURE_PCT = 0.20
 MAX_TOTAL_EXPOSURE_PCT = 0.60
 POLL_INTERVAL = 300.0
 RESOLVE_INTERVAL = 900.0
 MIN_CONFIRM = 30
+SIGMA_CALIB_MULT = 1.30      # расширение разброса до фактической RMSE ансамбля (бэктест 2/3 -> 1/3)
+DEFAULT_BIAS_C = 0.60        # базовое смещение Open-Meteo (холоднее факта) до накопления истории станции
+DEFAULT_BIAS_F = 1.00
+MIN_BIAS_SAMPLES = 2
+BIAS_CLIP_C = 3.5
+BIAS_CLIP_F = 6.0
+MAKER_FILL_PENETRATION = 0.01  # исполнение лимитки только при пробое цены минимум на 1¢
 
-# Справочник городов Polymarket: ключ (lower) -> (lat, lon, icao, tz_offset_h)
-CITIES: dict[str, tuple[float, float, str, int]] = {
-    "nyc": (40.7772, -73.8726, "KLGA", -5),
-    "new york city": (40.7772, -73.8726, "KLGA", -5),
-    "new york": (40.7772, -73.8726, "KLGA", -5),
-    "london": (51.5053, 0.0553, "EGLC", 0),
-    "seoul": (37.4602, 126.4407, "RKSI", 9),
-    "seoul (incheon)": (37.4602, 126.4407, "RKSI", 9),
-    "busan": (35.1796, 128.9382, "RKPK", 9),
-    "tokyo": (35.5533, 139.7811, "RJTT", 9),
-    "hong kong": (22.3089, 113.9146, "VHHH", 8),
-    "beijing": (40.0799, 116.6031, "ZBAA", 8),
-    "shanghai": (31.1443, 121.8083, "ZSPD", 8),
-    "shenzhen": (22.6393, 113.8107, "ZGSZ", 8),
-    "guangzhou": (23.3924, 113.2988, "ZGGG", 8),
-    "wuhan": (30.7838, 114.2081, "ZHHH", 8),
-    "chengdu": (30.5785, 103.9471, "ZUUU", 8),
-    "chongqing": (29.7192, 106.6417, "ZUCK", 8),
-    "qingdao": (36.2661, 120.3744, "ZSQD", 8),
-    "taipei": (25.0777, 121.2328, "RCTP", 8),
-    "wellington": (-41.3272, 174.8053, "NZWN", 13),
-    "seattle": (47.4502, -122.3088, "KSEA", -8),
-    "san francisco": (37.6213, -122.3790, "KSFO", -8),
-    "los angeles": (33.9416, -118.4085, "KLAX", -8),
-    "austin": (30.1975, -97.6664, "KAUS", -6),
-    "houston": (29.9902, -95.3368, "KIAH", -6),
-    "dallas": (32.8998, -97.0403, "KDFW", -6),
-    "chicago": (41.9742, -87.9073, "KORD", -6),
-    "atlanta": (33.6407, -84.4277, "KATL", -5),
-    "miami": (25.7959, -80.2870, "KMIA", -5),
-    "denver": (39.8561, -104.6737, "KDEN", -7),
-    "toronto": (43.6777, -79.6248, "CYYZ", -5),
-    "paris": (49.0097, 2.5479, "LFPG", 1),
-    "madrid": (40.4983, -3.5676, "LEMD", 1),
-    "munich": (48.3537, 11.7750, "EDDM", 1),
-    "warsaw": (52.1657, 20.9671, "EPWA", 1),
-    "amsterdam": (52.3105, 4.7683, "EHAM", 1),
-    "helsinki": (60.3172, 24.9633, "EFHK", 2),
-    "moscow": (55.5915, 37.2615, "UUWW", 3),
-    "milan": (45.6301, 8.7255, "LIMC", 1),
-    "istanbul": (41.2753, 28.7519, "LTFM", 3),
-    "ankara": (40.1281, 32.9951, "LTAC", 3),
-    "tel aviv": (32.0055, 34.8854, "LLBG", 2),
-    "lucknow": (26.7606, 80.8893, "VILK", 5),
-    "karachi": (24.9065, 67.1608, "OPKC", 5),
-    "jeddah": (21.6796, 39.1565, "OEJN", 3),
-    "singapore": (1.3644, 103.9915, "WSSS", 8),
-    "kuala lumpur": (2.7456, 101.7072, "WMKK", 8),
-    "manila": (14.5086, 121.0194, "RPLL", 8),
-    "mexico city": (19.4361, -99.0719, "MMMX", -6),
-    "sao paulo": (-23.4356, -46.4731, "SBGR", -3),
-    "buenos aires": (-34.8222, -58.5358, "SAEZ", -3),
-    "cape town": (-33.9715, 18.6021, "FACT", 2),
+# Справочник городов Polymarket: ключ (lower) -> (lat, lon, icao, iana_tz)
+# Станции сверены с resolutionSource / description Polymarket (Paris=LFPB, Taipei=RCSS, Dallas=KDAL, Houston=KHOU, Hong Kong=HKO)
+CITIES: dict[str, tuple[float, float, str, str]] = {
+    "nyc": (40.7772, -73.8726, "KLGA", "America/New_York"),
+    "new york city": (40.7772, -73.8726, "KLGA", "America/New_York"),
+    "new york": (40.7772, -73.8726, "KLGA", "America/New_York"),
+    "london": (51.5053, 0.0553, "EGLC", "Europe/London"),
+    "seoul": (37.4602, 126.4407, "RKSI", "Asia/Seoul"),
+    "seoul (incheon)": (37.4602, 126.4407, "RKSI", "Asia/Seoul"),
+    "busan": (35.1796, 128.9382, "RKPK", "Asia/Seoul"),
+    "tokyo": (35.5533, 139.7811, "RJTT", "Asia/Tokyo"),
+    "hong kong": (22.3019, 114.1742, "HKO", "Asia/Hong_Kong"),
+    "beijing": (40.0799, 116.6031, "ZBAA", "Asia/Shanghai"),
+    "shanghai": (31.1443, 121.8083, "ZSPD", "Asia/Shanghai"),
+    "shenzhen": (22.6393, 113.8107, "ZGSZ", "Asia/Shanghai"),
+    "guangzhou": (23.3924, 113.2988, "ZGGG", "Asia/Shanghai"),
+    "wuhan": (30.7838, 114.2081, "ZHHH", "Asia/Shanghai"),
+    "chengdu": (30.5785, 103.9471, "ZUUU", "Asia/Shanghai"),
+    "chongqing": (29.7192, 106.6417, "ZUCK", "Asia/Shanghai"),
+    "qingdao": (36.2661, 120.3744, "ZSQD", "Asia/Shanghai"),
+    "taipei": (25.0690, 121.5520, "RCSS", "Asia/Taipei"),
+    "wellington": (-41.3272, 174.8053, "NZWN", "Pacific/Auckland"),
+    "seattle": (47.4502, -122.3088, "KSEA", "America/Los_Angeles"),
+    "san francisco": (37.6213, -122.3790, "KSFO", "America/Los_Angeles"),
+    "los angeles": (33.9416, -118.4085, "KLAX", "America/Los_Angeles"),
+    "austin": (30.1975, -97.6664, "KAUS", "America/Chicago"),
+    "houston": (29.6458, -95.2821, "KHOU", "America/Chicago"),
+    "dallas": (32.8384, -96.8358, "KDAL", "America/Chicago"),
+    "chicago": (41.9742, -87.9073, "KORD", "America/Chicago"),
+    "atlanta": (33.6407, -84.4277, "KATL", "America/New_York"),
+    "miami": (25.7959, -80.2870, "KMIA", "America/New_York"),
+    "denver": (39.8561, -104.6737, "KDEN", "America/Denver"),
+    "toronto": (43.6777, -79.6248, "CYYZ", "America/Toronto"),
+    "paris": (48.9670, 2.4280, "LFPB", "Europe/Paris"),
+    "madrid": (40.4983, -3.5676, "LEMD", "Europe/Madrid"),
+    "munich": (48.3537, 11.7750, "EDDM", "Europe/Berlin"),
+    "warsaw": (52.1657, 20.9671, "EPWA", "Europe/Warsaw"),
+    "amsterdam": (52.3105, 4.7683, "EHAM", "Europe/Amsterdam"),
+    "helsinki": (60.3172, 24.9633, "EFHK", "Europe/Helsinki"),
+    "moscow": (55.5915, 37.2615, "UUWW", "Europe/Moscow"),
+    "milan": (45.6301, 8.7255, "LIMC", "Europe/Rome"),
+    "istanbul": (41.2753, 28.7519, "LTFM", "Europe/Istanbul"),
+    "ankara": (40.1281, 32.9951, "LTAC", "Europe/Istanbul"),
+    "tel aviv": (32.0055, 34.8854, "LLBG", "Asia/Jerusalem"),
+    "lucknow": (26.7606, 80.8893, "VILK", "Asia/Kolkata"),
+    "karachi": (24.9065, 67.1608, "OPKC", "Asia/Karachi"),
+    "jeddah": (21.6796, 39.1565, "OEJN", "Asia/Riyadh"),
+    "singapore": (1.3644, 103.9915, "WSSS", "Asia/Singapore"),
+    "kuala lumpur": (2.7456, 101.7072, "WMKK", "Asia/Kuala_Lumpur"),
+    "manila": (14.5086, 121.0194, "RPLL", "Asia/Manila"),
+    "mexico city": (19.4361, -99.0719, "MMMX", "America/Mexico_City"),
+    "panama city": (8.9670, -79.5550, "MPMG", "America/Panama"),
+    "sao paulo": (-23.4356, -46.4731, "SBGR", "America/Sao_Paulo"),
+    "buenos aires": (-34.8222, -58.5358, "SAEZ", "America/Argentina/Buenos_Aires"),
+    "cape town": (-33.9715, 18.6021, "FACT", "Africa/Johannesburg"),
 }
+
+_TZ_CACHE: dict[str, ZoneInfo] = {}
+
+
+def _city_tz(city_key: str) -> ZoneInfo:
+    tz_name = CITIES[city_key][3]
+    tz = _TZ_CACHE.get(tz_name)
+    if tz is None:
+        tz = ZoneInfo(tz_name)
+        _TZ_CACHE[tz_name] = tz
+    return tz
+
+
+def _extract_event_icao(ev: dict) -> str | None:
+    """Извлекает код метеостанции (ICAO / HKO) из описания/источника разрешения рынка Polymarket."""
+    text = f"{ev.get('description') or ''} {ev.get('resolutionSource') or ''}"
+    if "weather.gov.hk" in text.lower() or "hko.gov.hk" in text.lower():
+        return "HKO"
+    m = re.search(r"ids=([A-Z0-9]{4})\b", text)
+    if m:
+        return m.group(1).upper()
+    m = re.search(r"wunderground\.com/history/daily/[^/\s]+/[^/\s]+/([A-Z0-9]{4})\b", text, re.I)
+    if m:
+        return m.group(1).upper()
+    return None
 
 MONTH_MAP = {
     "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
@@ -257,17 +296,21 @@ def ensemble_bucket_prob(
     unit: str,
     days_ahead: float,
     metar_max: float | None = None,
+    bias_shift: float = 0.0,
+    sigma_mult: float = SIGMA_CALIB_MULT,
 ) -> float:
-    """Калиброванная вероятность ведра по 122 ансамблевым прогонам + METAR пол."""
+    """Калиброванная вероятность ведра по 122 ансамблевым прогонам + поправка смещения + METAR пол."""
     if not members:
         return 0.0
-    # Для сегодняшнего дня фактический максимум не может быть ниже уже зафиксированного METAR
-    eff = [max(v, metar_max) for v in members] if metar_max is not None else members
-    # Умеренное сглаживание ядром (kernel sigma) защищает от переоценки узких 1°C вёдер и смещения сетки
+    shifted = [v + bias_shift for v in members] if bias_shift else members
+    # Для сегодняшнего дня фактический максимум не может быть ниже уже зафиксированного METAR/HKO
+    eff = [max(v, metar_max) for v in shifted] if metar_max is not None else shifted
+    # Калиброванное сглаживание ядром (kernel sigma * sigma_mult) до фактической RMSE ансамбля
     if unit == "F":
-        sigma = 1.4 if days_ahead <= 1.0 else (2.0 if days_ahead <= 2.0 else 2.6)
+        base_sigma = 1.4 if days_ahead <= 1.0 else (2.0 if days_ahead <= 2.0 else 2.6)
     else:
-        sigma = 0.85 if days_ahead <= 1.0 else (1.2 if days_ahead <= 2.0 else 1.6)
+        base_sigma = 0.85 if days_ahead <= 1.0 else (1.2 if days_ahead <= 2.0 else 1.6)
+    sigma = base_sigma * max(0.5, float(sigma_mult))
 
     acc = 0.0
     for val in eff:
@@ -284,19 +327,51 @@ def ensemble_bucket_prob(
 
 
 def fetch_weather_events(http: httpx.Client) -> list[dict]:
-    """Загружает все активные дневные температурные события Polymarket."""
-    r = http.get(
-        f"{GAMMA_BASE}/events",
-        params={"active": "true", "closed": "false", "tag_slug": "weather", "limit": 120, "order": "volume24hr", "ascending": "false"},
-    )
-    if r.status_code != 200:
-        return []
+    """Загружает все активные дневные температурные события Polymarket с постраничной пагинацией."""
+    raw_events: list[dict] = []
+    seen_ids: set[str] = set()
+    page_size = 100
+    for offset in range(0, 600, page_size):
+        try:
+            r = http.get(
+                f"{GAMMA_BASE}/events",
+                params={
+                    "active": "true",
+                    "closed": "false",
+                    "tag_slug": "weather",
+                    "limit": page_size,
+                    "offset": offset,
+                    "order": "volume24hr",
+                    "ascending": "false",
+                },
+            )
+            if r.status_code != 200:
+                break
+            batch = r.json()
+        except Exception:
+            break
+        if not batch:
+            break
+        for ev in batch:
+            eid = str(ev.get("id") or ev.get("slug") or "")
+            if eid and eid in seen_ids:
+                continue
+            if eid:
+                seen_ids.add(eid)
+            raw_events.append(ev)
+        if len(batch) < page_size:
+            break
+
     out: list[dict] = []
-    for ev in r.json():
+    for ev in raw_events:
         parsed = parse_event_city_date(ev)
         if parsed is None:
             continue
         city_disp, city_key, target_date = parsed
+        ev_icao = _extract_event_icao(ev)
+        cfg_icao = CITIES[city_key][2]
+        if ev_icao and ev_icao != cfg_icao:
+            log.warning("weather: станция в рынке %s=%s отличается от справочника %s", city_key, ev_icao, cfg_icao)
         buckets = []
         for m in ev.get("markets") or []:
             if m.get("closed") or not m.get("active"):
@@ -331,6 +406,7 @@ def fetch_weather_events(http: httpx.Client) -> list[dict]:
                 "city_key": city_key,
                 "target_date": target_date,
                 "unit": buckets[0]["unit"],
+                "station_code": ev_icao or cfg_icao,
                 "buckets": buckets,
             })
     return out
@@ -406,7 +482,7 @@ def fetch_ensembles(http: httpx.Client, city_units: list[tuple[str, str]]) -> di
                 r = http.get(ens_url, params=params, timeout=25.0)
                 if r.status_code == 429:
                     _OPEN_METEO_BACKOFF_UNTIL = time.time() + ENSEMBLE_429_BACKOFF
-                    log.warning("open-meteo 429 (дневной лимит) — пауза 30 мин, работаем на кэше")
+                    log.warning("open-meteo 429 (дневной лимит) — пауза %d мин, работаем на кэше", int(ENSEMBLE_429_BACKOFF // 60))
                     rate_limited = True
                     break
                 if r.status_code != 200:
@@ -541,7 +617,8 @@ def fetch_met_no_forecasts(http: httpx.Client, city_units: list[tuple[str, str]]
         if (ck, unit) in seen or ck not in CITIES:
             continue
         seen.add((ck, unit))
-        lat, lon, _icao, tz_h = CITIES[ck]
+        lat, lon, _icao, _tz_name = CITIES[ck]
+        tz = _city_tz(ck)
         try:
             r = http.get(
                 METNO_URL,
@@ -565,7 +642,7 @@ def fetch_met_no_forecasts(http: httpx.Client, city_units: list[tuple[str, str]]
                 dt_utc = datetime.fromisoformat(str(t_str).replace("Z", "+00:00"))
             except ValueError:
                 continue
-            day_str = (dt_utc + timedelta(hours=tz_h)).strftime("%Y-%m-%d")
+            day_str = dt_utc.astimezone(tz).strftime("%Y-%m-%d")
             data = entry.get("data") or {}
             inst = (data.get("instant") or {}).get("details") or {}
             t_val = _finite(inst.get("air_temperature"))
@@ -743,11 +820,35 @@ def _blend_backup_ensemble(preds: list[tuple[float, float]]) -> list[float]:
     return [round(nd.inv_cdf((i + 0.5) / 25.0), 3) for i in range(25)]
 
 
-def fetch_metar_today_max(http: httpx.Client, city_keys: list[str]) -> dict[str, float]:
-    """Читает фактические METAR-наблюдения за последние 24ч и отдаёт max °C по ICAO/городу."""
-    icaos = sorted({CITIES[k][2] for k in city_keys if k in CITIES})
-    if not icaos:
-        return {}
+def fetch_hko_current_temp(http: httpx.Client) -> float | None:
+    """Читает текущую температуру Hong Kong Observatory (HKO Open Data API) в °C."""
+    try:
+        r = http.get(HKO_RHRREAD_URL, headers=PROVIDER_HEADERS, timeout=12.0)
+        if r.status_code != 200:
+            return None
+        for row in (r.json().get("temperature") or {}).get("data") or []:
+            if str(row.get("place") or "").strip().lower() == "hong kong observatory":
+                val = _finite(row.get("value"))
+                if val is not None:
+                    return val
+    except Exception:
+        return None
+    return None
+
+
+def fetch_metar_today_max(
+    http: httpx.Client,
+    city_keys: list[str],
+    station_overrides: dict[str, str] | None = None,
+) -> dict[str, float]:
+    """Читает фактические METAR-наблюдения за последние 24ч (+ HKO для Гонконга) и отдаёт max °C по городу."""
+    overrides = station_overrides or {}
+    city_station: dict[str, str] = {}
+    for k in set(city_keys):
+        if k in CITIES:
+            city_station[k] = (overrides.get(k) or CITIES[k][2]).upper()
+
+    icaos = sorted({code for code in city_station.values() if code != "HKO"})
     by_icao: dict[str, list[tuple[int, float]]] = {}
     for i in range(0, len(icaos), 25):
         chunk = ",".join(icaos[i : i + 25])
@@ -766,15 +867,21 @@ def fetch_metar_today_max(http: httpx.Client, city_keys: list[str]) -> dict[str,
 
     now_utc = datetime.now(timezone.utc)
     max_c_by_city: dict[str, float] = {}
-    for ck in set(city_keys):
-        if ck not in CITIES:
+    hko_temp: float | None = None
+    if "HKO" in city_station.values():
+        hko_temp = fetch_hko_current_temp(http)
+
+    for ck, code in city_station.items():
+        if code == "HKO":
+            if hko_temp is not None:
+                max_c_by_city[ck] = hko_temp
             continue
-        _lat, _lon, icao, tz_h = CITIES[ck]
-        obs_list = by_icao.get(icao) or []
-        local_today = (now_utc + timedelta(hours=tz_h)).strftime("%Y-%m-%d")
+        tz = _city_tz(ck)
+        obs_list = by_icao.get(code) or []
+        local_today = now_utc.astimezone(tz).strftime("%Y-%m-%d")
         today_temps = [
             t for ts, t in obs_list
-            if (datetime.fromtimestamp(ts, tz=timezone.utc) + timedelta(hours=tz_h)).strftime("%Y-%m-%d") == local_today
+            if datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d") == local_today
         ]
         if today_temps:
             max_c_by_city[ck] = max(today_temps)
@@ -924,6 +1031,43 @@ class WeatherStore:
             conn.execute("insert or ignore into paper_account (id, cash, started_at) values (1, ?, ?)", (START_CASH, now))
             if conn.execute("select count(*) from equity_snapshots").fetchone()[0] == 0:
                 conn.execute("insert into equity_snapshots (observed_at, cash, equity) values (?, ?, ?)", (now, START_CASH, START_CASH))
+            # Мягкая миграция: колонка fill_reason в paper_bets (не трогает существующие закрытые сделки)
+            cols = {r["name"] for r in conn.execute("pragma table_info(paper_bets)")}
+            if "fill_reason" not in cols:
+                conn.execute("alter table paper_bets add column fill_reason text not null default ''")
+            if "fee" not in cols:
+                conn.execute("alter table paper_bets add column fee real not null default 0")
+
+    def compute_city_biases(self) -> dict[str, float]:
+        """Считает каузальную поправку смещения (факт − прогноз) по закрытым событиям каждой станции."""
+        with self._connect(readonly=True) as conn:
+            rows = conn.execute(
+                """select m.city_key, m.unit, m.bucket_label, m.title, avg(s.ens_mean) as mu
+                   from markets m
+                   join snapshots s on s.condition_id = m.condition_id
+                   where m.outcome = 'Yes' and s.ens_mean is not null
+                   group by m.condition_id"""
+            ).fetchall()
+        by_city: dict[str, tuple[str, list[float]]] = {}
+        for r in rows:
+            b = parse_temp_bucket(str(r["bucket_label"] or ""), str(r["title"] or ""))
+            if not b or b[0] is None or b[1] is None:
+                continue
+            ctr = (b[0] + b[1]) / 2.0
+            err = ctr - float(r["mu"])
+            ck = str(r["city_key"]).lower()
+            u = str(r["unit"] or b[2])
+            if ck not in by_city:
+                by_city[ck] = (u, [])
+            by_city[ck][1].append(err)
+        out: dict[str, float] = {}
+        for ck, (u, errs) in by_city.items():
+            if len(errs) < MIN_BIAS_SAMPLES:
+                continue
+            mean_err = sum(errs) / len(errs)
+            clip = BIAS_CLIP_F if u == "F" else BIAS_CLIP_C
+            out[ck] = round(max(-clip, min(clip, mean_err)), 2)
+        return out
 
     def _balances(self, conn: sqlite3.Connection) -> tuple[float, float]:
         cash = float(conn.execute("select cash from paper_account where id = 1").fetchone()["cash"])
@@ -1103,27 +1247,28 @@ class WeatherStore:
                         "update paper_bets set mark = ?, p_ens_now = ? where condition_id = ?",
                         (mk, round(p_now, 4), cid),
                     )
-                # Стоп-продажа в bid при сильном развороте ансамбля против нашей стороны
+                # Стоп-продажа в bid при сильном развороте ансамбля против нашей стороны (taker sell)
                 if (
                     bid is not None
                     and bid >= 0.05
                     and (float(bet["p_ens_entry"]) - p_now) >= STOP_PROB_DROP
                     and p_now <= bid - STOP_BID_MARGIN
                 ):
-                    proceeds = float(bet["shares"]) * float(bid)
-                    pnl = proceeds - float(bet["stake"])
+                    entry_fee = float(bet["fee"] if "fee" in bet.keys() and bet["fee"] is not None else 0.0)
+                    proceeds, sell_fee = taker_sell_net_proceeds(float(bet["shares"]), float(bid), FEE_RATE_WEATHER)
+                    pnl = proceeds - float(bet["stake"]) - entry_fee
                     conn.execute("update paper_account set cash = cash + ? where id = 1", (proceeds,))
                     conn.execute(
                         """update paper_bets
                            set status = 'closed', closed_at = ?, close_px = ?, mark = ?,
-                               close_reason = 'model_stop', pnl = ?, p_ens_now = ?
+                               close_reason = 'model_stop', pnl = ?, fee = ?, p_ens_now = ?
                            where condition_id = ?""",
-                        (now_iso, bid, bid, pnl, round(p_now, 4), cid),
+                        (now_iso, bid, bid, pnl, entry_fee + sell_fee, round(p_now, 4), cid),
                     )
                     stopped += 1
                     log.info("weather model_stop %s %s @%.3f (P_ens %.2f->%.2f, pnl %+.2f$)", bet["city"], bet["bucket_label"], bid, bet["p_ens_entry"], p_now, pnl)
 
-            # 3. Консервативное исполнение виртуальных мейкер-лимиток (ask <= L или bid < L на тике t > t0)
+            # 3. Консервативное исполнение виртуальных мейкер-лимиток (пробой цены минимум на 1¢ на тике t > t0)
             open_orders = conn.execute("select * from paper_orders where status = 'open'").fetchall()
             existing_bet_cids = {r[0] for r in conn.execute("select condition_id from paper_bets")}
             for ord_row in open_orders:
@@ -1137,9 +1282,13 @@ class WeatherStore:
                 bid = snap["yes_bid"] if side == "Yes" else snap["no_bid"]
                 ask = snap["yes_ask"] if side == "Yes" else snap["no_ask"]
                 lim = float(ord_row["limit_px"])
-                if now > float(ord_row["placed_at"]) + 1e-6 and (
-                    (ask is not None and ask <= lim + 1e-9) or (bid is not None and bid < lim - 1e-9)
-                ):
+                fill_reason = ""
+                if now > float(ord_row["placed_at"]) + 1e-6:
+                    if ask is not None and ask <= lim - MAKER_FILL_PENETRATION + 1e-9:
+                        fill_reason = "ask_through"
+                    elif bid is not None and bid <= lim - MAKER_FILL_PENETRATION + 1e-9:
+                        fill_reason = "bid_through"
+                if fill_reason:
                     cash, _eq = self._balances(conn)
                     stake = min(float(ord_row["stake"]), _cents(cash))
                     shares = stake / lim if lim > 0 else 0.0
@@ -1148,12 +1297,12 @@ class WeatherStore:
                         conn.execute(
                             """insert into paper_bets (
                                  condition_id, event_key, city, target_date, bucket_label, title,
-                                 side, trigger, entry_px, p_ens_entry, p_ens_now, stake, shares, mark, opened_at, status
-                               ) values (?, ?, ?, ?, ?, ?, ?, 'maker_8c', ?, ?, ?, ?, ?, ?, ?, 'open')""",
+                                 side, trigger, entry_px, p_ens_entry, p_ens_now, stake, shares, mark, opened_at, status, fill_reason
+                               ) values (?, ?, ?, ?, ?, ?, ?, 'maker_8c', ?, ?, ?, ?, ?, ?, ?, 'open', ?)""",
                             (
                                 cid, ord_row["event_key"], ord_row["city"], ord_row["target_date"],
                                 ord_row["bucket_label"], snap["title"], side, lim, round(p_side, 4),
-                                round(p_side, 4), stake, shares, lim, now_iso,
+                                round(p_side, 4), stake, shares, lim, now_iso, fill_reason,
                             ),
                         )
                         conn.execute("update paper_orders set status = 'filled', updated_at = ? where condition_id = ?", (now_iso, cid))
@@ -1164,19 +1313,26 @@ class WeatherStore:
                 if p_side < lim + MAKER_CANCEL_MARGIN - 1e-9:
                     conn.execute("update paper_orders set status = 'canceled', updated_at = ? where condition_id = ?", (now_iso, cid))
 
-            # 4. Новые входы (taker >= 11¢ или мейкер-лимитка с запасом 8¢)
-            # Считаем текущую экспозицию по событиям и дням
+            # 4. Новые входы (taker >= 14¢ или мейкер-лимитка с запасом 8¢)
+            # Считаем текущую экспозицию по событиям, дням и городам (защита от однотипных No подряд)
             active_event_cnt: dict[str, int] = {}
             active_day_stake: dict[str, float] = {}
+            active_city_no_cnt: dict[str, int] = {}
             total_open_stake = 0.0
-            for r in conn.execute("select event_key, target_date, stake from paper_bets where status = 'open'"):
+            for r in conn.execute("select event_key, city, side, target_date, stake from paper_bets where status = 'open'"):
                 active_event_cnt[r["event_key"]] = active_event_cnt.get(r["event_key"], 0) + 1
                 active_day_stake[r["target_date"]] = active_day_stake.get(r["target_date"], 0.0) + float(r["stake"])
+                if r["side"] == "No":
+                    ck_b = str(r["event_key"]).split(":", 1)[0]
+                    active_city_no_cnt[ck_b] = active_city_no_cnt.get(ck_b, 0) + 1
                 total_open_stake += float(r["stake"])
             open_order_cids = {r[0] for r in conn.execute("select condition_id from paper_orders where status = 'open'")}
-            for r in conn.execute("select event_key, target_date, stake from paper_orders where status = 'open'"):
+            for r in conn.execute("select event_key, city, side, target_date, stake from paper_orders where status = 'open'"):
                 active_event_cnt[r["event_key"]] = active_event_cnt.get(r["event_key"], 0) + 1
                 active_day_stake[r["target_date"]] = active_day_stake.get(r["target_date"], 0.0) + float(r["stake"])
+                if r["side"] == "No":
+                    ck_o = str(r["event_key"]).split(":", 1)[0]
+                    active_city_no_cnt[ck_o] = active_city_no_cnt.get(ck_o, 0) + 1
                 total_open_stake += float(r["stake"])
 
             # Сортируем кандидатов по максимальному перекосу
@@ -1204,11 +1360,14 @@ class WeatherStore:
                     continue
 
                 # Выбираем лучшую сторону (Yes или No) в коридоре 0.15–0.80 с защитой от station bias (>32¢)
+                ck_cur = str(snap["city_key"])
                 best = None
                 for side, p_side, bid, ask in (
                     ("Yes", snap["p_ens_yes"], snap["yes_bid"], snap["yes_ask"]),
                     ("No", 1.0 - snap["p_ens_yes"], snap["no_bid"], snap["no_ask"]),
                 ):
+                    if side == "No" and active_city_no_cnt.get(ck_cur, 0) >= MAX_OPEN_NO_PER_CITY:
+                        continue
                     if ask is None or bid is None:
                         continue
                     if not (PX_MIN <= ask <= PX_MAX):
@@ -1240,16 +1399,23 @@ class WeatherStore:
                         continue
 
                 if kind == "taker":
+                    fee = calc_taker_fee(stake, px_val, FEE_RATE_WEATHER)
+                    if stake + fee > cash + 1e-9:
+                        denom = 1.0 + FEE_RATE_WEATHER * (1.0 - px_val)
+                        stake = _cents(cash / denom) if denom > 0 else _cents(cash)
+                        if stake + 1e-9 < MIN_STAKE:
+                            continue
+                        fee = calc_taker_fee(stake, px_val, FEE_RATE_WEATHER)
                     shares = stake / px_val
-                    conn.execute("update paper_account set cash = cash - ? where id = 1", (stake,))
+                    conn.execute("update paper_account set cash = cash - ? where id = 1", (stake + fee,))
                     conn.execute(
                         """insert into paper_bets (
                              condition_id, event_key, city, target_date, bucket_label, title,
-                             side, trigger, entry_px, p_ens_entry, p_ens_now, stake, shares, mark, opened_at, status
-                           ) values (?, ?, ?, ?, ?, ?, ?, 'taker_11c', ?, ?, ?, ?, ?, ?, ?, 'open')""",
+                             side, trigger, entry_px, p_ens_entry, p_ens_now, stake, shares, fee, mark, opened_at, status
+                           ) values (?, ?, ?, ?, ?, ?, ?, 'taker_11c', ?, ?, ?, ?, ?, ?, ?, ?, 'open')""",
                         (
                             cid, ek, snap["city"], td, snap["bucket_label"], snap["title"],
-                            side, px_val, round(p_side, 4), round(p_side, 4), stake, shares, px_val, now_iso,
+                            side, px_val, round(p_side, 4), round(p_side, 4), stake, shares, fee, px_val, now_iso,
                         ),
                     )
                     existing_bet_cids.add(cid)
@@ -1271,6 +1437,8 @@ class WeatherStore:
 
                 active_event_cnt[ek] = active_event_cnt.get(ek, 0) + 1
                 active_day_stake[td] = active_day_stake.get(td, 0.0) + stake
+                if side == "No":
+                    active_city_no_cnt[ck_cur] = active_city_no_cnt.get(ck_cur, 0) + 1
                 total_open_stake += stake
 
             self._record_equity(conn)
@@ -1304,17 +1472,18 @@ class WeatherStore:
             ).fetchone()
             if bet is None:
                 return
+            bet_fee = float(bet["fee"] if "fee" in bet.keys() and bet["fee"] is not None else 0.0)
             if outcome == "void":
                 conn.execute("update paper_account set cash = cash + ? where id = 1", (float(bet["stake"]),))
                 conn.execute(
-                    "update paper_bets set status = 'void', closed_at = ?, close_reason = 'void', pnl = 0.0 where condition_id = ?",
-                    (now_iso, condition_id),
+                    "update paper_bets set status = 'void', closed_at = ?, close_reason = 'void', pnl = ? where condition_id = ?",
+                    (now_iso, -bet_fee, condition_id),
                 )
                 self._record_equity(conn)
                 return
             won = (outcome == bet["side"])
             proceeds = float(bet["shares"]) if won else 0.0
-            pnl = proceeds - float(bet["stake"])
+            pnl = proceeds - float(bet["stake"]) - bet_fee
             conn.execute("update paper_account set cash = cash + ? where id = 1", (proceeds,))
             conn.execute(
                 """update paper_bets
@@ -1443,7 +1612,9 @@ def run_once(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -
         seeded = store.seed_ensembles_from_snapshots()
         for k, v in seeded.items():
             ensembles.setdefault(k, v)
-    metar_c = fetch_metar_today_max(http, [ev["city_key"] for ev in events])
+    station_overrides = {ev["city_key"]: ev["station_code"] for ev in events if ev.get("station_code")}
+    metar_c = fetch_metar_today_max(http, [ev["city_key"] for ev in events], station_overrides=station_overrides)
+    city_biases = store.compute_city_biases()
 
     rows: list[dict] = []
     for ev in events:
@@ -1452,9 +1623,9 @@ def run_once(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -
         members = ensembles.get((ck, td))
         if not members:
             continue
-        _lat, _lon, _icao, tz_h = CITIES[ck]
-        local_now = now_utc + timedelta(hours=tz_h)
-        target_end_local = datetime.strptime(td, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(hours=23, minutes=59)
+        tz = _city_tz(ck)
+        local_now = now_utc.astimezone(tz)
+        target_end_local = datetime.strptime(td, "%Y-%m-%d").replace(hour=23, minute=59, tzinfo=tz)
         hours_left = (target_end_local - local_now).total_seconds() / 3600.0
         days_ahead = max(0.0, hours_left / 24.0)
         is_today = local_now.strftime("%Y-%m-%d") == td
@@ -1462,6 +1633,9 @@ def run_once(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -
         metar_val = None
         if is_today and ck in metar_c:
             metar_val = metar_c[ck] * 9.0 / 5.0 + 32.0 if ev["unit"] == "F" else metar_c[ck]
+
+        default_bias = DEFAULT_BIAS_F if ev["unit"] == "F" else DEFAULT_BIAS_C
+        bias_shift = city_biases.get(ck, default_bias)
 
         ens_mean = sum(members) / len(members)
         ens_std = math.sqrt(sum((x - ens_mean) ** 2 for x in members) / max(1, len(members) - 1))
@@ -1471,7 +1645,10 @@ def run_once(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -
             qn = quotes.get(b["no_token"]) or {}
             if qy.get("ask") is None and qn.get("ask") is None:
                 continue
-            p_yes = ensemble_bucket_prob(members, b["low"], b["high"], b["unit"], days_ahead, metar_val)
+            p_yes = ensemble_bucket_prob(
+                members, b["low"], b["high"], b["unit"], days_ahead, metar_val,
+                bias_shift=bias_shift, sigma_mult=SIGMA_CALIB_MULT,
+            )
             edge_yes = (p_yes - qy["ask"]) if qy.get("ask") is not None else None
             edge_no = ((1.0 - p_yes) - qn["ask"]) if qn.get("ask") is not None else None
             rows.append({
@@ -1571,26 +1748,74 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
         ):
             snaps_by_cid.setdefault(s["condition_id"], []).append(dict(s))
 
-    def sim_rule(m: dict, snaps: list[dict], mode: str, margin: float, use_stop: bool) -> float | None:
+    # Каузальная поправка смещения (только на train 2/3) для оценки калиброванного варианта
+    train_bias_errs: dict[str, tuple[str, list[float]]] = {}
+    for m in mkts:
+        if m["outcome"] != "Yes" or m["event_key"] not in train_keys:
+            continue
+        b = parse_temp_bucket(str(m["bucket_label"] or ""), str(m["title"] or ""))
+        if not b or b[0] is None or b[1] is None:
+            continue
+        snaps = snaps_by_cid.get(m["condition_id"], [])
+        mus = [float(s["ens_mean"]) for s in snaps if s.get("ens_mean") is not None]
+        if not mus:
+            continue
+        ctr = (b[0] + b[1]) / 2.0
+        ck = str(m["city_key"]).lower()
+        u = str(m["unit"] or b[2])
+        train_bias_errs.setdefault(ck, (u, []))[1].append(ctr - (sum(mus) / len(mus)))
+    train_city_bias: dict[str, float] = {}
+    for ck, (u, errs) in train_bias_errs.items():
+        if len(errs) >= MIN_BIAS_SAMPLES:
+            clip = BIAS_CLIP_F if u == "F" else BIAS_CLIP_C
+            train_city_bias[ck] = max(-clip, min(clip, sum(errs) / len(errs)))
+
+    def _recal_p_yes(m: dict, s: dict) -> float:
+        b = parse_temp_bucket(str(m["bucket_label"] or ""), str(m["title"] or ""))
+        if not b or s.get("ens_mean") is None or s.get("ens_std") is None:
+            return float(s["p_ens_yes"])
+        lo, hi, u = b
+        ck = str(m["city_key"]).lower()
+        bias = train_city_bias.get(ck, DEFAULT_BIAS_F if u == "F" else DEFAULT_BIAS_C)
+        mu = float(s["ens_mean"]) + bias
+        if s.get("metar_max") is not None:
+            mu = max(mu, float(s["metar_max"]))
+        base_sig = 1.6 if u == "F" else 0.95
+        tot_sd = math.sqrt(float(s["ens_std"]) ** 2 + base_sig * base_sig) * SIGMA_CALIB_MULT
+        if lo is None and hi is not None:
+            p = _norm_cdf((hi - mu) / tot_sd)
+        elif lo is not None and hi is None:
+            p = 1.0 - _norm_cdf((lo - mu) / tot_sd)
+        elif lo is not None and hi is not None:
+            p = _norm_cdf((hi - mu) / tot_sd) - _norm_cdf((lo - mu) / tot_sd)
+        else:
+            p = 0.0
+        return max(0.001, min(0.999, p))
+
+    def sim_rule(m: dict, snaps: list[dict], mode: str, margin: float, use_stop: bool, calibrated: bool = False) -> float | None:
         order = None
         pos = None
         for s in snaps:
             ts = float(s["ts"])
-            p_yes = float(s["p_ens_yes"])
+            p_yes = _recal_p_yes(m, s) if calibrated else float(s["p_ens_yes"])
             if pos is not None:
                 if use_stop:
                     side, entry_px, p_entry = pos
                     p_now = p_yes if side == "Yes" else (1.0 - p_yes)
                     bid = s["yes_bid"] if side == "Yes" else s["no_bid"]
                     if bid is not None and bid >= 0.05 and (p_entry - p_now) >= STOP_PROB_DROP and p_now <= bid - STOP_BID_MARGIN:
-                        return (float(bid) - entry_px) / entry_px
+                        entry_mult = 1.0 + (FEE_RATE_WEATHER * (1.0 - entry_px) if mode == "taker" else 0.0)
+                        sell_mult = 1.0 - FEE_RATE_WEATHER * (1.0 - float(bid))
+                        return (float(bid) * sell_mult) / (entry_px * entry_mult) - 1.0
                 continue
             if mode == "maker" and order is not None and ts > order[3] + 1e-6:
                 side, lim, p_entry, _placed = order
                 bid = s["yes_bid"] if side == "Yes" else s["no_bid"]
                 ask = s["yes_ask"] if side == "Yes" else s["no_ask"]
                 p_now = p_yes if side == "Yes" else (1.0 - p_yes)
-                if (ask is not None and ask <= lim + 1e-9) or (bid is not None and bid < lim - 1e-9):
+                if (ask is not None and ask <= lim - MAKER_FILL_PENETRATION + 1e-9) or (
+                    bid is not None and bid <= lim - MAKER_FILL_PENETRATION + 1e-9
+                ):
                     pos = (side, lim, p_now)
                     continue
                 if p_now < lim + MAKER_CANCEL_MARGIN - 1e-9:
@@ -1603,13 +1828,16 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                 ):
                     if ask is None or bid is None or not (PX_MIN <= ask <= PX_MAX):
                         continue
+                    ask_edge = p_s - ask
+                    if ask_edge > MAX_EDGE_SANITY:
+                        continue
                     if mode == "taker":
-                        if p_s - ask >= margin:
-                            if best is None or (p_s - ask) > best[0]:
-                                best = (p_s - ask, side, float(ask), p_s)
+                        if ask_edge >= margin:
+                            if best is None or ask_edge > best[0]:
+                                best = (ask_edge, side, float(ask), p_s)
                     else:
                         lim = _cents(min(float(bid), p_s - margin))
-                        if PX_MIN <= lim <= PX_MAX and (p_s - lim) >= margin - 1e-9:
+                        if PX_MIN <= lim <= PX_MAX and (p_s - lim) >= margin - 1e-9 and ask_edge >= 0.03:
                             if best is None or (p_s - lim) > best[0]:
                                 best = (p_s - lim, side, lim, p_s)
                 if best is not None:
@@ -1621,21 +1849,23 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             return None
         side, entry_px, _ = pos
         won = (m["outcome"] == side)
+        if mode == "taker":
+            return taker_buy_net_return(won, float(entry_px), FEE_RATE_WEATHER)
         return (1.0 / entry_px - 1.0) if won else -1.0
 
     rules = (
-        ("weather_maker (запас 6¢, консерв.)", "maker", 0.06, False),
-        ("weather_maker (запас 8¢, консерв.)", "maker", 0.08, False),
-        ("weather_maker (8¢ + стоп модели)", "maker", 0.08, True),
-        ("weather_taker (ask edge >= 10¢)", "taker", 0.10, True),
+        ("weather_maker (калибр. 8¢, пробой ≥1¢)", "maker", 0.08, False, True),
+        ("weather_maker (калибр. 8¢ + стоп модели)", "maker", 0.08, True, True),
+        ("weather_maker (сырой 8¢, пробой ≥1¢)", "maker", 0.08, False, False),
+        ("weather_taker (калибр., ask edge >= 14¢)", "taker", 0.14, True, True),
     )
 
     out_strats = []
-    for name, mode, margin, use_stop in rules:
+    for name, mode, margin, use_stop, calibrated in rules:
         tr_by: dict[str, list[float]] = {}
         te_by: dict[str, list[float]] = {}
         for m in mkts:
-            ret = sim_rule(m, snaps_by_cid.get(m["condition_id"], []), mode, margin, use_stop)
+            ret = sim_rule(m, snaps_by_cid.get(m["condition_id"], []), mode, margin, use_stop, calibrated=calibrated)
             if ret is None:
                 continue
             ek = m["event_key"]
@@ -1882,7 +2112,8 @@ def _build_dashboard_summary(target: Path, now: float) -> dict:
         for r in open_rows:
             mk = float(r["mark"]) if r["mark"] is not None else float(r["entry_px"])
             val = float(r["shares"]) * mk
-            pnl = val - float(r["stake"])
+            fee = float(r.get("fee") or 0.0)
+            pnl = val - float(r["stake"]) - fee
             r["value"] = round(val, 2)
             r["pnl"] = round(pnl, 2)
             open_val += val
@@ -1993,6 +2224,7 @@ def _build_dashboard_summary(target: Path, now: float) -> dict:
                 "stake": _cents(max(MIN_STAKE, equity * STAKE_PCT)),
                 "closedPnl": round(closed_pnl, 2),
                 "openPnl": round(open_pnl, 2),
+                "feesPaid": round(sum(float(r.get("fee") or 0.0) for r in open_rows + closed_all), 4),
                 "wins": wins,
                 "losses": losses,
                 "stops": stops,
@@ -2017,10 +2249,15 @@ def _self_check() -> None:
     assert _maker_stake(200.0, 200.0, 0.50) == 4.00
     assert _maker_stake(100.0, 2.00, 0.71) is None
 
-    p_hit = ensemble_bucket_prob([18.0] * 100, 17.5, 18.5, "C", 0.5)
+    p_hit = ensemble_bucket_prob([18.0] * 100, 17.5, 18.5, "C", 0.5, sigma_mult=1.0)
     assert 0.35 < p_hit < 0.70
+    p_hit_cal = ensemble_bucket_prob([18.0] * 100, 17.5, 18.5, "C", 0.5)
+    assert p_hit_cal < p_hit  # калиброванная sigma шире
     p_broken = ensemble_bucket_prob([16.0] * 100, None, 17.5, "C", 0.2, metar_max=20.0)
-    assert p_broken < 0.01
+    assert p_broken < 0.02
+    assert _extract_event_icao({"description": "weather.gov/api/data/metar?ids=LFPB&hours=30"}) == "LFPB"
+    assert _extract_event_icao({"resolutionSource": "https://www.weather.gov.hk/en/cis/climat.htm"}) == "HKO"
+    assert _city_tz("panama city").key == "America/Panama"
 
     folder = Path(tempfile.mkdtemp())
     store = WeatherStore(folder / "weather.sqlite")
@@ -2035,8 +2272,12 @@ def _self_check() -> None:
     }
     r1 = store.process_cycle([sample], t0)
     assert r1["placed"] == 1 and r1["filled"] == 0
-    # Консервативное исполнение на следующем тике при ask <= limit (0.54)
-    sample2 = {**sample, "yes_bid": 0.52, "yes_ask": 0.54}
+    # Касание без пробоя (ask == 0.54 == limit) НЕ исполняет лимитку
+    sample_touch = {**sample, "yes_bid": 0.535, "yes_ask": 0.54}
+    r_touch = store.process_cycle([sample_touch], t0 + 150)
+    assert r_touch["filled"] == 0
+    # Пробой на 1¢ (ask <= 0.53) исполняет лимитку и записывает fill_reason
+    sample2 = {**sample, "yes_bid": 0.52, "yes_ask": 0.53}
     r2 = store.process_cycle([sample2], t0 + 300)
     assert r2["filled"] == 1
     # Стоп по смене прогона модели: P_ens рухнул с 0.65 до 0.30, bid = 0.40 -> продажа в bid
@@ -2080,7 +2321,7 @@ def main() -> None:
         print("Weather once:", res)
         return
 
-    log.info("старт погодного сборщика Open-Meteo + METAR (paper $100, база %s)", store.path)
+    log.info("старт погодного сборщика Open-Meteo + METAR (paper $%.0f, база %s)", START_CASH, store.path)
     last_resolve = 0.0
     while True:
         t0 = time.time()

@@ -55,7 +55,7 @@
     <a class="overview-link" href="/weather">погода</a>
     <a class="overview-link" href="/barrier">барьеры</a>
   </div>
-  <div class="muted small">Изолированный A/B-тест идей из <code>p_fair_ideas.md</code> (своя БД <code>pfair.sqlite</code>, банк <strong>35 $</strong>, рынки <strong>BTC/ETH/SOL/XRP 1h</strong>; базовый <code>/momoney</code> не затронут): мгновенный страйк <code>spot_at_start</code> в :00:00, кросс-импульс BTC → альты, анти-корреляция <code>≤ 2</code> нехеджированных ног, симуляция on-chain <code>MERGE</code> (газ 0,002 $) и толстые хвосты <code>Student-t (df=5, T+30с)</code>. Живые ордера не отправляются.</div>
+  <div class="muted small">Изолированный A/B-тест идей из <code>p_fair_ideas.md</code> (своя БД <code>pfair.sqlite</code>, банк <strong>35 $</strong>, рынки <strong>BTC/ETH/SOL/XRP 1h</strong>; базовый <code>/momoney</code> не затронут): страйк только официальный Gamma <code>price_to_beat</code> (<code>spot_at_start</code> отключён), кросс-импульс BTC → альты, анти-корреляция <code>≤ 2</code> нехеджированных ног, симуляция on-chain <code>MERGE</code> (газ 0,002 $) и толстые хвосты <code>Student-t (df=5, T+30с)</code>. Живые ордера не отправляются.</div>
 </header>
 <main>
   <div class="feed-bar" id="feeds"></div>
@@ -105,6 +105,9 @@
 
   <section class="copy-stats" id="stats"></section>
   <section class="copy-stats" id="perf-stats"></section>
+  <div class="muted small" id="perf-note" style="margin:-4px 0 8px"></div>
+  <section class="copy-stats" id="quality-stats"></section>
+  <div class="small" id="quality-warn" style="margin:4px 0 10px"></div>
   <section class="ab-grid" id="ab-compare"></section>
 
   <article class="card">
@@ -431,12 +434,34 @@ async function paint() {
     ["Свободно", money(data.cash)],
     ["Резерв хеджа", money(data.hedgeReserve)],
     ["Оценка счёта", money(data.equity)],
+    ["Комиссии Polymarket", money(data.feesPaid || 0)],
     ["Нехеджир. слоты", `${data.unhedgedCount || 0} / ${data.maxUnhedged || 2}`],
     ["Открыто позиций", String((data.open || []).length)],
     ["Активных лимиток", String((data.orders || []).length)],
   ];
   document.getElementById("stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
-  if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", data.perf);
+  // Линейный прогноз (APR/месяц/год) скрыт, пока выборка мала: за 2–3 дня он даёт нереалистичные +5000% годовых.
+  const perf = data.perf || null;
+  if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", perf && perf.projectionHidden ? { ...perf, ready: false } : perf);
+  document.getElementById("perf-note").textContent = perf && perf.projectionHidden ? (perf.projectionNote || "") : "";
+
+  const q = data.quality || null;
+  const pctTxt = (v) => v == null ? "—" : `${Number(v).toFixed(1)}%`;
+  const qItems = q ? [
+    [`Окон всего / слабейший рынок (нужно ≥ ${q.minWindows})`, `${q.windows} / ${q.minFrameWindows} ${q.preliminary ? "· предв." : ""}`],
+    ["Победы / стопы", `${q.wins} / ${q.losses}`],
+    ["Win rate (95% нижн.) / безубыт.", `${pctTxt(q.winRatePct)} (${pctTxt(q.winRateLoPct)}) / ${pctTxt(q.breakEvenWrPct)}`],
+    ["Profit factor", q.profitFactor == null ? "—" : String(q.profitFactor)],
+    ["Ср. выигрыш / ср. стоп", `${money(q.avgWin)} / ${money(q.avgLoss)}`],
+    ["Макс. просадка", `${money(q.maxDd)} (${pctTxt(q.maxDdPct)})`],
+    ["Доля лучшего дня в прибыли", pctTxt(q.bestDayShare)],
+    ["Дней в плюсе", `${q.positiveDays} из ${q.days}`],
+  ] : [];
+  document.getElementById("quality-stats").innerHTML = qItems
+    .map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
+  document.getElementById("quality-warn").innerHTML = q
+    ? (q.warnings || []).map((w) => `<div style="color:#d9a441">⚠ ${w}</div>`).join("")
+    : "";
 
   const sp = data.split || {};
   const b = data.baseline;

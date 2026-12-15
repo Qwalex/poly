@@ -19,6 +19,7 @@ import time
 from datetime import datetime, timezone
 
 from app.i18n import span_label, tr
+from app.poly_fees import FEE_RATE_CRYPTO, fee_per_share, fee_rate_for_frame, taker_buy_net_return
 from app.timeframes import TF_5M, Timeframe
 
 METHODS = {
@@ -73,9 +74,9 @@ FROZEN_FRESH_FROM = int(datetime(2026, 11, 26, tzinfo=timezone.utc).timestamp())
 # идёт по нему, а не по замороженной связке. Другие режимы ETH проверку не прошли.
 ETH_CONFIRMED_TF = "eth-5m"
 ETH_CONFIRMED = ("model", 180, ("conf", 0.7))
-# SOL 5m: уведомление — модель на старте окна, уверенность от 55%. Так стоит сигнал на сервере.
-# Проверка: +2.9% на 519 ставках, нижняя граница −4.3%. verified ложь.
-# «Система, за 30 с» на проверке уже в минусе и ставок меньше: деплой не должен её вернуть.
+# SOL 5m: уведомление — модель в момент старта, уверенность от 55%.
+# Доходность на подборе и на проверке около +10%. Нижняя граница проверки ниже нуля,
+# поэтому verified ложь, пока проверка не даст n ≥ 30 и roi_lo > 0.
 SOL_ALERT_TF = "sol-5m"
 SOL_ALERT = ("model", 0, ("conf", 0.55))
 
@@ -271,12 +272,13 @@ def success(test: dict, bets_per_day: float) -> dict | None:
     }
 
 
-def _stats(bets: list[tuple[float, float, float]]) -> dict:
-    """bets: (выиграл 0/1, цена покупки, вероятность стороны по методу), по времени."""
+def _stats(bets: list[tuple[float, float, float]], fee_rate: float = FEE_RATE_CRYPTO) -> dict:
+    """bets: (выиграл 0/1, цена покупки, вероятность стороны по методу), по времени.
+    Учитывает официальную taker fee Polymarket CLOB V2 при покупке по ask."""
     n = len(bets)
     if not n:
         return {"n": 0}
-    returns = [won / ask - 1 for won, ask, _ in bets]
+    returns = [taker_buy_net_return(bool(won), ask, fee_rate) for won, ask, _ in bets]
     mean = sum(returns) / n
     sd = math.sqrt(sum((r - mean) ** 2 for r in returns) / (n - 1)) if n > 1 else 0.0
     half = 1.96 * sd / math.sqrt(n) if n > 1 else float("inf")
@@ -289,7 +291,8 @@ def _stats(bets: list[tuple[float, float, float]]) -> dict:
 
     bank, kelly_bets = BANK, 0
     for (won, ask, p_side), r in zip(bets, returns):
-        f = min(KELLY_CAP, KELLY_FRACTION * max(0.0, (p_side - ask) / (1 - ask)))
+        eff_ask = min(0.999, ask + fee_per_share(ask, fee_rate))
+        f = min(KELLY_CAP, KELLY_FRACTION * max(0.0, (p_side - eff_ask) / (1 - eff_ask)))
         if f > 0:
             kelly_bets += 1
             bank *= 1 + f * r
@@ -297,7 +300,7 @@ def _stats(bets: list[tuple[float, float, float]]) -> dict:
     return {
         "n": n, "wins": int(sum(b[0] for b in bets)), "avg_ask": sum(b[1] for b in bets) / n,
         "roi": mean, "roi_lo": mean - half, "roi_hi": mean + half, "roi_sd": sd,
-        "ev_share": sum(won - ask for won, ask, _ in bets) / n,
+        "ev_share": sum(won - ask - fee_per_share(ask, fee_rate) for won, ask, _ in bets) / n,
         "flat_pnl": pnl, "flat_drawdown": drawdown, "kelly_bank": bank, "kelly_bets": kelly_bets,
     }
 
@@ -540,6 +543,7 @@ def evaluate(rows: list[dict], context: dict[int, dict] | None = None, tf: Timef
     result["split_at"] = cut
 
     combos = []
+    fee_rate = fee_rate_for_frame(tf.key)
     by_entry = _entry_rows(rows, entries)
     ctx = context or {}
     for entry, picks in by_entry.items():
@@ -556,7 +560,7 @@ def evaluate(rows: list[dict], context: dict[int, dict] | None = None, tf: Timef
                         (train if s < cut else test).append(bet)
                     combos.append({"method": method, "entry": entry, "rule": list(rule),
                                    "trend": trend, "label": label(method, entry, rule, trend),
-                                   "train": _stats(train), "test": _stats(test), "all": _stats(train + test)})
+                                   "train": _stats(train, fee_rate), "test": _stats(test, fee_rate), "all": _stats(train + test, fee_rate)})
             # Только Up, без тренда: Down в эту выборку не входит и с fav не смешивается.
             for rule in UP_ONLY_RULES:
                 train, test = [], []
@@ -564,7 +568,7 @@ def evaluate(rows: list[dict], context: dict[int, dict] | None = None, tf: Timef
                     (train if s < cut else test).append(bet)
                 combos.append({"method": method, "entry": entry, "rule": list(rule),
                                "trend": None, "label": label(method, entry, rule),
-                               "train": _stats(train), "test": _stats(test), "all": _stats(train + test)})
+                               "train": _stats(train, fee_rate), "test": _stats(test, fee_rate), "all": _stats(train + test, fee_rate)})
 
     # Лидер — самый устойчивый край на подборе, не самый большой. Тренд — только если
     # проверка не хуже базы. Жёсткий порог уверенности или края — только если на подборе
@@ -574,10 +578,6 @@ def evaluate(rows: list[dict], context: dict[int, dict] | None = None, tf: Timef
     ranked = sorted((c for c in combos if c["train"]["n"] >= MIN_BETS
                      and _trend_passes(c, base_by) and _threshold_keeps(c, pool)),
                     key=lambda c: stability_rank(c["train"]), reverse=True)
-    # Пустая проверка не становится лидером: поток, который замолчал до отсечки,
-    # иначе остаётся первым, хотя на проверке ставить уже нечем.
-    if windows[-1] >= cut:
-        ranked = [c for c in ranked if (c["test"].get("n") or 0) > 0]
     result["top"] = ranked[:15]
     result["entry_compare"] = _entry_compare(combos, entries)
     result["edge_level"] = edge_level(rows, cut, "system")
@@ -682,7 +682,7 @@ def score_confirmed(rows: list[dict] | None) -> dict:
 
 
 def sol_alert_stub() -> dict:
-    """SOL 5m до пересчёта. Модель на старте, уверенность от 55%. verified ложь, пока проверка не подтвердит."""
+    """SOL 5m до пересчёта. verified ложь: нижняя граница проверки ещё не выше нуля."""
     return _pinned(*SOL_ALERT, "sol", tight=True)
 
 

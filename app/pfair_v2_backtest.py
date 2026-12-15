@@ -19,7 +19,9 @@ import math
 import sqlite3
 import sys
 import time
-from collections import deque
+from collections import defaultdict, deque
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -30,6 +32,7 @@ if __package__ in (None, ""):
 from app import momoney as base_mm
 from app import momoney_feeds as feeds
 from app import pfair_v2 as pv2
+from app.poly_fees import calc_taker_fee, fee_rate_for_frame, taker_sell_net_proceeds
 
 TARGETS = (
     ("1h", 3600, "polyhistory-1h.sqlite"),
@@ -248,6 +251,460 @@ def _lookup_btc_tox(timeline: list[tuple[float, str | None]], idx: int, ts: floa
     return None, idx
 
 
+@dataclass(frozen=True)
+class Params:
+    """Параметры симуляции. Значения по умолчанию = боевой p_fair+ (ptb_delay_sec=0 — совместимость со старыми прогонами)."""
+
+    use_student_t: bool = True
+    use_btc_cross_toxic: bool = True
+    hedgeable_check: bool = True          # pv2.is_entry_hedgeable для лимиток и FOK
+    latency_ms: int = 60
+    merge_gas: float = pv2.ONCHAIN_MERGE_GAS_USD
+    ptb_delay_sec: float = 0.0            # задержка появления Gamma price_to_beat после :00:00 (вживую ~180 с)
+    allow_fok: bool = True
+    fok_edge: float = base_mm.FOK_SNIPE_EDGE
+    fair_margin: float = base_mm.FAIR_MARGIN
+    pair_early: float = base_mm.PAIR_MAX
+    pair_late: float = base_mm.PAIR_MAX_LATE
+    late_sec: float = 300.0
+    stop_px: float = 0.12
+    stop_confirm_sec: float = base_mm.STOP_CONFIRM_SEC
+    entry_lo: float = base_mm.FAIR_ENTRY_LO
+    entry_hi: float = base_mm.FAIR_ENTRY_HI
+    use_poly_fees: bool = True            # официальная формула Polymarket CLOB V2 (0.01 на 1h, 0.05 на BTC 5m/15m)
+    taker_fee_bps: float = 0.0            # доп. фиксированная ставка в б.п. (если задана поверх / вместо)
+    max_unhedged: int = pv2.MAX_UNHEDGED_WINDOWS
+    sigma_realized_floor: bool = False    # H5: sigma = max(медиана IV 15 м, реализованная σ)
+
+
+@contextmanager
+def _patched_risk(params: Params):
+    """FRAME_RISK[frame] = (late, late, stop_px): шаг каскада и стоп-цена берутся из Params."""
+    saved = dict(base_mm.FRAME_RISK)
+    try:
+        for fr in pv2.TRADE_FRAMES:
+            base_mm.FRAME_RISK[fr] = (params.late_sec, params.late_sec, params.stop_px)
+        yield
+    finally:
+        base_mm.FRAME_RISK.clear()
+        base_mm.FRAME_RISK.update(saved)
+
+
+class _FrameCtx:
+    """Состояние рынка между окнами: каузальная IV, буфер спота, индекс BTC-токсичности."""
+
+    def __init__(self, frame: str, params: Params) -> None:
+        self.frame = frame
+        self.coin = pv2.coin_for_frame(frame)
+        self.min_sig = feeds.MIN_SIGMA_BY_COIN.get(self.coin, 1.0)
+        self.iv = pv2.CausalIVTrackerV2(use_student_t=params.use_student_t, df=pv2.STUDENT_T_DF, twap_pad=pv2.TWAP_PAD_SEC)
+        self.sigma_seed: deque[tuple[int, float]] = deque(maxlen=180)
+        self.btc_idx = 0
+        self.btc_cancels = 0
+
+
+class _Bank:
+    """Банк: кэш и активные окна текущего часа (для анти-корреляции и резерва хеджа)."""
+
+    def __init__(self, cash: float) -> None:
+        self.cash = cash
+        self.sims: dict[str, "WindowSim"] = {}
+        self.anti_corr_blocks: set[tuple[str, int]] = set()
+
+    def others_unhedged(self, me: "WindowSim") -> list[float]:
+        out = []
+        for sim in self.sims.values():
+            if sim is me:
+                continue
+            res = sim.unhedged_reserve()
+            if res is not None:
+                out.append(res)
+        return out
+
+    def equity_cost(self) -> float:
+        return self.cash + sum(s.open_cost() for s in self.sims.values())
+
+
+class WindowSim:
+    """Одно окно 1h: порт логики pfair_v2.apply_tick на субсекундных ws_ticks (лимитки, FOK, хедж, стоп, MERGE)."""
+
+    def __init__(self, frame, st, span_sec, outcome, ticks, meta, ctx: _FrameCtx, bank: _Bank, params: Params, btc_timeline) -> None:
+        self.frame, self.st, self.span_sec, self.outcome = frame, st, span_sec, outcome
+        self.ticks, self.ctx, self.bank, self.p, self.btc_timeline = ticks, ctx, bank, params, btc_timeline
+        ptb = meta.get("price_to_beat")
+        strike = float(ptb) if (ptb and float(ptb) > 0) else (float(meta["spot_at_start"]) if meta.get("spot_at_start") else None)
+        if not strike or strike <= 0:
+            strike = next((float(t["btc_mid"]) for t in ticks if t.get("btc_mid") and (float(t["ts"]) - st) <= 5.0), None)
+        self.strike = strike
+        self.state = base_mm._empty_state()
+        self.btc_seconds: deque[tuple[int, float]] = deque(ctx.sigma_seed, maxlen=180)
+        self.open_orders: list[dict] = []
+        self.pending_fok: list[dict] = []
+        self.next_oid = 1
+        self.stop_since: float | None = None
+        self.lat = params.latency_ms / 1000.0
+        self.fees = 0.0
+        self.stopped = False
+        self.merged = False
+        self.tail_side: str | None = None
+        self.tail_shares = 0.0
+        self._now = float(st)
+
+    @property
+    def done(self) -> bool:
+        return self.stopped or self.merged or self.strike is None
+
+    def open_cost(self) -> float:
+        return 0.0 if self.done else base_mm._invested(self.state)
+
+    def unhedged_reserve(self) -> float | None:
+        if self.done:
+            return None
+        st = self.state
+        if base_mm._invested(st) <= 1e-9 or base_mm.window_lock(st) > 1e-9:
+            return None
+        su, sd = base_mm._shares(st, "up"), base_mm._shares(st, "down")
+        diff = abs(su - sd)
+        if diff <= 1e-9:
+            return None
+        heavy = "up" if su > sd else "down"
+        avg_h = float(st["stake_by_side"].get(heavy) or 0.0) / base_mm._shares(st, heavy)
+        return base_mm.own_hedge_need(diff, avg_h)
+
+    def _buy(self, side: str, price: float, stake: float, role: str, taker: bool) -> None:
+        _buy(self.state, side, price, stake, role)
+        self.bank.cash -= stake
+        if taker:
+            fee = 0.0
+            if self.p.use_poly_fees:
+                fee += calc_taker_fee(stake, price, fee_rate_for_frame(self.frame))
+            if self.p.taker_fee_bps > 0:
+                fee += stake * self.p.taker_fee_bps / 1e4
+            if fee > 0:
+                self.bank.cash -= fee
+                self.fees += fee
+        if self.state.get("first_add_ts") is None:
+            self.state["first_add_ts"] = self._now
+
+    def _entry_ok(self, stake: float, px: float) -> bool:
+        """Фильтры первой ноги как вживую: хеджируемость, анти-корреляция, резерв кэша под хедж."""
+        shares = stake / px
+        if self.p.hedgeable_check and not pv2.is_entry_hedgeable(stake, shares, px, pair_max=self.p.pair_early):
+            return False
+        others = self.bank.others_unhedged(self)
+        if len(others) >= self.p.max_unhedged:
+            self.bank.anti_corr_blocks.add((self.frame, self.st))
+            return False
+        avail = self.bank.cash - base_mm._cents(sum(others))
+        return avail + 1e-9 >= stake + base_mm.own_hedge_need(shares, px)
+
+    def _pair_max(self, ts: float) -> float:
+        first = self.state.get("first_add_ts")
+        age = (ts - float(first)) if first is not None else 0.0
+        return self.p.pair_late if age >= self.p.late_sec - 1e-9 else self.p.pair_early
+
+    def _do_merge(self) -> None:
+        """Мгновенный MERGE: paired USDC - газ возвращается в банк; остаток тяжёлой ноги — «хвост» до резолва."""
+        st = self.state
+        su, sd = base_mm._shares(st, "up"), base_mm._shares(st, "down")
+        paired = min(su, sd)
+        self.bank.cash += max(0.0, paired - self.p.merge_gas)
+        if abs(su - sd) > 1e-9:
+            self.tail_side = "up" if su > sd else "down"
+            self.tail_shares = abs(su - sd)
+        self.merged = True
+
+    def step(self, t: dict) -> None:
+        if self.done:
+            return
+        p, ctx, st_ = self.p, self.ctx, self.state
+        ts = float(t["ts"])
+        self._now = ts
+        sec_left = (self.st + self.span_sec) - ts
+        mins_left = sec_left / 60.0
+        ub, ua = base_mm._price(t.get("up_bid")), base_mm._price(t.get("up_ask"))
+        db, da = base_mm._price(t.get("down_bid")), base_mm._price(t.get("down_ask"))
+        sp = t.get("btc_mid")
+        if None in (ub, ua, db, da) or sp is None:
+            return
+        spot = float(sp)
+        sec = int(ts)
+        if self.btc_seconds and self.btc_seconds[-1][0] == sec:
+            self.btc_seconds[-1] = (sec, spot)
+        else:
+            self.btc_seconds.append((sec, spot))
+
+        d3, raw_sig = _spot_stats(self.btc_seconds)
+        own_tox = feeds.toxic_side(d3, raw_sig, min_sigma=ctx.min_sig)
+        btc_tox = None
+        if p.use_btc_cross_toxic and self.btc_timeline and ctx.coin != "btc":
+            btc_tox, ctx.btc_idx = _lookup_btc_tox(self.btc_timeline, ctx.btc_idx, ts)
+        toxic, tox_src = pv2.cross_coin_toxic(ctx.coin, own_tox, btc_tox)
+        bq = {"up_bid": ub, "up_ask": ua, "down_bid": db, "down_ask": da}
+        by_side = {"up": (ub, ua), "down": (db, da)}
+
+        # p_fair доступен только после появления Gamma price_to_beat (вживую ~180 с), как в run_loop
+        iv_warm = ctx.iv.is_warm(ctx.coin)
+        have_ptb = (ts - self.st) >= p.ptb_delay_sec
+        up_mid = 0.5 * (ub + ua)
+        pf = None
+        if have_ptb:
+            if p.ptb_delay_sec <= 0 or iv_warm or (raw_sig is not None and abs(up_mid - 0.5) < 0.07):
+                sig = ctx.iv.sigma_for(ctx.coin, raw_sig, spot)
+                if p.sigma_realized_floor and raw_sig:
+                    sig = max(sig, float(raw_sig))
+                pf = pv2.fair_prob_up_v2(
+                    spot, self.strike, sig, sec_left,
+                    min_sigma=max(1e-6, spot * 5e-6), use_student_t=p.use_student_t,
+                )
+            ctx.iv.observe(ctx.coin, ts, spot, self.strike, up_mid, sec_left)
+        allow_fok = bool(p.allow_fok and (iv_warm or p.ptb_delay_sec <= 0))
+        pm = self._pair_max(ts)
+
+        # 0. Прилёт FOK (честная задержка latency_ms)
+        still_fok = []
+        for req in self.pending_fok:
+            if ts + 1e-9 < req["arrive_at"]:
+                still_fok.append(req)
+                continue
+            _b, a_cur = by_side[req["side"]]
+            if a_cur > req["limit_px"] + 1e-9 or req["stake"] > self.bank.cash + 1e-9:
+                continue
+            if req["role"] == "hedge":
+                plan = base_mm.hedge_plan(self.bank.cash, st_, req["side"], a_cur, pair_max=pm)
+                if plan is not None:
+                    self._buy(req["side"], a_cur, plan["stake"], "hedge", taker=True)
+            elif base_mm._invested(st_) <= 1e-9:
+                st_amt = base_mm.entry_stake(self.bank.equity_cost(), self.bank.cash, a_cur)
+                if st_amt is not None and self._entry_ok(st_amt, a_cur):
+                    self._buy(req["side"], a_cur, st_amt, "main", taker=True)
+                    for o in self.open_orders:
+                        if o["cancel_at"] is None:
+                            o["cancel_at"] = ts + self.lat
+        self.pending_fok = still_fok
+        if base_mm.window_lock(st_) > 1e-9:
+            self._do_merge()
+            return
+
+        # 1. Исполнение лимиток
+        still_orders = []
+        for o in self.open_orders:
+            if o["cancel_at"] is not None and ts >= o["cancel_at"] - 1e-9:
+                continue
+            if ts <= o["placed_at"] + 1e-9:
+                still_orders.append(o)
+                continue
+            b_s, a_s = by_side[o["side"]]
+            if base_mm.order_filled(o, b_s, a_s, ts):
+                first_entry = o["role"] == "entry" and base_mm._invested(st_) <= 1e-9
+                if o["role"] == "entry" and not first_entry:
+                    other_s = base_mm._other(o["side"])
+                    other_sh = base_mm._shares(st_, other_s)
+                    if base_mm._shares(st_, o["side"]) > 1e-9 or other_sh <= 1e-9:
+                        continue
+                    avg_o = float((st_.get("stake_by_side") or {}).get(other_s) or 0) / other_sh
+                    if avg_o + o["limit_px"] > p.pair_early + 1e-9:
+                        continue
+                stake = max(base_mm.MIN_STAKE, round(o["shares"] * o["limit_px"], 2))
+                if first_entry and not self._entry_ok(stake, o["limit_px"]):
+                    continue
+                if stake <= self.bank.cash + 1e-9:
+                    self._buy(o["side"], o["limit_px"], stake, "main" if first_entry else "hedge", taker=False)
+                    continue
+            still_orders.append(o)
+        self.open_orders = still_orders
+        if base_mm.window_lock(st_) > 1e-9:
+            self._do_merge()
+            return
+
+        self._decide(ts, mins_left, bq, pf, toxic, tox_src, allow_fok, pm)
+
+    def _decide(self, ts, mins_left, bq, pf, toxic, tox_src, allow_fok, pm) -> None:
+        p, st_ = self.p, self.state
+        visible = [o for o in self.open_orders if o["cancel_at"] is None]
+        equity = self.bank.equity_cost()
+        inv_now = base_mm._invested(st_)
+        others = self.bank.others_unhedged(self) if inv_now <= 1e-9 else []
+        cash_dec = max(0.0, self.bank.cash - base_mm._cents(sum(others))) if inv_now <= 1e-9 else self.bank.cash
+        act = base_mm.next_actions_fair(
+            mins_left, bq, cash_dec, equity, st_, visible, pf, toxic,
+            self.span_sec / 60.0, self.frame, ts,
+            fair_margin=p.fair_margin, fok_edge=p.fok_edge,
+            allow_fok=allow_fok, allow_stop=p.stop_px > 0, pair_max_override=pm,
+            entry_lo=p.entry_lo, entry_hi=p.entry_hi,
+        )
+        if tox_src == "btc_lead" and any("токсич" in r.lower() or "импульс" in r.lower() for _, r in act["cancel"]):
+            self.ctx.btc_cancels += 1
+        if inv_now <= 1e-9:
+            self._filter_first_leg(act, visible, others, cash_dec)
+        self._apply_actions(act, ts)
+
+    def _filter_first_leg(self, act: dict, visible: list[dict], others: list[float], cash_dec: float) -> None:
+        """Фильтры первой ноги как в pfair_v2.apply_tick: анти-корреляция, резерв кэша, хеджируемость."""
+        p = self.p
+        if len(others) >= p.max_unhedged:
+            if act["snipe"] is not None or any(x.get("role") == "entry" for x in act.get("places") or []):
+                self.bank.anti_corr_blocks.add((self.frame, self.st))
+            act["snipe"] = None
+            act["places"] = [x for x in (act.get("places") or []) if x.get("role") != "entry"]
+            act["place"] = act["places"][0] if act["places"] else None
+            for o in visible:
+                if o["role"] == "entry" and not any(oid == o["id"] for oid, _ in act["cancel"]):
+                    act["cancel"].append((o["id"], "анти-корреляция"))
+            return
+
+        def allowed(stake, shares, px) -> bool:
+            need = float(stake) + base_mm.own_hedge_need(float(shares), float(px))
+            hedgeable = (not p.hedgeable_check) or pv2.is_entry_hedgeable(stake, shares, px, pair_max=p.pair_early)
+            return cash_dec + 1e-9 >= need and hedgeable
+
+        if act["snipe"] is not None:
+            sn = act["snipe"]
+            if not allowed(sn["stake"], sn["shares"], sn["limit_px"]):
+                act["snipe"] = None
+        kept = [
+            x for x in (act.get("places") or [])
+            if x.get("role") != "entry" or allowed(x["stake"], x["shares"], x["limit_px"])
+        ]
+        act["places"] = kept
+        act["place"] = kept[0] if kept else None
+
+    def _apply_actions(self, act: dict, ts: float) -> None:
+        p, st_ = self.p, self.state
+        if act["stop_sell"] is not None:
+            if self.stop_since is None:
+                self.stop_since = ts
+            if (ts - self.stop_since) < p.stop_confirm_sec - 1e-9:
+                act["stop_sell"] = None
+                act["cancel"] = [(oid, r) for oid, r in act["cancel"] if r != "стоп-продажа односторонней ноги"]
+            else:
+                self.stop_since = None
+        else:
+            self.stop_since = None
+        cids = {oid for oid, _ in act["cancel"]}
+        for o in self.open_orders:
+            if o["id"] in cids and o["cancel_at"] is None:
+                o["cancel_at"] = ts + self.lat
+        if act["stop_sell"] is not None:
+            ss = act["stop_sell"]
+            sh = base_mm._shares(st_, ss["side"])
+            if sh > 1e-9:
+                if p.use_poly_fees:
+                    net_proc, _sf = taker_sell_net_proceeds(sh, float(ss["price"]), fee_rate_for_frame(self.frame))
+                else:
+                    net_proc = sh * float(ss["price"])
+                st_["_stop_proceeds"] = net_proc
+                st_["shares_by_side"][ss["side"]] = 0.0
+                self.bank.cash += net_proc
+                self.stopped = True
+                return
+        if act["merge"]:
+            self._do_merge()
+            return
+        if act["snipe"] is not None and not any(r["role"] == "entry" for r in self.pending_fok):
+            sn = act["snipe"]
+            self.pending_fok.append({"side": sn["side"], "limit_px": sn["limit_px"], "stake": sn["stake"], "role": "entry", "arrive_at": ts + self.lat})
+        if act["take"] is not None and not any(r["role"] == "hedge" for r in self.pending_fok):
+            lg = act["take"]
+            self.pending_fok.append({"side": lg["side"], "limit_px": lg["price"], "stake": lg["stake"], "role": "hedge", "arrive_at": ts + self.lat})
+        for x in act.get("places") or []:
+            self.open_orders.append({
+                "id": self.next_oid, "side": x["side"], "limit_px": x["limit_px"], "shares": x["shares"],
+                "role": x["role"], "placed_at": ts + self.lat, "cancel_at": None,
+            })
+            self.next_oid += 1
+
+    def finish(self) -> dict | None:
+        """Расчёт окна в конце часа: выплата по исходу, хвост после MERGE, результат для статистики."""
+        st = self.state
+        cost = base_mm._invested(st)
+        for t in self.ticks:  # засев σ для следующего окна
+            if t.get("btc_mid") is not None:
+                sec = int(float(t["ts"]))
+                if self.ctx.sigma_seed and self.ctx.sigma_seed[-1][0] == sec:
+                    self.ctx.sigma_seed[-1] = (sec, float(t["btc_mid"]))
+                else:
+                    self.ctx.sigma_seed.append((sec, float(t["btc_mid"])))
+        if cost <= 1e-9:
+            return None
+        s_up, s_dn = base_mm._shares(st, "up"), base_mm._shares(st, "down")
+        payout = s_up if self.outcome == "up" else s_dn
+        if self.stopped:
+            pnl = float(st.get("_stop_proceeds") or 0.0) - cost - self.fees
+            paired = False
+        elif self.merged:
+            if self.tail_side == self.outcome:
+                self.bank.cash += self.tail_shares
+            pnl = payout - self.p.merge_gas - cost - self.fees
+            paired = True
+        else:
+            self.bank.cash += payout
+            pnl = payout - cost - self.fees
+            paired = False
+        return {"cost": cost, "pnl": pnl, "roi": pnl / cost, "paired": paired, "frame": self.frame, "st": self.st}
+
+def run_sim(
+    loaded: dict[str, list[tuple[int, str, list[dict], dict]]],
+    params: Params,
+    btc_timeline: list[tuple[float, str | None]] | None,
+    shared_bank: bool,
+    span_sec: int = 3600,
+) -> dict:
+    """Прогон по часам. shared_bank=True: один банк 35 $ на все рынки (портфель); иначе банк на каждый рынок."""
+    frames = list(loaded)
+    hours = sorted({st for wins in loaded.values() for st, _o, _t, _m in wins})
+    cut_hour = hours[(2 * len(hours)) // 3] if hours else 0
+    by_frame_hour = {fr: {st: (o, t, m) for st, o, t, m in wins} for fr, wins in loaded.items()}
+    ctxs = {fr: _FrameCtx(fr, params) for fr in frames}
+    banks = {fr: _Bank(pv2.START_CASH) for fr in frames}
+    shared = _Bank(pv2.START_CASH)
+    results: list[dict] = []
+    curve: list[float] = [pv2.START_CASH * (1 if shared_bank else len(frames))]
+    with _patched_risk(params):
+        for hour in hours:
+            sims: dict[str, WindowSim] = {}
+            for fr in frames:
+                item = by_frame_hour[fr].get(hour)
+                if item is None:
+                    continue
+                bank = shared if shared_bank else banks[fr]
+                outcome, ticks, meta = item
+                sim = WindowSim(fr, hour, span_sec, outcome, ticks, meta, ctxs[fr], bank, params, btc_timeline)
+                bank.sims[fr] = sim
+                sims[fr] = sim
+            merged_ticks = sorted(
+                ((float(t["ts"]), fr, t) for fr, sim in sims.items() for t in sim.ticks),
+                key=lambda x: x[0],
+            )
+            for _ts, fr, t in merged_ticks:
+                sims[fr].step(t)
+            for fr, sim in sims.items():
+                res = sim.finish()
+                if res is not None:
+                    res["train"] = hour < cut_hour
+                    results.append(res)
+            for bank in ([shared] if shared_bank else list(banks.values())):
+                bank.sims.clear()
+            curve.append(shared.cash if shared_bank else sum(b.cash for b in banks.values()))
+    peak, max_dd = curve[0], 0.0
+    for v in curve:
+        peak = max(peak, v)
+        max_dd = max(max_dd, peak - v)
+    return {
+        "results": results,
+        "final_equity": curve[-1],
+        "max_dd": max_dd,
+        "btc_cancels": sum(c.btc_cancels for c in ctxs.values()),
+        "anti_corr_blocks": len(shared.anti_corr_blocks) if shared_bank else sum(len(b.anti_corr_blocks) for b in banks.values()),
+    }
+
+
+def _profit_factor(results: list[dict]) -> float | None:
+    gw = sum(r["pnl"] for r in results if r["pnl"] > 0)
+    gl = -sum(r["pnl"] for r in results if r["pnl"] < 0)
+    return gw / gl if gl > 1e-9 else None
+
+
 def evaluate_frame_v2(
     ws_windows: list[tuple[int, str, list[dict], dict]],
     span_sec: int,
@@ -257,191 +714,41 @@ def evaluate_frame_v2(
     btc_timeline: list[tuple[float, str | None]] | None = None,
     latency_ms: int = 60,
     merge_gas: float = pv2.ONCHAIN_MERGE_GAS_USD,
+    params: Params | None = None,
 ) -> dict:
-    """2/3 подбор / 1/3 проверка для одного 1h-рынка с честной задержкой 60 мс."""
-    coin = pv2.coin_for_frame(frame)
-    min_sig = feeds.MIN_SIGMA_BY_COIN.get(coin, 1.0)
-    total = len(ws_windows)
-    cut = (2 * total) // 3
-    sigma_seed: deque[tuple[int, float]] = deque(maxlen=180)
-    iv = pv2.CausalIVTrackerV2(use_student_t=use_student_t, df=pv2.STUDENT_T_DF, twap_pad=pv2.TWAP_PAD_SEC)
-    tr_res, te_res = [], []
-    btc_idx = 0
-    btc_cancels = 0
-    lat = latency_ms / 1000.0
-
-    for idx, (st, out, ticks, meta) in enumerate(ws_windows):
-        ptb = meta.get("price_to_beat")
-        strike = float(ptb) if (ptb and float(ptb) > 0) else (float(meta["spot_at_start"]) if meta.get("spot_at_start") else None)
-        if not strike or strike <= 0:
-            strike = next((float(t["btc_mid"]) for t in ticks if t.get("btc_mid") and (float(t["ts"]) - st) <= 5.0), None)
-        if not strike or strike <= 0:
-            continue
-
-        state = base_mm._empty_state()
-        cash = pv2.START_CASH
-        btc_seconds = deque(sigma_seed, maxlen=180)
-        open_orders: list[dict] = []
-        pending_fok: list[dict] = []
-        next_oid = 1
-        stop_since = None
-
-        for t in ticks:
-            ts = float(t["ts"])
-            sec_left = (st + span_sec) - ts
-            mins_left = sec_left / 60.0
-            ub, ua = base_mm._price(t.get("up_bid")), base_mm._price(t.get("up_ask"))
-            db, da = base_mm._price(t.get("down_bid")), base_mm._price(t.get("down_ask"))
-            sp = t.get("btc_mid")
-            if None in (ub, ua, db, da) or sp is None:
-                continue
-            spot = float(sp)
-            sec = int(ts)
-            if btc_seconds and btc_seconds[-1][0] == sec:
-                btc_seconds[-1] = (sec, spot)
-            else:
-                btc_seconds.append((sec, spot))
-
-            d3, raw_sig = _spot_stats(btc_seconds)
-            own_tox = feeds.toxic_side(d3, raw_sig, min_sigma=min_sig)
-            btc_tox = None
-            if use_btc_cross_toxic and btc_timeline and coin != "btc":
-                btc_tox, btc_idx = _lookup_btc_tox(btc_timeline, btc_idx, ts)
-            toxic, tox_src = pv2.cross_coin_toxic(coin, own_tox, btc_tox)
-            bq = {"up_bid": ub, "up_ask": ua, "down_bid": db, "down_ask": da}
-            by_side = {"up": (ub, ua), "down": (db, da)}
-
-            sig = iv.sigma_for(coin, raw_sig, spot)
-            pf = pv2.fair_prob_up_v2(
-                spot, strike, sig, sec_left,
-                min_sigma=max(1e-6, spot * 5e-6),
-                use_student_t=use_student_t,
-            )
-            iv.observe(coin, ts, spot, strike, 0.5 * (ub + ua), sec_left)
-
-            # 0. FOK arrival
-            still_fok = []
-            for req in pending_fok:
-                if ts + 1e-9 < req["arrive_at"]:
-                    still_fok.append(req)
-                    continue
-                _b, a_cur = by_side[req["side"]]
-                if a_cur <= req["limit_px"] + 1e-9 and req["stake"] <= cash + 1e-9:
-                    if req["role"] == "hedge":
-                        plan = base_mm.hedge_plan(cash, state, req["side"], a_cur, pair_max=base_mm.PAIR_MAX_LATE)
-                        if plan is not None:
-                            _buy(state, req["side"], a_cur, plan["stake"], "hedge")
-                            cash -= plan["stake"]
-                    elif base_mm._invested(state) <= 1e-9 and not state.get("stopped"):
-                        st_amt = base_mm.entry_stake(cash + base_mm._invested(state), cash, a_cur)
-                        if st_amt is not None:
-                            _buy(state, req["side"], a_cur, st_amt, "main")
-                            if state.get("first_add_ts") is None:
-                                state["first_add_ts"] = ts
-                            cash -= st_amt
-                            for o in open_orders:
-                                if o["cancel_at"] is None:
-                                    o["cancel_at"] = ts + lat
-            pending_fok = still_fok
-            if base_mm.window_lock(state) > 1e-9:
-                break
-
-            # 1. Limit fills
-            still_orders = []
-            for o in open_orders:
-                if o["cancel_at"] is not None and ts >= o["cancel_at"] - 1e-9:
-                    continue
-                if ts <= o["placed_at"] + 1e-9:
-                    still_orders.append(o)
-                    continue
-                b_s, a_s = by_side[o["side"]]
-                if base_mm.order_filled(o, b_s, a_s, ts):
-                    if o["role"] == "entry" and base_mm._invested(state) > 1e-9:
-                        other_s = base_mm._other(o["side"])
-                        other_sh = base_mm._shares(state, other_s)
-                        if base_mm._shares(state, o["side"]) > 1e-9 or other_sh <= 1e-9:
-                            continue
-                        avg_o = float((state.get("stake_by_side") or {}).get(other_s) or 0) / other_sh
-                        if avg_o + o["limit_px"] > base_mm.PAIR_MAX + 1e-9:
-                            continue
-                    stake = max(base_mm.MIN_STAKE, round(o["shares"] * o["limit_px"], 2))
-                    if stake <= cash + 1e-9:
-                        role_pos = "main" if (o["role"] == "entry" and base_mm._invested(state) <= 1e-9) else "hedge"
-                        _buy(state, o["side"], o["limit_px"], stake, role_pos)
-                        if state.get("first_add_ts") is None:
-                            state["first_add_ts"] = ts
-                        cash -= stake
-                        continue
-                still_orders.append(o)
-            open_orders = still_orders
-            if base_mm.window_lock(state) > 1e-9:
-                break
-
-            # 2. Decisions
-            visible = [o for o in open_orders if o["cancel_at"] is None]
-            equity = cash + base_mm._shares(state, "up") * (0.5 * (ub + ua)) + base_mm._shares(state, "down") * (0.5 * (db + da))
-            act = base_mm.next_actions_fair(
-                mins_left, bq, cash, equity, state, visible, pf, toxic,
-                span_sec / 60.0, frame, ts, allow_fok=True, allow_stop=True,
-            )
-            if tox_src == "btc_lead" and any("токсич" in r.lower() or "импульс" in r.lower() for _, r in act["cancel"]):
-                btc_cancels += 1
-            if act["stop_sell"] is not None:
-                if stop_since is None:
-                    stop_since = ts
-                if (ts - stop_since) < base_mm.STOP_CONFIRM_SEC - 1e-9:
-                    act["stop_sell"] = None
-                    act["cancel"] = [(oid, r) for oid, r in act["cancel"] if r != "стоп-продажа односторонней ноги"]
-                else:
-                    stop_since = None
-            else:
-                stop_since = None
-            cids = {oid for oid, _ in act["cancel"]}
-            if cids:
-                for o in open_orders:
-                    if o["id"] in cids and o["cancel_at"] is None:
-                        o["cancel_at"] = ts + lat
-            if act["stop_sell"] is not None:
-                ss = act["stop_sell"]
-                sh = base_mm._shares(state, ss["side"])
-                if sh > 1e-9:
-                    state["_stop_proceeds"] = sh * ss["price"]
-                    state["shares_by_side"][ss["side"]] = 0.0
-                    state["stopped"] = True
-                    break
-            if act["merge"]:
-                break
-            if act["snipe"] is not None and not any(r["role"] == "entry" for r in pending_fok):
-                sn = act["snipe"]
-                if (not use_btc_cross_toxic) or pv2.is_entry_hedgeable(sn["stake"], sn["shares"], sn["limit_px"]):
-                    pending_fok.append({"side": sn["side"], "limit_px": sn["limit_px"], "stake": sn["stake"], "role": "entry", "arrive_at": ts + lat})
-            if act["take"] is not None and not any(r["role"] == "hedge" for r in pending_fok):
-                lg = act["take"]
-                pending_fok.append({"side": lg["side"], "limit_px": lg["price"], "stake": lg["stake"], "role": "hedge", "arrive_at": ts + lat})
-            for p in act.get("places") or []:
-                if p["role"] == "entry" and use_btc_cross_toxic and not pv2.is_entry_hedgeable(p["stake"], p["shares"], p["limit_px"]):
-                    continue
-                open_orders.append({"id": next_oid, "side": p["side"], "limit_px": p["limit_px"], "shares": p["shares"], "role": p["role"], "placed_at": ts + lat, "cancel_at": None})
-                next_oid += 1
-
-        res = _window_result(state, out)
-        if res is not None:
-            if res["paired"] and merge_gas > 0:
-                res["pnl"] -= merge_gas
-                res["roi"] = res["pnl"] / res["cost"]
-            (tr_res if idx < cut else te_res).append(res)
-        for t in ticks:
-            if t.get("btc_mid") is not None:
-                sec = int(float(t["ts"]))
-                if sigma_seed and sigma_seed[-1][0] == sec:
-                    sigma_seed[-1] = (sec, float(t["btc_mid"]))
-                else:
-                    sigma_seed.append((sec, float(t["btc_mid"])))
-
+    """2/3 подбор / 1/3 проверка для одного 1h-рынка (отдельный банк 35 $), обратно совместимый интерфейс."""
+    prm = params or Params(
+        use_student_t=use_student_t, use_btc_cross_toxic=use_btc_cross_toxic,
+        latency_ms=latency_ms, merge_gas=merge_gas, hedgeable_check=use_btc_cross_toxic,
+    )
+    out = run_sim({frame: ws_windows}, prm, btc_timeline, shared_bank=False, span_sec=span_sec)
     return {
-        "train": _aggregate(tr_res),
-        "test": _aggregate(te_res),
-        "btc_cancels": btc_cancels,
+        "train": _aggregate([r for r in out["results"] if r["train"]]),
+        "test": _aggregate([r for r in out["results"] if not r["train"]]),
+        "btc_cancels": out["btc_cancels"],
+    }
+
+
+def evaluate_portfolio(
+    loaded: dict[str, list[tuple[int, str, list[dict], dict]]],
+    params: Params,
+    btc_timeline: list[tuple[float, str | None]] | None,
+    span_sec: int = 3600,
+) -> dict:
+    """Портфель 4×1h на общем банке 35 $ (резерв хеджа + MAX_UNHEDGED_WINDOWS) с PnL, PF и MaxDD."""
+    out = run_sim(loaded, params, btc_timeline, shared_bank=True, span_sec=span_sec)
+    res = out["results"]
+    return {
+        "train": _aggregate([r for r in res if r["train"]]),
+        "test": _aggregate([r for r in res if not r["train"]]),
+        "pf_test": _profit_factor([r for r in res if not r["train"]]),
+        "pf_all": _profit_factor(res),
+        "final_equity": out["final_equity"],
+        "max_dd": out["max_dd"],
+        "anti_corr_blocks": out["anti_corr_blocks"],
+        "per_frame_test": {
+            fr: _aggregate([r for r in res if not r["train"] and r["frame"] == fr]) for fr in loaded
+        },
     }
 
 
@@ -461,14 +768,70 @@ def _self_check() -> None:
     res = evaluate_frame_v2(wins, 3600, "1h", use_student_t=True, use_btc_cross_toxic=False)
     assert res["train"]["paired"] >= 1 and res["test"]["paired"] >= 1
     assert res["train"]["pnl"] > 0 and res["test"]["pnl"] > 0
+    # Портфельный режим на синтетике: общий банк, два «рынка» одновременно, без падений и с положительным PnL
+    port = evaluate_portfolio({"1h": wins, "eth-1h": wins}, Params(use_btc_cross_toxic=False), None)
+    assert port["test"]["n"] >= 1 and port["final_equity"] > pv2.START_CASH
     print("pfair_v2_backtest ok")
 
 
-def main() -> None:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Read-only 2/3 -> 1/3 backtester for p_fair+ vs base fair_maker")
     parser.add_argument("--data-dir", type=Path, default=None)
     parser.add_argument("--self-check", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--portfolio", action="store_true", help="общий банк 35 $ на 4×1h (резерв хеджа + анти-корреляция)")
+    parser.add_argument("--grid", action="store_true", help="сетка гипотез H1–H5 в портфельном режиме")
+    parser.add_argument("--ptb-delay-sec", type=float, default=180.0, help="задержка Gamma price_to_beat (по умолчанию 180 с)")
+    parser.add_argument("--latency-ms", type=int, default=60)
+    parser.add_argument("--taker-fee-bps", type=float, default=0.0)
+    parser.add_argument("--no-fees", action="store_true", help="отключить учёт комиссий Polymarket CLOB V2")
+    parser.add_argument("--no-fok", action="store_true")
+    parser.add_argument("--fok-edge", type=float, default=Params.fok_edge)
+    parser.add_argument("--fair-margin", type=float, default=Params.fair_margin)
+    parser.add_argument("--pair-early", type=float, default=Params.pair_early)
+    parser.add_argument("--pair-late", type=float, default=Params.pair_late)
+    parser.add_argument("--late-sec", type=float, default=Params.late_sec)
+    parser.add_argument("--stop-px", type=float, default=Params.stop_px)
+    parser.add_argument("--max-unhedged", type=int, default=Params.max_unhedged)
+    parser.add_argument("--sigma-realized-floor", action="store_true")
+    return parser
+
+
+def _params_from_args(args) -> Params:
+    return Params(
+        latency_ms=args.latency_ms, ptb_delay_sec=args.ptb_delay_sec,
+        use_poly_fees=not args.no_fees, taker_fee_bps=args.taker_fee_bps,
+        allow_fok=not args.no_fok, fok_edge=args.fok_edge, fair_margin=args.fair_margin,
+        pair_early=args.pair_early, pair_late=args.pair_late, late_sec=args.late_sec, stop_px=args.stop_px,
+        max_unhedged=args.max_unhedged, sigma_realized_floor=args.sigma_realized_floor,
+    )
+
+
+GRID = (
+    ("current", {}),
+    ("H1a no_fok", {"allow_fok": False}),
+    ("H1b fok_edge=0.05", {"fok_edge": 0.05}),
+    ("H2 late=60s", {"late_sec": 60.0}),
+    ("H2 late=120s", {"late_sec": 120.0}),
+    ("H4 margin=0.04", {"fair_margin": 0.04}),
+    ("H5 sigma_floor", {"sigma_realized_floor": True}),
+    ("H1a+H2 no_fok,late=60s", {"allow_fok": False, "late_sec": 60.0}),
+    ("H1a+H4 no_fok,margin=0.04", {"allow_fok": False, "fair_margin": 0.04}),
+)
+
+
+def _print_portfolio(name: str, r: dict) -> None:
+    tr, te = r["train"], r["test"]
+    pf = r["pf_test"]
+    per = " ".join(f"{fr}:{a['pnl']:+.2f}(n={a['n']},lo{(a['roi_lo'] or 0) * 100:+.0f}%)" for fr, a in r["per_frame_test"].items())
+    print(
+        f"  {name:26s} | TR n={tr['n']:3d} {tr['pnl']:+7.2f}$ | TE n={te['n']:3d} {te['pnl']:+7.2f}$ "
+        f"PF={'-' if pf is None else f'{pf:.2f}'} | eq={r['final_equity']:.2f} maxDD={r['max_dd']:.2f}$ "
+        f"antiCorr={r['anti_corr_blocks']} | {per}"
+    )
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
     if args.self_check:
         _self_check()
         return
@@ -479,6 +842,21 @@ def main() -> None:
     for fr, span_sec, rel in TARGETS:
         loaded[fr] = (span_sec, load_ws_windows_ro(db_mo, data_dir / rel, fr, span_sec))
     btc_tl = build_btc_toxic_timeline(loaded["1h"][1])
+
+    if args.portfolio or args.grid:
+        wins = {fr: loaded[fr][1] for fr, _s, _r in TARGETS}
+        base = _params_from_args(args)
+        print(
+            f"=== Портфель 4×1h, общий банк {pv2.START_CASH:.0f} $, окон: "
+            + ", ".join(f"{fr}={len(w)}" for fr, w in wins.items())
+            + f", ptb_delay={base.ptb_delay_sec:.0f}с, lat={base.latency_ms}мс, taker_fee={base.taker_fee_bps:.0f}bps ==="
+        )
+        if args.grid:
+            for name, over in GRID:
+                _print_portfolio(name, evaluate_portfolio(wins, replace(base, **over), btc_tl))
+        else:
+            _print_portfolio("custom", evaluate_portfolio(wins, base, btc_tl))
+        return
     print(f"=== Бэктест p_fair+ (2/3 подбор / 1/3 проверка, 60 мс, банк {pv2.START_CASH:.0f} $, BTC tox transitions: {len(btc_tl)}) ===")
 
     totals = {k: [0.0, 0.0, 0, 0, 0, 0] for k in ("base", "pfair_norm", "pfair_t5")}

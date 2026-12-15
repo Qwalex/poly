@@ -33,6 +33,7 @@ if __package__ in (None, ""):
 from app import momoney as base_mm
 from app import momoney_feeds as feeds
 from app.perf_metrics import compute_perf
+from app.poly_fees import calc_taker_fee, fee_rate_for_frame, taker_sell_net_proceeds
 
 log = logging.getLogger("pfair_v2")
 
@@ -65,6 +66,8 @@ ONCHAIN_MERGE_GAS_USD = 0.002      # Идея 1.4: консервативный 
 USE_STUDENT_T = True               # Идея 2.1: толстые хвосты Student-t (df=5) + T_eff = T + 30 с
 STUDENT_T_DF = 5.0
 TWAP_PAD_SEC = 30.0
+
+PFAIR_PING_GUARD_ENABLED = os.environ.get("PFAIR_PING_GUARD", "1").strip() == "1"  # порог: MOMONEY_MAX_CLOB_PING_MS (250)
 
 EQUITY_INTERVAL = 30.0
 REST_FALLBACK_INTERVAL = 4.0
@@ -296,6 +299,85 @@ def is_entry_hedgeable(
 
 # ---------- Изолированная бумажная книга PFairV2Book (pfair.sqlite) ----------
 
+QUALITY_MIN_WINDOWS = 90    # на КАЖДЫЙ рынок: 1/3 проверки = n ≥ 30 (rules.md)
+PROJECTION_MIN_DAYS = 7.0   # линейный прогноз день/месяц/год и APR показываем только после недели торговли
+
+
+def _wilson_lower(wins: int, n: int, z: float = 1.96) -> float | None:
+    if n <= 0:
+        return None
+    p = wins / n
+    denom = 1.0 + z * z / n
+    centre = p + z * z / (2.0 * n)
+    margin = z * math.sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n))
+    return (centre - margin) / denom
+
+
+def compute_quality(history: list, eq_rows: list, start_cash: float) -> dict:
+    """Честные метрики качества: PF, break-even WR, нижняя граница WR (Вильсон), MaxDD, концентрация прибыли."""
+    pnls = [float(r["pnl"] or 0.0) for r in history]
+    n = len(pnls)
+    per_frame: dict[str, int] = {fr: 0 for fr, _ in MARKETS}
+    for r in history:
+        per_frame[r["frame"] or "1h"] = per_frame.get(r["frame"] or "1h", 0) + 1
+    min_frame = min(per_frame.values()) if per_frame else 0
+    wins = [x for x in pnls if x > 1e-9]
+    losses = [x for x in pnls if x < -1e-9]
+    gw, gl = sum(wins), -sum(losses)
+    avg_w = gw / len(wins) if wins else 0.0
+    avg_l = gl / len(losses) if losses else 0.0
+    be_wr = avg_l / (avg_w + avg_l) if (avg_w + avg_l) > 1e-9 else None
+    wr = len(wins) / n if n else None
+    wr_lo = _wilson_lower(len(wins), n)
+
+    peak, max_dd, max_dd_pct = None, 0.0, 0.0
+    for r in eq_rows:
+        v = float(r["equity"])
+        peak = v if peak is None else max(peak, v)
+        if peak - v > max_dd:
+            max_dd, max_dd_pct = peak - v, ((peak - v) / peak * 100.0 if peak > 0 else 0.0)
+
+    by_day: dict[str, float] = {}
+    for r in history:
+        day = str(r["closed_at"] or "")[:10]
+        by_day[day] = by_day.get(day, 0.0) + float(r["pnl"] or 0.0)
+    total = sum(pnls)
+    best_day = max(by_day.values()) if by_day else 0.0
+    best_share = (best_day / total * 100.0) if total > 1e-9 and by_day else None
+    days_pos = sum(1 for v in by_day.values() if v > 0)
+
+    warnings: list[str] = []
+    if min_frame < QUALITY_MIN_WINDOWS:
+        weakest = min(per_frame, key=per_frame.get)
+        warnings.append(
+            f"Выборка предварительная: у самого слабого рынка ({weakest}) {min_frame} окон из {QUALITY_MIN_WINDOWS} нужных "
+            f"(n ≥ 30 на проверке 1/3 по каждому рынку)."
+        )
+    if wr is not None and be_wr is not None and wr_lo is not None and wr_lo < be_wr:
+        warnings.append(
+            f"Нижняя граница WR ({wr_lo * 100:.1f}%) ниже точки безубыточности ({be_wr * 100:.1f}%): плюс может быть случайным."
+        )
+    if best_share is not None and best_share > 50.0:
+        warnings.append(f"{best_share:.0f}% всей прибыли дал один лучший день.")
+    warnings.append("Бумага: комиссия taker учтена (maker = 0), fills по ws_ticks; проскальзывание и задержки реального исполнения не учтены.")
+
+    return {
+        "windows": n, "wins": len(wins), "losses": len(losses),
+        "winRatePct": None if wr is None else round(wr * 100.0, 1),
+        "winRateLoPct": None if wr_lo is None else round(wr_lo * 100.0, 1),
+        "breakEvenWrPct": None if be_wr is None else round(be_wr * 100.0, 1),
+        "profitFactor": None if gl <= 1e-9 else round(gw / gl, 2),
+        "avgWin": round(avg_w, 3), "avgLoss": round(-avg_l, 3),
+        "maxDd": round(max_dd, 2), "maxDdPct": round(max_dd_pct, 1),
+        "bestDayShare": None if best_share is None else round(best_share, 1),
+        "positiveDays": days_pos, "days": len(by_day),
+        "minWindows": QUALITY_MIN_WINDOWS,
+        "minFrameWindows": min_frame, "perFrame": per_frame,
+        "preliminary": min_frame < QUALITY_MIN_WINDOWS,
+        "warnings": warnings,
+    }
+
+
 class PFairV2Book:
     """Полностью изолированная бумажная книга для p_fair+ (собственная SQLite БД data/pfair.sqlite)."""
 
@@ -340,6 +422,7 @@ class PFairV2Book:
                   price real not null,
                   shares real not null,
                   stake real not null,
+                  fee real not null default 0,
                   mark real,
                   opened_at text not null,
                   status text not null,
@@ -387,6 +470,9 @@ class PFairV2Book:
                 create index if not exists idx_pf2_idea on idea_events (idea, ts);
                 """
             )
+            pos_cols = {r[1] for r in conn.execute("pragma table_info(positions)")}
+            if "fee" not in pos_cols:
+                conn.execute("alter table positions add column fee real not null default 0")
             conn.execute(
                 "insert or ignore into account (id, cash, started_at) values (1, ?, ?)",
                 (START_CASH, _now()),
@@ -418,7 +504,7 @@ class PFairV2Book:
     ) -> list[dict]:
         """Возвращает список всех открытых неперекрытых первых ног (с оценкой резерва под хедж)."""
         rows = conn.execute(
-            "select frame, start_ts, side, shares, stake from positions where status = 'open'"
+            "select frame, start_ts, side, shares, stake from positions where status = 'open' and role != 'tail'"
         ).fetchall()
         by_win: dict[tuple[str, int], dict[str, dict[str, float]]] = {}
         for row in rows:
@@ -479,7 +565,7 @@ class PFairV2Book:
             elif entry["kind"] == "stopped":
                 state["stopped"] = True
         rows = conn.execute(
-            "select side, role, price, shares, stake, opened_at from positions where start_ts = ? and frame = ? and status = 'open'",
+            "select side, role, price, shares, stake, opened_at from positions where start_ts = ? and frame = ? and status = 'open' and role != 'tail'",
             (int(start_ts), frame),
         ).fetchall()
         for row in rows:
@@ -523,9 +609,11 @@ class PFairV2Book:
         price: float,
         stake: float,
         role: str,
+        taker: bool = False,
     ) -> bool:
         cash = float(conn.execute("select cash from account where id = 1").fetchone()["cash"])
-        if cash + 1e-9 < stake:
+        fee = calc_taker_fee(stake, price, fee_rate_for_frame(frame)) if taker else 0.0
+        if cash + 1e-9 < stake + fee:
             return False
         token_id = tokens[side]
         shares = stake / price
@@ -535,24 +623,25 @@ class PFairV2Book:
         if existing is not None:
             new_stake = float(existing["stake"]) + stake
             new_shares = float(existing["shares"]) + shares
+            new_fee = float(existing["fee"] if "fee" in existing.keys() and existing["fee"] is not None else 0.0) + fee
             new_price = new_stake / new_shares
             conn.execute(
-                "update positions set price = ?, shares = ?, stake = ?, mark = ? where token_id = ?",
-                (new_price, new_shares, new_stake, price, token_id),
+                "update positions set price = ?, shares = ?, stake = ?, fee = ?, mark = ? where token_id = ?",
+                (new_price, new_shares, new_stake, new_fee, price, token_id),
             )
         else:
             conn.execute(
                 """insert or replace into positions (
                      token_id, start_ts, frame, condition_id, slug, side, role,
-                     price, shares, stake, mark, opened_at, status,
+                     price, shares, stake, fee, mark, opened_at, status,
                      closed_at, close_price, pnl, close_reason
-                   ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', null, null, null, null)""",
+                   ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', null, null, null, null)""",
                 (
                     token_id, int(start_ts), frame, condition_id, slug, side, role,
-                    price, shares, stake, price, _now(),
+                    price, shares, stake, fee, price, _now(),
                 ),
             )
-        conn.execute("update account set cash = cash - ? where id = 1", (stake,))
+        conn.execute("update account set cash = cash - ? where id = 1", (stake + fee,))
         conn.execute(
             """insert into entries (start_ts, frame, kind, reason, created_at)
                values (?, ?, 'add', ?, ?)
@@ -568,14 +657,15 @@ class PFairV2Book:
         ).fetchone()
         if row is None:
             return None
-        proceeds = float(row["shares"]) * float(bid_px)
-        pnl = proceeds - float(row["stake"])
+        entry_fee = float(row["fee"] if "fee" in row.keys() and row["fee"] is not None else 0.0)
+        proceeds, sell_fee = taker_sell_net_proceeds(float(row["shares"]), float(bid_px), fee_rate_for_frame(frame))
+        pnl = proceeds - float(row["stake"]) - entry_fee
         conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
         conn.execute(
             """update positions
-               set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?
+               set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, fee = ?, close_reason = ?, mark = ?
                where token_id = ?""",
-            (_now(), bid_px, pnl, f"стоп-продажа односторонней ноги @{bid_px:.2f}", bid_px, row["token_id"]),
+            (_now(), bid_px, pnl, entry_fee + sell_fee, f"стоп-продажа односторонней ноги @{bid_px:.2f}", bid_px, row["token_id"]),
         )
         conn.execute(
             """update paper_orders
@@ -626,15 +716,51 @@ class PFairV2Book:
             )
             return lock_pnl
 
-        # Мгновенный on-chain MERGE: сжигаем paired Up + paired Down -> paired USDC - gas
+        # Мгновенный on-chain MERGE: сжигаем paired Up + paired Down -> paired USDC - gas.
+        # Лишние шары более тяжёлой ноги (su != sd) НЕ сжигаем: оставляем открытым «хвостом» до резолва.
         proceeds = max(0.0, paired - ONCHAIN_MERGE_GAS_USD)
-        net_pnl = proceeds - inv
-        half_pnl = net_pnl / 2.0
         stamp = _now()
+        heavy = ru if su > sd + 1e-6 else (rd if sd > su + 1e-6 else None)
+        tail_shares = abs(su - sd) if heavy is not None else 0.0
+        tail_stake = 0.0
+        tail_fee = 0.0
+        ru_fee = float(ru["fee"] if "fee" in ru.keys() and ru["fee"] is not None else 0.0)
+        rd_fee = float(rd["fee"] if "fee" in rd.keys() and rd["fee"] is not None else 0.0)
+        if heavy is not None and tail_shares > 1e-4:
+            tail_frac = tail_shares / float(heavy["shares"])
+            tail_stake = float(heavy["stake"]) * tail_frac
+            heavy_fee = ru_fee if heavy["token_id"] == ru["token_id"] else rd_fee
+            tail_fee = heavy_fee * tail_frac
+        merged_fees = (ru_fee + rd_fee) - tail_fee
+        net_pnl = proceeds - (inv - tail_stake) - merged_fees
+        half_pnl = net_pnl / 2.0
         conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
         for r in (ru, rd):
-            leg_proc = float(r["stake"]) + half_pnl
-            cpx = leg_proc / max(float(r["shares"]), 1e-9)
+            is_tail_leg = heavy is not None and r["token_id"] == heavy["token_id"] and tail_shares > 1e-4
+            merged_shares = paired if is_tail_leg else float(r["shares"])
+            merged_stake = float(r["stake"]) - (tail_stake if is_tail_leg else 0.0)
+            cpx = (merged_stake + half_pnl) / max(merged_shares, 1e-9)
+            if is_tail_leg:
+                r_fee = ru_fee if r["token_id"] == ru["token_id"] else rd_fee
+                # Закрытая часть ноги пишется отдельной строкой, хвост остаётся открытым в исходной позиции.
+                conn.execute(
+                    """insert or replace into positions (
+                         token_id, start_ts, frame, condition_id, slug, side, role,
+                         price, shares, stake, fee, mark, opened_at, status,
+                         closed_at, close_price, pnl, close_reason
+                       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?, ?, ?)""",
+                    (
+                        f"{r['token_id']}#merged{int(start_ts)}", int(start_ts), frame, r["condition_id"], r["slug"],
+                        r["side"], r["role"], float(r["price"]), merged_shares, merged_stake, max(0.0, r_fee - tail_fee), cpx, r["opened_at"],
+                        stamp, cpx, half_pnl,
+                        f"on-chain MERGE (сим., газ {ONCHAIN_MERGE_GAS_USD:.3f}$; хвост {tail_shares:.2f} шар. до резолва)",
+                    ),
+                )
+                conn.execute(
+                    "update positions set shares = ?, stake = ?, fee = ?, role = 'tail' where token_id = ?",
+                    (tail_shares, tail_stake, tail_fee, r["token_id"]),
+                )
+                continue
             conn.execute(
                 """update positions
                    set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?
@@ -747,7 +873,7 @@ class PFairV2Book:
                                 if avail_entry + 1e-9 < f_stake + own_res or not is_entry_hedgeable(f_stake, f_stake / live_ask, live_ask):
                                     f_stake = None
                             if f_stake is not None and self._buy_conn(
-                                conn, start_ts, frame, cond, slug, tokens, f_side, live_ask, f_stake, "main"
+                                conn, start_ts, frame, cond, slug, tokens, f_side, live_ask, f_stake, "main", taker=True
                             ):
                                 filled_any = True
                                 events.append(f"snipe fok {f_side} @{live_ask:.2f} ({f_stake:.2f}$)")
@@ -977,7 +1103,7 @@ class PFairV2Book:
                     events.append(f"queue fok {sn['side']} <={sn['limit_px']:.2f} ({strike_source})")
                 if actions["take"] is not None:
                     leg = actions["take"]
-                    if self._buy_conn(conn, start_ts, frame, cond, slug, tokens, leg["side"], leg["price"], leg["stake"], "hedge"):
+                    if self._buy_conn(conn, start_ts, frame, cond, slug, tokens, leg["side"], leg["price"], leg["stake"], "hedge", taker=True):
                         filled_any = True
                         events.append(f"taker hedge {leg['side']} @{leg['price']:.2f} ({leg['stake']:.2f}$)")
                         state = self._window_state_conn(conn, start_ts, frame)
@@ -1043,7 +1169,8 @@ class PFairV2Book:
                 won = winning_token == token_id
                 close_price = 1.0 if won else 0.0
                 proceeds = float(row["shares"]) * close_price
-                pnl = proceeds - float(row["stake"])
+                entry_fee = float(row["fee"] if "fee" in row.keys() and row["fee"] is not None else 0.0)
+                pnl = proceeds - float(row["stake"]) - entry_fee
                 reason = "окно закрылось в нашу сторону" if won else "окно закрылось против нас"
                 conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
                 conn.execute(
@@ -1075,13 +1202,17 @@ class PFairV2Book:
             pnl = float(r["pnl"] or 0.0)
             paired = int(r["sides"] or 0) >= 2
             for tgt in (tot, b):
-                tgt["totalPnl"] = round(tgt["totalPnl"] + pnl, 2)
+                tgt["totalPnl"] += pnl
                 if paired:
                     tgt["pairedCount"] += 1
-                    tgt["pairedPnl"] = round(tgt["pairedPnl"] + pnl, 2)
+                    tgt["pairedPnl"] += pnl
                 else:
                     tgt["oneSidedCount"] += 1
-                    tgt["oneSidedPnl"] = round(tgt["oneSidedPnl"] + pnl, 2)
+                    tgt["oneSidedPnl"] += pnl
+        # Округляем один раз в конце: пошаговое round() давало дрейф (+0,46 $ на 238 сделках).
+        for tgt in (tot, *by_frame.values()):
+            for key in ("totalPnl", "pairedPnl", "oneSidedPnl"):
+                tgt[key] = round(tgt[key], 2)
         tot["byFrame"] = by_frame
         return tot
 
@@ -1134,6 +1265,7 @@ class PFairV2Book:
             started = acc["started_at"]
             unhedged = self._unhedged_windows_conn(conn)
             hedge_reserve = base_mm._cents(sum(u["reserve"] for u in unhedged))
+            fees_paid = float(conn.execute("select coalesce(sum(fee), 0) from positions").fetchone()[0] or 0.0)
             opened = conn.execute("select * from positions where status = 'open' order by opened_at").fetchall()
             closed = conn.execute(
                 "select * from positions where status = 'closed' order by closed_at desc limit 40"
@@ -1177,8 +1309,9 @@ class PFairV2Book:
             item = dict(row)
             mark = item["mark"] if item["mark"] is not None else item["price"]
             value = float(item["shares"]) * float(mark)
+            pos_fee = float(item.get("fee") or 0.0)
             item["value"] = round(value, 4)
-            item["pnl"] = round(value - float(item["stake"]), 4)
+            item["pnl"] = round(value - float(item["stake"]) - pos_fee, 4)
             equity += value
             open_rows.append(item)
             fr = item.get("frame") or "1h"
@@ -1197,6 +1330,18 @@ class PFairV2Book:
                 "fair": _LIVE_FAIR.get(fr),
                 "orders": [o for o in open_orders if o.get("frame") == fr],
             })
+
+        quality = compute_quality(history, eq_rows, START_CASH)
+        perf = compute_perf(START_CASH, equity - START_CASH, started)
+        # Линейная экстраполяция за 2–3 дня (APR +5500%, «год +1900 $») вводит в заблуждение — прячем до недели торговли.
+        perf["projectionHidden"] = bool(
+            quality["preliminary"] or float(perf.get("days") or 0.0) < PROJECTION_MIN_DAYS
+        )
+        if perf["projectionHidden"]:
+            perf["projectionNote"] = (
+                f"прогноз скрыт: у слабейшего рынка {quality['minFrameWindows']} из {QUALITY_MIN_WINDOWS} окон, "
+                f"{float(perf.get('days') or 0.0):.1f} из {PROJECTION_MIN_DAYS:.0f} дн."
+            )
 
         if eq_rows:
             if len(eq_rows) > 2000:
@@ -1238,10 +1383,12 @@ class PFairV2Book:
             },
             "start": START_CASH,
             "cash": round(cash, 4),
+            "feesPaid": round(fees_paid, 4),
             "hedgeReserve": round(hedge_reserve, 2),
             "freeCash": round(max(0.0, cash - hedge_reserve), 4),
             "equity": round(equity, 4),
-            "perf": compute_perf(START_CASH, equity - START_CASH, started),
+            "perf": perf,
+            "quality": quality,
             "mainStake": base_mm._cents(max(MIN_STAKE, 2.0 * equity / 100.0, MIN_SHARES * 0.50)),
             "unhedgedCount": len(unhedged),
             "maxUnhedged": MAX_UNHEDGED_WINDOWS,
@@ -1395,8 +1542,16 @@ async def run_loop(resolve) -> None:
         START_CASH, ", ".join(f.key for f in frames), MAX_UNHEDGED_WINDOWS, INSTANT_MERGE_ENABLED, USE_STUDENT_T,
     )
 
+    wake_mirror = feeds.hub.wake.mirror  # событие-зеркало: momoney сбрасывает свой wake, p_fair+ — свой
     while True:
-        await asyncio.sleep(0.10)
+        # Событийный режим вместо жёсткого sleep(0.10): тик по любому движению стакана/спота.
+        pending = any(k[0] in TRADE_FRAMES for k in book._pending_fok)
+        try:
+            await asyncio.wait_for(wake_mirror.wait(), timeout=0.02 if pending else 0.2)
+        except asyncio.TimeoutError:
+            pass
+        wake_mirror.clear()
+        await asyncio.sleep(0.01)
         now = time.time()
 
         if now - runtime.settle_at >= 5.0:
@@ -1412,7 +1567,8 @@ async def run_loop(resolve) -> None:
 
         btc_toxic = feeds.hub.toxic("btc")
         _LIVE_META["btcToxic"] = btc_toxic
-        bad_ping = feeds.hub.bad_ping_reason()
+        # Собственный ping-guard p_fair+ (не зависит от MOMONEY_PING_GUARD): блокирует новые входы/FOK, хедж не трогает.
+        bad_ping = feeds.hub.ping_alert_reason() if PFAIR_PING_GUARD_ENABLED else feeds.hub.bad_ping_reason()
 
         for tf in frames:
             try:

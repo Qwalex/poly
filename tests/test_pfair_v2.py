@@ -191,6 +191,82 @@ class TestPFairV2BookIntegration(unittest.TestCase):
         self.assertFalse(any("down @0.8" in e for e in r["events"]))
         self.assertTrue(all(o["limit_px"] <= 0.78 for o in self.book.open_orders(self.ws, "1h")))
 
+    def test_split_pnl_has_no_rounding_drift(self) -> None:
+        with self.book._lock, self.book._connect() as conn:
+            for i in range(300):
+                for side in ("up", "down"):
+                    conn.execute(
+                        """insert into positions (token_id, start_ts, frame, condition_id, slug, side, role,
+                             price, shares, stake, mark, opened_at, status, closed_at, close_price, pnl, close_reason)
+                           values (?, ?, '1h', 'c', 's', ?, 'main', 0.47, 5, 2.35, 0.47, 'x', 'closed', 'x', 0.5, 0.1234, 'm')""",
+                        (f"T{i}{side}", self.ws + i * 3600, side),
+                    )
+            split = self.book._compute_split_conn(conn)
+        self.assertAlmostEqual(split["totalPnl"], round(300 * 2 * 0.1234, 2), places=2)
+
+    def test_merge_keeps_tail_shares_instead_of_burning_them(self) -> None:
+        w = {"up_token": "UT", "down_token": "DT", "condition_id": "ct", "slug": "btc-1h-t"}
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute(
+                """insert into positions (token_id, start_ts, frame, condition_id, slug, side, role,
+                     price, shares, stake, mark, opened_at, status)
+                   values ('UT', ?, '1h', 'ct', 's', 'up', 'main', 0.17, 5.88, 1.0, 0.17, '2026-01-01T00:00:00+00:00', 'open')""",
+                (self.ws,),
+            )
+            conn.execute(
+                """insert into positions (token_id, start_ts, frame, condition_id, slug, side, role,
+                     price, shares, stake, mark, opened_at, status)
+                   values ('DT', ?, '1h', 'ct', 's', 'down', 'hedge', 0.60, 5.0, 3.0, 0.6, '2026-01-01T00:00:01+00:00', 'open')""",
+                (self.ws,),
+            )
+            cash_before = float(conn.execute("select cash from account").fetchone()[0])
+            pnl = self.book._merge_conn(conn, self.ws, "1h", self.ws + 5.0)
+            tail = conn.execute("select shares, status, role from positions where token_id = 'UT'").fetchone()
+            cash_after = float(conn.execute("select cash from account").fetchone()[0])
+        self.assertIsNotNone(pnl)
+        self.assertEqual(tail["status"], "open")
+        self.assertEqual(tail["role"], "tail")
+        self.assertAlmostEqual(tail["shares"], 0.88, places=2)
+        self.assertAlmostEqual(cash_after - cash_before, 5.0 - pv2.ONCHAIN_MERGE_GAS_USD, places=4)
+        # Хвост не считается нехеджированным окном и не занимает слот анти-корреляции
+        with self.book._lock, self.book._connect() as conn:
+            self.assertEqual(self.book._unhedged_windows_conn(conn), [])
+
+    def test_prune_keeps_1h_ticks_14_days_and_short_frames_48h(self) -> None:
+        from app import momoney_feeds as feeds
+
+        con = sqlite3.connect(":memory:")
+        con.executescript(feeds.tick_sql())
+        now = 2_000_000_000.0
+        rows = [
+            (now - 5 * 86400, "1h"), (now - 20 * 86400, "1h"),
+            (now - 5 * 86400, "15m"), (now - 1 * 3600, "15m"),
+        ]
+        for ts, fr in rows:
+            con.execute("insert into ws_ticks (ts, frame, start_ts, btc_mid) values (?, ?, 0, 1)", (ts, fr))
+        feeds.prune_ticks(con, now)
+        left = sorted((r[0], r[1]) for r in con.execute("select frame, ts from ws_ticks"))
+        self.assertEqual([f for f, _ in left], ["15m", "1h"])
+        self.assertEqual(con.execute("select count(*) from ws_ticks where frame = '1h'").fetchone()[0], 1)
+
+    def test_quality_metrics_and_hidden_projection(self) -> None:
+        frames = ("1h", "eth-1h", "sol-1h", "xrp-1h")
+        hist = [{"pnl": 0.25, "frame": frames[i % 4], "closed_at": f"2026-12-1{1 + i % 3}T10:00:00"} for i in range(400)]
+        hist += [{"pnl": -2.0, "frame": frames[i % 4], "closed_at": "2026-12-12T11:00:00"} for i in range(20)]
+        eq = [{"equity": v} for v in (35.0, 40.0, 33.0, 38.0)]
+        q = pv2.compute_quality(hist, eq, 35.0)
+        self.assertEqual(q["windows"], 420)
+        self.assertAlmostEqual(q["breakEvenWrPct"], 88.9, places=1)
+        self.assertEqual(q["maxDd"], 7.0)
+        self.assertFalse(q["preliminary"])
+        small = pv2.compute_quality(hist[:30], eq, 35.0)
+        self.assertTrue(small["preliminary"])
+        self.assertTrue(any("предварительная" in w for w in small["warnings"]))
+        # Сводка отдаёт скрытый прогноз на короткой выборке
+        s = self.book.summary()
+        self.assertTrue(s["perf"]["projectionHidden"])
+        self.assertIn("quality", s)
+
     def test_backtest_self_check(self) -> None:
         pv2_bt._self_check()
 

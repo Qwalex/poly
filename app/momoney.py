@@ -30,6 +30,7 @@ if __package__ in (None, ""):
 
 from app import momoney_feeds as feeds
 from app.perf_metrics import compute_perf
+from app.poly_fees import calc_taker_fee, fee_rate_for_frame, taker_sell_net_proceeds
 
 log = logging.getLogger("momoney")
 
@@ -1224,6 +1225,8 @@ class MoMoneyBook:
             conn.execute("alter table positions add column clob_ping_ms real")
         if "spot_ping_ms" not in pos_cols:
             conn.execute("alter table positions add column spot_ping_ms real")
+        if "fee" not in pos_cols:
+            conn.execute("alter table positions add column fee real not null default 0")
         slot_time = {row[1] for row in conn.execute("pragma table_info(slots)")}
         if "at_ts" not in slot_time:
             conn.execute("alter table slots add column at_ts integer")
@@ -1392,12 +1395,17 @@ class MoMoneyBook:
         ).fetchone():
             return {"kind": "already"}
         cash = float(conn.execute("select cash from account where id = 1").fetchone()["cash"])
-        cost = sum(float(leg["stake"]) for leg in legs)
+        fr_rate = fee_rate_for_frame(frame)
+        leg_fees = [
+            calc_taker_fee(float(leg["stake"]), float(leg["price"]), fr_rate) if leg.get("taker") else 0.0
+            for leg in legs
+        ]
+        cost = sum(float(leg["stake"]) for leg in legs) + sum(leg_fees)
         if cash + 1e-9 < cost:
             return {"kind": "wait"}
         slot_price = None
         slot_side = None
-        for leg in legs:
+        for leg, leg_fee in zip(legs, leg_fees):
             token = tokens[leg["side"]]
             stake = float(leg["stake"])
             price = float(leg["price"])
@@ -1406,19 +1414,19 @@ class MoMoneyBook:
                 slot_side = leg["side"]
             shares = stake / price
             current = conn.execute(
-                "select shares, stake from positions where token_id = ? and status = 'open'", (token,)
+                "select shares, stake, coalesce(fee, 0) as fee from positions where token_id = ? and status = 'open'", (token,)
             ).fetchone()
-            conn.execute("update account set cash = cash - ? where id = 1", (stake,))
+            conn.execute("update account set cash = cash - ? where id = 1", (stake + leg_fee,))
             if current is None:
                 cp = feeds.hub.current_pings()
                 conn.execute(
                     """insert into positions (
-                         token_id, start_ts, condition_id, slug, side, role, shares, price, stake,
+                         token_id, start_ts, condition_id, slug, side, role, shares, price, stake, fee,
                          opened_at, status, mark, last_px, packet, frame, clob_ping_ms, spot_ping_ms
-                       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)""",
+                       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)""",
                     (
                         token, int(start_ts), condition_id, slug, leg["side"], leg["role"],
-                        shares, price, stake, _now(), price, price,
+                        shares, price, stake, leg_fee, _now(), price, price,
                         shares if leg["role"] == "main" else None, frame,
                         cp.get("clob_ms"), cp.get("spot_ms"),
                     ),
@@ -1426,11 +1434,12 @@ class MoMoneyBook:
             else:
                 total_stake = float(current["stake"]) + stake
                 total_shares = float(current["shares"]) + shares
+                total_fee = float(current["fee"] or 0.0) + leg_fee
                 conn.execute(
                     """update positions
-                       set shares = ?, stake = ?, price = ?, mark = ?, last_px = ?
+                       set shares = ?, stake = ?, fee = ?, price = ?, mark = ?, last_px = ?
                        where token_id = ? and status = 'open'""",
-                    (total_shares, total_stake, total_stake / total_shares, price, price, token),
+                    (total_shares, total_stake, total_fee, total_stake / total_shares, price, price, token),
                 )
         if slot_price is None:
             return {"kind": "wait"}
@@ -1510,15 +1519,16 @@ class MoMoneyBook:
         ).fetchone()
         if row is None:
             return None
-        proceeds = float(row["shares"]) * float(sell_px)
-        pnl = proceeds - float(row["stake"])
+        entry_fee = float(row["fee"] if "fee" in row.keys() and row["fee"] is not None else 0.0)
+        proceeds, sell_fee = taker_sell_net_proceeds(float(row["shares"]), float(sell_px), fee_rate_for_frame(frame))
+        pnl = proceeds - float(row["stake"]) - entry_fee
         close_reason = f"стоп-продажа в bid {_px(sell_px)}"
         conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
         conn.execute(
             """update positions
-               set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?
+               set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, fee = ?, close_reason = ?, mark = ?
                where token_id = ?""",
-            (_now(), sell_px, pnl, close_reason, sell_px, row["token_id"]),
+            (_now(), sell_px, pnl, entry_fee + sell_fee, close_reason, sell_px, row["token_id"]),
         )
         reason = f"стоп-продажа {side} @{_px(sell_px)} ({pnl:+.2f} $)"
         if conn.execute(
@@ -1685,7 +1695,7 @@ class MoMoneyBook:
                                 cond,
                                 slug,
                                 tokens,
-                                [{"side": f_side, "price": live_ask, "stake": f_stake, "role": "main"}],
+                                [{"side": f_side, "price": live_ask, "stake": f_stake, "role": "main", "taker": True}],
                                 slot,
                                 frame,
                                 at_ts=int(now),
@@ -1914,7 +1924,7 @@ class MoMoneyBook:
                         cond,
                         slug,
                         tokens,
-                        [{"side": leg["side"], "price": leg["price"], "stake": leg["stake"], "role": "hedge"}],
+                        [{"side": leg["side"], "price": leg["price"], "stake": leg["stake"], "role": "hedge", "taker": True}],
                         slot,
                         frame,
                         at_ts=int(now),
@@ -2059,7 +2069,8 @@ class MoMoneyBook:
             won = winning_token == token_id
             close_price = 1.0 if won else 0.0
             proceeds = float(row["shares"]) * close_price
-            pnl = proceeds - float(row["stake"])
+            entry_fee = float(row["fee"] if "fee" in row.keys() and row["fee"] is not None else 0.0)
+            pnl = proceeds - float(row["stake"]) - entry_fee
             reason = "окно закрылось в нашу сторону" if won else "окно закрылось против нас"
             conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
             conn.execute(
@@ -2084,7 +2095,8 @@ class MoMoneyBook:
                 won = winning_token == token_id
                 close_price = 1.0 if won else 0.0
                 proceeds = float(row["shares"]) * close_price
-                pnl = proceeds - float(row["stake"])
+                entry_fee = float(row["fee"] if "fee" in row.keys() and row["fee"] is not None else 0.0)
+                pnl = proceeds - float(row["stake"]) - entry_fee
                 reason = "окно закрылось в нашу сторону" if won else "окно закрылось против нас"
                 conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
                 conn.execute(
@@ -2102,6 +2114,7 @@ class MoMoneyBook:
         with self._connect(readonly=True) as conn:
             cash = float(conn.execute("select cash from account where id = 1").fetchone()["cash"])
             hedge_reserve = self._hedge_reserve_conn(conn)
+            fees_paid = float(conn.execute("select coalesce(sum(fee), 0) from positions").fetchone()[0] or 0.0)
             opened = conn.execute("select * from positions where status = 'open' order by opened_at").fetchall()
             closed = conn.execute(
                 "select * from positions where status = 'closed' order by closed_at desc limit 30"
@@ -2160,8 +2173,9 @@ class MoMoneyBook:
             item = dict(row)
             mark = item["mark"] if item["mark"] is not None else item["price"]
             value = float(item["shares"]) * float(mark)
+            pos_fee = float(item.get("fee") or 0.0)
             item["value"] = round(value, 4)
-            item["pnl"] = round(value - float(item["stake"]), 4)
+            item["pnl"] = round(value - float(item["stake"]) - pos_fee, 4)
             equity += value
             open_rows.append(item)
         floating = {}
@@ -2201,6 +2215,7 @@ class MoMoneyBook:
         ]
         return {
             "cash": round(cash, 4),
+            "feesPaid": round(fees_paid, 4),
             "hedgeReserve": round(hedge_reserve, 2),
             "freeCash": round(max(0.0, cash - hedge_reserve), 4),
             "equity": round(equity, 4),

@@ -28,7 +28,10 @@ DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
 
 
 def compute(conn: sqlite3.Connection):
-    positions = [dict(r) for r in conn.execute("select rowid as rid, * from positions")]
+    # Позиции, уже записанные движком с комиссией (fee > 0), не трогаем.
+    positions = [
+        dict(r) for r in conn.execute("select rowid as rid, * from positions where coalesce(fee, 0) = 0")
+    ]
     maker = defaultdict(lambda: [0.0, 0.0])  # (frame, start_ts, side) -> [shares, stake]
     for o in conn.execute(
         "select frame, start_ts, side, shares, fill_px from paper_orders where status = 'filled' and fill_px is not null"
@@ -83,11 +86,6 @@ def recalc(name: str, apply: bool) -> None:
         print(f"{name}: уже пересчитано (fee_recalc), пропуск")
         conn.rollback()
         return
-    if conn.execute("select count(*) from positions where fee > 0").fetchone()[0]:
-        print(f"{name}: есть позиции с fee > 0, пересчёт небезопасен")
-        conn.rollback()
-        return
-
     positions, events, stats = compute(conn)
     total_fee = sum(v[0] for v in stats.values())
     cash_old = float(conn.execute("select cash from account where id = 1").fetchone()["cash"])

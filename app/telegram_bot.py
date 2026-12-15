@@ -83,11 +83,11 @@ def _redact(text: str, token: str) -> str:
     return text[-1500:]
 
 
-_ENV_KEYS = ("TG_TOKEN", "TG_CHAT_ID", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "USER_ID")
+_ENV_KEYS = ("TG_TOKEN", "TG_CHAT_ID", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
 
 
 def load_telegram_env() -> None:
-    """TG_TOKEN, TELEGRAM_* и USER_ID из .env. Уже заданные переменные не затирает, значения не пишет в лог."""
+    """TG_TOKEN и TELEGRAM_* из .env. Уже заданные переменные не затирает, значения не пишет в лог."""
     path = Path(__file__).resolve().parent.parent / ".env"
     if not path.is_file():
         return
@@ -105,9 +105,7 @@ def load_telegram_env() -> None:
 def credentials() -> tuple[str, set[int]]:
     load_telegram_env()
     token = (os.environ.get("TG_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
-    raw = (os.environ.get("TG_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
-    if not raw:
-        raw = (os.environ.get("USER_ID") or "").strip()
+    raw = os.environ.get("TG_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID") or ""
     chats: set[int] = set()
     for part in raw.replace(";", ",").split(","):
         part = part.strip()

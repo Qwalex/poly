@@ -94,6 +94,7 @@ BUY_MIN_PX = 0.03
 BUY_MAX_PX = 0.90
 MAX_SLIPPAGE = 0.03       # макс. слиппедж относительно цены лидера
 ORDER_SLIPPAGE = 0.01     # допуск выше лучшего ask при отправке FAK
+MAX_SIGNAL_AGE_SEC = 180  # сигнал старше 3 мин (рестарт воркера, простой) не исполняем: цена и стакан уже другие
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED: set[str] = set()
@@ -114,6 +115,20 @@ def _lock_for(path: Path) -> threading.Lock:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _signal_age_sec(traded_at: Any) -> float | None:
+    """Возраст сделки лидера в секундах; None, если время не разобрать."""
+    try:
+        if isinstance(traded_at, (int, float)):
+            ts = float(traded_at)
+            return time.time() - (ts / 1000.0 if ts > 1e11 else ts)
+        dt = datetime.fromisoformat(str(traded_at).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds()
+    except (TypeError, ValueError):
+        return None
 
 
 def db_path() -> Path:
@@ -477,6 +492,9 @@ class LiveCopyBook:
                 return _log_skip("sell_hold", "продажа пропущена (держим до резолва на малом бюджете)")
             if side != "BUY":
                 return _log_skip("bad_side", f"неизвестная сторона {side}")
+            age = _signal_age_sec(traded_at)
+            if age is not None and age > MAX_SIGNAL_AGE_SEC:
+                return _log_skip("stale_skip", f"сигнал устарел: {age:.0f} с > {MAX_SIGNAL_AGE_SEC} с")
             if not _is_valid_price(leader_price):
                 return _log_skip("bad_price", "цена лидера вне (0, 1)")
             if ask_px is None or not _is_valid_price(ask_px):
@@ -645,7 +663,7 @@ class LiveCopyBook:
             )
 
             if decision == "filled" and filled_usd > 0 and filled_shares > 0 and fill_price:
-                fee_rate = estimate_taker_fee_rate(plan["title"], plan["event_slug"])
+                fee_rate = estimate_taker_fee_rate(plan["event_slug"], plan["title"])
                 est_fee = calc_taker_fee(filled_usd, fill_price, fee_rate)
                 covered = min(plan["leader_usdc"] - plan["copied"], filled_usd / max(plan["equity"], 1e-6) * plan["portfolio"])
                 conn.execute(
@@ -780,15 +798,16 @@ class LiveCopyBook:
                 )
                 existing = conn.execute("select * from positions where token_id = ?", (row["token_id"],)).fetchone()
                 if existing is None or existing["status"] != "open":
+                    est_fee = calc_taker_fee(usd, px, estimate_taker_fee_rate("", str(row.get("title") or "")))
                     conn.execute(
                         """insert or replace into positions (
                              token_id, condition_id, title, outcome, event_slug,
                              shares, price, stake, fee, opened_at, status,
                              closed_at, close_price, pnl, close_reason, mark, order_id
-                           ) values (?, ?, ?, ?, '', ?, ?, ?, 0.0, ?, 'open', null, null, null, '', ?, ?)""",
+                           ) values (?, ?, ?, ?, '', ?, ?, ?, ?, ?, 'open', null, null, null, '', ?, ?)""",
                         (
                             row["token_id"], row["condition_id"], row["title"], row["outcome"],
-                            sh, px, usd, row["created_at"] or _now(), px, row["order_id"],
+                            sh, px, usd, est_fee, row["created_at"] or _now(), px, row["order_id"],
                         ),
                     )
                 self._record_snapshot(conn)

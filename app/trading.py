@@ -1041,13 +1041,18 @@ class AutoTrader:
             self._settle(bet, row["outcome"])
 
     def _settle(self, bet: dict, outcome: str) -> None:
+        from app.poly_fees import calc_taker_fee, fee_rate_for_frame
+
         won = bet["side"] == outcome
         filled = float(bet["filled_usd"] or 0)
+        fill_px = float(bet["fill_price"]) if bet.get("fill_price") else 0.0
         shares = bet["shares"]
-        if not shares and bet.get("fill_price"):
-            shares = filled / float(bet["fill_price"]) if bet["fill_price"] else 0
+        if not shares and fill_px:
+            shares = filled / fill_px
         shares = float(shares or 0)
-        pnl = money(shares - filled) if won else money(-filled)
+        # Для бумажного режима вычитаем официальную taker fee Polymarket CLOB V2
+        fee = calc_taker_fee(filled, fill_px, fee_rate_for_frame(bet.get("tf"))) if bet.get("mode") == "paper" and fill_px else 0.0
+        pnl = money(shares - filled - fee) if won else money(-filled - fee)
         sign = f"+{pnl:.2f}" if pnl > 0 else f"−{abs(pnl):.2f}"
         word = tr("won") if won else tr("lost")
         self._finish(

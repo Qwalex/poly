@@ -31,6 +31,7 @@ if __package__ in (None, ""):
 
 from app import momoney
 from app import momoney_feeds as feeds
+from app.poly_fees import calc_taker_fee, fee_rate_for_frame, taker_sell_net_proceeds
 
 MIN_WINDOWS_CONFIRM = 30
 BANK = 100.0
@@ -46,21 +47,23 @@ def _window_result(state: dict, outcome: str) -> dict | None:
     cost = float(state.get("window_stake") or 0.0)
     if cost <= 1e-9:
         return None
+    fees = float(state.get("window_fees") or 0.0)
     u_sh = float((state.get("shares_by_side") or {}).get("up") or 0.0)
     d_sh = float((state.get("shares_by_side") or {}).get("down") or 0.0)
     u_cost = float((state.get("stake_by_side") or {}).get("up") or 0.0)
     d_cost = float((state.get("stake_by_side") or {}).get("down") or 0.0)
     payout = u_sh if outcome == "up" else d_sh
-    pnl = payout - cost
+    pnl = payout - cost - fees
     is_pair = u_sh > 1e-9 and d_sh > 1e-9
     pair_pnl = 0.0
     if is_pair:
         matched = min(u_sh, d_sh)
-        pair_pnl = matched * (1.0 - (u_cost / u_sh) - (d_cost / d_sh))
+        pair_pnl = matched * (1.0 - (u_cost / u_sh) - (d_cost / d_sh)) - fees
+    total_cost = cost + fees
     return {
-        "cost": cost,
+        "cost": total_cost,
         "pnl": pnl,
-        "ret": pnl / cost,
+        "ret": pnl / total_cost,
         "paired": is_pair,
         "pair_pnl": pair_pnl,
         "dir_pnl": pnl - pair_pnl,
@@ -102,9 +105,11 @@ def _aggregate(results: list[dict]) -> dict:
     }
 
 
-def _buy(state: dict, side: str, price: float, stake: float, role: str) -> None:
+def _buy(state: dict, side: str, price: float, stake: float, role: str, taker_fee_rate: float = 0.0) -> float:
     shares = stake / price
+    fee = calc_taker_fee(stake, price, taker_fee_rate) if taker_fee_rate > 0 else 0.0
     state["window_stake"] += stake
+    state["window_fees"] = float(state.get("window_fees") or 0.0) + fee
     state["stake_by_side"][side] = state["stake_by_side"].get(side, 0.0) + stake
     state["shares_by_side"][side] = state["shares_by_side"].get(side, 0.0) + shares
     state["last_by_side"][side] = price
@@ -112,6 +117,7 @@ def _buy(state: dict, side: str, price: float, stake: float, role: str) -> None:
         state["main_side"] = side
     if role == "hedge":
         state["hedge"] = True
+    return fee
 
 
 def sim_legacy_taker(ticks: list[dict], start_ts: int, span_sec: int, outcome: str) -> dict | None:
@@ -329,15 +335,18 @@ def sim_maker_v2(
             ss = actions["stop_sell"]
             sh = momoney._shares(state, ss["side"])
             cost = float(state.get("window_stake") or 0.0)
+            fees = float(state.get("window_fees") or 0.0)
             if sh > 1e-9 and cost > 1e-9:
-                pnl = sh * float(ss["price"]) - cost
-                return {"cost": cost, "pnl": pnl, "ret": pnl / cost, "paired": False, "pair_pnl": 0.0, "dir_pnl": pnl}
+                net_proc, _sf = taker_sell_net_proceeds(sh, float(ss["price"]), fee_rate_for_frame(eff_frame))
+                pnl = net_proc - cost - fees
+                tot_cost = cost + fees
+                return {"cost": tot_cost, "pnl": pnl, "ret": pnl / tot_cost, "paired": False, "pair_pnl": 0.0, "dir_pnl": pnl}
             break
         if actions["take"] is not None:
             leg = actions["take"]
             if leg["stake"] <= cash + 1e-9:
-                _buy(state, leg["side"], leg["price"], leg["stake"], "hedge")
-                cash -= leg["stake"]
+                f = _buy(state, leg["side"], leg["price"], leg["stake"], "hedge", fee_rate_for_frame(eff_frame))
+                cash -= leg["stake"] + f
         if actions["merge"]:
             break
         if actions["place"] is not None:
@@ -850,17 +859,18 @@ def sim_fair_live(
                 continue
             _, a_cur = by_side[req["side"]]
             if a_cur <= req["limit_px"] + 1e-9 and req["stake"] <= cash + 1e-9:
+                fr_rate = fee_rate_for_frame(frame)
                 if req["role"] == "hedge":
                     age = max(0.0, ts - float(state.get("first_add_ts") or ts))
                     pm = float(pair_max_override) if pair_max_override is not None else momoney.effective_pair_max(frame, age)
                     plan = momoney.hedge_plan(cash, state, req["side"], a_cur, pair_max=pm, is_limit=False)
                     if plan is not None:
-                        _buy(state, req["side"], a_cur, plan["stake"], "hedge")
-                        cash -= plan["stake"]
+                        f = _buy(state, req["side"], a_cur, plan["stake"], "hedge", fr_rate)
+                        cash -= plan["stake"] + f
                 elif momoney._invested(state) <= 1e-9:
-                    _buy(state, req["side"], a_cur, req["stake"], "main")
+                    f = _buy(state, req["side"], a_cur, req["stake"], "main", fr_rate)
                     state["first_add_ts"] = ts
-                    cash -= req["stake"]
+                    cash -= req["stake"] + f
         pending_fok = still_fok
 
         # 2. Обработка открытых лимиток (отмена вступает в силу в cancel_at).
@@ -939,8 +949,11 @@ def sim_fair_live(
             else:
                 ss = actions["stop_sell"]
                 cost = momoney._invested(state)
-                pnl = momoney._shares(state, ss["side"]) * float(ss["price"]) - cost
-                return {"cost": cost, "pnl": pnl, "ret": pnl / cost, "paired": False, "pair_pnl": 0.0, "dir_pnl": pnl}
+                fees = float(state.get("window_fees") or 0.0)
+                net_proc, _sf = taker_sell_net_proceeds(momoney._shares(state, ss["side"]), float(ss["price"]), fee_rate_for_frame(frame))
+                pnl = net_proc - cost - fees
+                tot_cost = cost + fees
+                return {"cost": tot_cost, "pnl": pnl, "ret": pnl / tot_cost, "paired": False, "pair_pnl": 0.0, "dir_pnl": pnl}
         else:
             stop_since = None
 
@@ -952,9 +965,9 @@ def sim_fair_live(
         if actions["snipe"] is not None and not any(r["role"] == "entry" for r in pending_fok):
             sn = actions["snipe"]
             if lat <= 1e-9 and sn["stake"] <= cash + 1e-9:
-                _buy(state, sn["side"], sn["ask"], sn["stake"], "main")
+                f = _buy(state, sn["side"], sn["ask"], sn["stake"], "main", fee_rate_for_frame(frame))
                 state["first_add_ts"] = ts
-                cash -= sn["stake"]
+                cash -= sn["stake"] + f
             else:
                 pending_fok.append({
                     "side": sn["side"],
@@ -967,8 +980,8 @@ def sim_fair_live(
         if actions["take"] is not None and not any(r["role"] == "hedge" for r in pending_fok):
             leg = actions["take"]
             if lat <= 1e-9 and leg["stake"] <= cash + 1e-9:
-                _buy(state, leg["side"], leg["price"], leg["stake"], "hedge")
-                cash -= leg["stake"]
+                f = _buy(state, leg["side"], leg["price"], leg["stake"], "hedge", fee_rate_for_frame(frame))
+                cash -= leg["stake"] + f
                 if momoney.window_lock(state) > 1e-9:
                     break
             else:

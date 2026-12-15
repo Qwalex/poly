@@ -93,8 +93,6 @@ var RU = {
   "Only the selected market. The leader is taken from the first two thirds of windows. The last third tests it and does not appoint a leader of its own.": "Только выбранный режим. Лидер берётся с первых двух третей окон. Последняя треть его проверяет и сама лидера не назначает.",
   "Trading strategies": "Стратегии торговли",
   "method × entry × rule": "метод × вход × правило",
-  "Exchange rules": "Биржевые правила",
-  "analysis only, no orders": "только разбор, без ордеров",
   "Effectiveness": "Эффективность",
   "bet journal by market": "журнал ставок по режимам",
   "Accuracy is the share of recorded system forecasts whose side above 50% matched the outcome. It is the same number as System in Live, all time on the market page. Status, fit and test next to the alert describe the rule that sends the signal. It is confirmed only if its own last third has at least 30 bets and the lower return bound is above zero. The fit leader is a separate selection and does not send the signal.": "Точность — доля записанных прогнозов системы, у которых сторона больше 50% совпала с исходом. Та же цифра, что «Система» в колонке «Живые, всё время» на странице режима. Статус, подбор и проверка рядом с уведомлением — про правило, которое шлёт сигнал. Оно подтверждено, только если на его собственной последней трети не меньше 30 ставок и нижняя граница доходности выше нуля. Лидер подбора — отдельный отбор, сигнал он не шлёт.",

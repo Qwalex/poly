@@ -21,8 +21,10 @@ import httpx
 
 try:
     from app.perf_metrics import compute_perf
+    from app.poly_fees import calc_taker_fee, estimate_taker_fee_rate
 except ImportError:
     from perf_metrics import compute_perf
+    from poly_fees import calc_taker_fee, estimate_taker_fee_rate
 
 DEFAULT_LEADER_BUDGET = 50.0
 # Индивидуальные стартовые бюджеты по широте стратегии (30-дневный анализ Postgres):
@@ -151,48 +153,6 @@ def _price(value) -> float | None:
 def _is_hft_market(event_slug: str, title: str) -> bool:
     s = f"{event_slug} {title}".lower()
     return "-updown-5m-" in s or "-updown-15m-" in s
-
-
-def estimate_taker_fee_rate(event_slug: str, title: str, quote: dict | None = None) -> float:
-    """Оценка ставки taker fee Polymarket CLOB V2: fee = notional * fee_rate * (1 - p)."""
-    if quote and quote.get("fee_rate") is not None:
-        try:
-            v = float(quote["fee_rate"])
-            if v >= 0:
-                return v
-        except (TypeError, ValueError):
-            pass
-    s = f"{event_slug} {title}".lower()
-    # Zero-fee рынки (проверено по Gamma API feeType=zero_fees и официальной доке Geopolitics)
-    if any(k in s for k in (
-        "ornn", "rental-price", "rental price", "gpu-rental",
-        "ceasefire", "prisoner-exchange", "prisoner exchange",
-        "airspace", "strike-on-", "strike on ", "invade", "war-",
-    )):
-        return 0.0
-    # Sports / Esports (sports_fees_v3 -> 0.05)
-    if any(k in s for k in (
-        "dota2-", "dota 2", "cs2-", "counter-strike", "val-", "valorant",
-        "lol-", "league of legends", "honor of kings", "map 1", "map 2", "map 3",
-        "game 1", "game 2", "game 3", "bo3", "bo5", "bo1",
-        "nba-", "nfl-", "nhl-", "mlb-", "ufc-", "atp-", "wta-", "epl-",
-    )):
-        return 0.05
-    # Economics / Weather / Crypto / Culture / Mentions (0.01)
-    if any(k in s for k in (
-        "fed-decision", "interest rate", "cpi", "gdp", "inflation",
-        "temperature", "weather", "btc", "eth", "sol",
-    )):
-        return 0.01
-    return 0.01
-
-
-def calc_taker_fee(notional: float, price: float, fee_rate: float) -> float:
-    """Официальная формула CLOB V2: C * fee_rate * p * (1 - p) = notional * fee_rate * (1 - p)."""
-    if notional <= 0 or fee_rate <= 0 or not (0 < price < 1):
-        return 0.0
-    fee = notional * fee_rate * (1.0 - price)
-    return round(fee, 5) if fee >= 0.00001 else 0.0
 
 
 def fetch_clob_quotes(tokens: list[str], timeout: float = 5.0) -> dict[str, dict]:
@@ -1044,6 +1004,7 @@ class CopyBook:
         return {
             "cash": round(total_cash, 4),
             "equity": round(total_equity, 4),
+            "feesPaid": round(sum(float(r["fee"] or 0.0) for r in list(opened) + list(closed_all)), 4),
             "stake": MIN_STAKE,
             "maxPosShare": MAX_POS_SHARE,
             "maxLeaderShare": MAX_LEADER_SHARE,

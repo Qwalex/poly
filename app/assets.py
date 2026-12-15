@@ -34,7 +34,7 @@ ASSETS: tuple[Asset, ...] = (
     Asset("xau", "золото", ("XAUUSDT", "PAXGUSDT"), ("15m", "1h")),
 )
 
-# Поток PolyBolt. Если символ молчит, цену старта добирают Gamma и свечи.
+# Поток RTDS. Если символ молчит, цену старта добирают Gamma и свечи.
 CHAINLINK = {"eth": "eth/usd", "sol": "sol/usd", "xrp": "xrp/usd", "xau": "xau/usd"}
 
 # Проверено по Gamma: префикс slug + unix старта. У золота нет 5 минут, 4 часов и дня.

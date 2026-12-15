@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+**/__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Секреты и окружение
+.env
+.env.*
+!.env.example
+
+# Данные и базы (SQLite, WAL, логи, состояние Telegram)
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.log
+telegram_state.json
+
+# Локальный мониторинг и docker override
+monitor/
+docker-compose.override.yml
+
+# Git и IDE
+.git/
+.cursor/
+.idea/

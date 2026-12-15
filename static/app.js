@@ -980,55 +980,6 @@ function trendBestCell(item) {
   return `${item.label}<br><span class="muted">подбор ${journalStats(item.train)}; проверка ${journalStats(item.test)}${mark}</span>`;
 }
 
-function exchangeCell(block) {
-  if (!block || !block.n) return "—";
-  const hit = block.rate == null ? "—" : `${(block.rate * 100).toFixed(0)}%`;
-  return `${block.wins}/${block.n}, ${hit}<br>${roi(block.roi)}, граница ${roi(block.roi_lo)}`;
-}
-
-async function refreshExchangeRules() {
-  const box = $("exchange-rules");
-  if (!box) return;
-  let report;
-  try {
-    const res = await fetch(apiUrl("/api/exchange-rules"));
-    if (!res.ok) throw new Error(res.status);
-    report = await res.json();
-  } catch (e) {
-    box.innerHTML = `<p class="muted">Не удалось загрузить: ${e.message || e}</p>`;
-    return;
-  }
-  if (report.pending) {
-    box.innerHTML = `<p class="muted">${report.note || tr("still computing")}</p>`;
-    return;
-  }
-  const cards = (report.rules || []).map((rule) => {
-    const slices = (rule.slices || []).map((part) =>
-      `<tr><td>${part.label}</td><td colspan="3">${exchangeCell(part)}</td></tr>`).join("");
-    const mark = rule.verified
-      ? "Порог проверки пройден, в ордера всё равно не идёт"
-      : "В ордера не идёт";
-    return `<h3 class="small">${rule.title}</h3>
-      <p class="muted small">${rule.text}</p>
-      <div class="table-plain"><table>
-        <tr><th></th><th>Вся история</th><th>Подбор</th><th>Проверка</th></tr>
-        <tr><td>${rule.window}</td><td>${exchangeCell(rule.all)}</td><td>${exchangeCell(rule.fit)}</td><td>${exchangeCell(rule.test)}</td></tr>
-        ${slices}
-      </table></div>
-      <p class="muted small">${mark}. ${rule.bybit}</p>`;
-  }).join("");
-  const when = report.generated_at ? `обновлено ${dt(report.generated_at)}` : "";
-  box.innerHTML = `<p class="muted small">${report.note || ""} ${when}</p>${cards || "<p class=\"muted\">нет данных</p>"}`;
-  const sum = $("exchange-rules-summary");
-  if (sum) {
-    const bits = (report.rules || []).map((rule) => {
-      const test = rule.test || {};
-      return `${rule.key} ${test.wins || 0}/${test.n || 0}`;
-    });
-    sum.textContent = bits.join(" · ") || tr("analysis only, no orders");
-  }
-}
-
 async function refreshEffectiveness() {
   let r;
   try {
@@ -1699,7 +1650,7 @@ async function refreshAlertHistory() {
 
 async function refreshSlow() {
   await Promise.allSettled([refreshRibbon(), refreshAccuracy(), refreshAggregates(), refreshPatterns(),
-    refreshWinnerMin(), refreshQuality(), refreshStrategies(), refreshEffectiveness(), refreshExchangeRules(),
+    refreshWinnerMin(), refreshQuality(), refreshStrategies(), refreshEffectiveness(),
     refreshWatchAll(), refreshAlertHistory(), refreshSelection()]);
 }
 
@@ -1751,7 +1702,7 @@ async function refreshSelection() {
   return selectionFlight;
 }
 
-["strategies-card", "exchange-rules-card", "effectiveness-card"].forEach((id) => {
+["strategies-card", "effectiveness-card"].forEach((id) => {
   const el = $(id);
   if (!el) return;
   const key = `open:${id}`;

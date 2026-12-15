@@ -217,22 +217,6 @@ CREATE TABLE IF NOT EXISTS klines (
     volume REAL NOT NULL
 );
 
--- Разбор двух правил trade. Не журнал автоставок и не выбор совета.
--- Одна строка — первый вход правила и первое окно, которое он накрыл.
-CREATE TABLE IF NOT EXISTS exchange_rule_bets (
-    rule      TEXT NOT NULL,
-    opened_at INTEGER NOT NULL,
-    closed_at INTEGER NOT NULL,
-    side      TEXT NOT NULL,            -- up | down
-    start_ts  INTEGER NOT NULL,
-    price     REAL,                     -- середина стороны, не ask
-    outcome   TEXT,
-    hit       INTEGER,
-    ret       REAL,
-    detail    REAL,                     -- индекс страха у fng_contrarian
-    PRIMARY KEY (rule, opened_at)
-);
-
 -- Чужие ряды (финансирование, CoinGecko, Kalshi): точка живёт своим временем.
 CREATE TABLE IF NOT EXISTS external_points (
     source TEXT NOT NULL,
@@ -1836,8 +1820,8 @@ def insert_selection(conn: sqlite3.Connection, row: dict) -> None:
 def ensure_auto_config(conn: sqlite3.Connection, tfs: tuple[str, ...] | None = None) -> None:
     """Пустые строки настроек. Повторный запуск не затирает уже сохранённые.
 
-    Один раз включает «только подтверждённые» на всех режимах журнала, снимает день с живых ставок
-    и оставляет базу 1 $. Дальше эти поля меняет только пользователь. tfs — режимы этого журнала, не чужого."""
+    Один раз включает «только подтверждённые», снимает день с живых ставок и оставляет базу 1 $.
+    Дальше эти поля меняет только пользователь. tfs — режимы этого журнала, не чужого."""
     keys = AUTO_TFS if tfs is None else tfs
     now = int(time.time())
     with write(conn):
@@ -1865,16 +1849,6 @@ def ensure_auto_config(conn: sqlite3.Connection, tfs: tuple[str, ...] | None = N
                 (now,),
             )
         set_meta(conn, "frozen_live_gate", {"at": now})
-    # Живой ордер только у правила с n ≥ 30 и roi_lo > 0 на проверке. Один раз на журнал,
-    # в том числе ETH, SOL, XRP и золото: прошлый проход трогал только 5m, 15m, 1h и 1d.
-    if not get_meta(conn, "verified_only_on"):
-        with write(conn):
-            conn.execute(
-                """UPDATE auto_config SET verified_only = 1, updated_at = ?
-                   WHERE tf != 'master'""",
-                (now,),
-            )
-        set_meta(conn, "verified_only_on", {"at": now})
     # Допуск только на ордере: 3 ¢ хватает на худший промах исполненных ставок.
     if get_meta(conn, "order_slippage_3c"):
         return

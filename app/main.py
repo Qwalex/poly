@@ -20,7 +20,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import context, db, dip_rules, effectiveness, exchange_rules, journal, strategies
+from app import context, db, dip_rules, effectiveness, journal, strategies
 from app.backfill import (
     backfill_btc_prices,
     backfill_klines,
@@ -90,6 +90,16 @@ _load_env()
 
 state: dict = {}
 HOST: Host = current_host()
+_OVERVIEW_FRAMES_RAW = os.environ.get("POLY_OVERVIEW_FRAMES", "1d,eth-1d,sol-1d,xrp-1d").strip()
+if _OVERVIEW_FRAMES_RAW and _OVERVIEW_FRAMES_RAW.lower() != "all":
+    _wanted = {item.strip() for item in _OVERVIEW_FRAMES_RAW.split(",") if item.strip()}
+    _filtered = {k: v for k, v in HOST.frames.items() if k in _wanted}
+    if _filtered:
+        HOST.frames = _filtered
+        HOST._markets = {k: v for k, v in HOST._markets.items() if k in _filtered}
+        HOST._auto = {k: v for k, v in HOST._auto.items() if k in _filtered}
+        HOST.writer_keys = set(_filtered.keys())
+_DEFAULT_TF = next(iter(HOST.frames))
 # Ключ режима: 5m или eth-5m. Проверка вхождения — в _frame, чтобы один код обслуживал оба процесса.
 _TF_RE = r"^[a-z0-9]+(?:-[a-z0-9]+)?$"
 _TF_ALL_RE = r"^(?:all|[a-z0-9]+(?:-[a-z0-9]+)?)$"
@@ -362,7 +372,7 @@ async def _journal_loop() -> None:
 def _effectiveness_job() -> dict:
     conns = {key: db.connect(tf.db_path, init=False, shared=False) for key, tf in HOST.frames.items()}
     try:
-        return effectiveness.report(conns, HOST.frames)
+        return effectiveness.report(conns)
     finally:
         for conn in conns.values():
             conn.close()
@@ -506,69 +516,9 @@ async def _external_loop(http: httpx.AsyncClient) -> None:
         await asyncio.sleep(180)
 
 
-async def _fear_index(http: httpx.AsyncClient) -> list[tuple[int, float]]:
-    """Индекс страха и жадности. Значение можно использовать через сутки после даты публикации."""
-    try:
-        response = await http.get("https://api.alternative.me/fng/", params={"limit": 0}, timeout=20)
-        response.raise_for_status()
-        data = response.json().get("data") or []
-    except Exception as exc:
-        log.warning("индекс страха: %r", exc)
-        return []
-    points = []
-    for row in data:
-        try:
-            points.append((int(row["timestamp"]) + 86400, float(row["value"])))
-        except (KeyError, TypeError, ValueError):
-            continue
-    return points
-
-
-async def _exchange_rules_loop(http: httpx.AsyncClient) -> None:
-    """Пересчёт fng_contrarian и nr7_breakout. В совет и в ордера результат не идёт."""
-    from app.writer import writer_for
-
-    await asyncio.sleep(25)
-    while True:
-        try:
-            points = await _fear_index(http)
-            loop = asyncio.get_running_loop()
-            writer = writer_for(db.DB_PATH)
-            if points:
-                def store_fear(conn, points=points):
-                    db.upsert_external(conn, [("alternative", "fng", ts, value) for ts, value in points])
-
-                await loop.run_in_executor(_DB_POOL, writer.call, store_fear)
-            report, bets = await loop.run_in_executor(_DB_POOL, exchange_rules.rebuild)
-
-            def store_bets(conn, bets=bets):
-                exchange_rules.replace_bets(conn, bets)
-
-            await loop.run_in_executor(_DB_POOL, writer.call, store_bets)
-            state["exchange_rules"] = report
-        except Exception as exc:
-            log.warning("разбор биржевых правил: %r", exc)
-        await asyncio.sleep(MAINTENANCE_EVERY)
-
-
-async def _strategies_loop() -> None:
-    """Сравнение стратегий отдельно от догона свечей.
-
-    Догон истории идёт часами, и пока он в том же цикле, лидер не пересчитывается.
-    Следующий проход начинается через 10 минут после конца предыдущего, без наложения.
-    """
-    while True:
-        for tf in HOST.frames.values():
-            try:
-                await refresh_strategies(tf)
-            except Exception as exc:
-                log.warning("сравнение стратегий %s: %r", tf.key, exc)
-        await asyncio.sleep(MAINTENANCE_EVERY)
-
-
 async def maintenance(clients: dict[str, PolymarketClient], http: httpx.AsyncClient) -> None:
-    """Догоняет пропущенные окна, свечи и цены; по 300 окон за проход добирает историю ставок.
-    Сравнение стратегий идёт своим циклом. Свечи и фьючерсы — по одному разу на каждую общую базу."""
+    """Догоняет пропущенные окна, свечи и цены; по 300 окон за проход добирает историю ставок;
+    пересчитывает сравнение стратегий. Свечи и фьючерсы — по одному разу на каждую общую базу."""
     from app.writer import writer_for
 
     def commit_for(path):
@@ -608,13 +558,12 @@ async def maintenance(clients: dict[str, PolymarketClient], http: httpx.AsyncCli
                 predictor.model = result
 
     while True:
-        # Переобучение до длинного догона: иначе модель с чужим баром индикатора
-        # остаётся пустой, пока не кончится история цен.
+        # Лидер для уведомлений не ждёт догон свечей: это чтение своей базы.
         for tf in HOST.frames.values():
             try:
-                await retrain(tf)
+                await refresh_strategies(tf)
             except Exception as exc:
-                log.warning("фоновое обслуживание, шаг «переобучение %s»: %r", tf.key, exc)
+                log.warning("фоновое обслуживание, шаг «сравнение стратегий %s»: %r", tf.key, exc)
 
         # Свечи нужны дописанию цены старта. У BTC база одна, у активов — своя на символ.
         seen: list = []
@@ -798,7 +747,9 @@ async def lifespan(app: FastAPI):
     windows = PolymarketClient(concurrency=4, timeout=6, attempts=1)
     shared_clients = (live, resolve, bg, windows)
     clients: dict[str, PolymarketClient] = {}
-    tasks = [asyncio.create_task(feed.run()) for feed in feeds.values()]
+    tasks = []
+    if os.environ.get("POLY_CHAINLINK", "0").strip() == "1":
+        tasks = [asyncio.create_task(feed.run()) for feed in feeds.values()]
     tasks.append(asyncio.create_task(_balance_loop(traders)))
     tasks.append(asyncio.create_task(_copy_loop(resolve)))
     from app.momoney import run_loop as momoney_loop
@@ -832,8 +783,6 @@ async def lifespan(app: FastAPI):
     state["predictor"] = tfs[first]["predictor"]
     tasks.append(asyncio.create_task(maintenance(clients, http)))
     tasks.append(asyncio.create_task(_dashboard_loop()))
-    tasks.append(asyncio.create_task(_strategies_loop()))
-    tasks.append(asyncio.create_task(_exchange_rules_loop(http)))
     tasks.append(asyncio.create_task(_journal_loop()))
     tasks.append(asyncio.create_task(_external_loop(http)))
     tasks.append(asyncio.create_task(_startup_asks()))
@@ -862,7 +811,7 @@ async def lifespan(app: FastAPI):
             conn.close()
 
 
-def reader(tf: str = Query("5m", pattern=_TF_RE)):
+def reader(tf: str = Query(_DEFAULT_TF, pattern=_TF_RE)):
     """Своё соединение на запрос: эндпоинты выполняются в пуле потоков, а сборщик пишет из цикла событий."""
     frame = _frame(tf)
     conn = db.connect(frame.db_path, init=False, shared=False)
@@ -991,6 +940,11 @@ async def live_copy_refresh() -> dict:
     return {"wallet": info, "state": await asyncio.to_thread(book.summary)}
 
 
+@app.get("/momoney")
+def momoney_page() -> HTMLResponse:
+    return _html_page("momoney.html")
+
+
 # Сводки считаются в фоне. Запрос страницы отдаёт уже готовый снимок и не ждёт
 # очередь потоков, в которой сидят циклы mo-money и копирования.
 _DASHBOARD_TTL = {
@@ -1066,11 +1020,6 @@ async def _dashboard_get(name: str) -> dict:
     return {"pending": True}
 
 
-@app.get("/momoney")
-def momoney_page() -> HTMLResponse:
-    return _html_page("momoney.html")
-
-
 @app.get("/api/momoney")
 async def momoney_state() -> dict:
     return await _dashboard_get("momoney")
@@ -1114,6 +1063,8 @@ def pfair_page() -> HTMLResponse:
 @app.get("/api/pfair")
 async def pfair_state() -> dict:
     return await _dashboard_get("pfair")
+
+
 
 
 def _forecast_brief(conn) -> dict:
@@ -1433,7 +1384,7 @@ def live(dep=Depends(reader)) -> dict:
 
 
 @app.get("/api/forecast")
-def forecast(tf: str = Query("5m", pattern=_TF_RE)) -> dict:
+def forecast(tf: str = Query(_DEFAULT_TF, pattern=_TF_RE)) -> dict:
     frame = _frame(tf)
     slot = _slot(frame)
     live = slot["collector"].live
@@ -1477,7 +1428,7 @@ def winner_min(days: int = Query(30, ge=1, le=400), dep=Depends(reader)) -> list
 
 
 @app.get("/api/patterns")
-def patterns(tf: str = Query("5m", pattern=_TF_RE)) -> dict:
+def patterns(tf: str = Query(_DEFAULT_TF, pattern=_TF_RE)) -> dict:
     tables = _slot(_frame(tf))["predictor"].tables or {}
     return {k: tables.get(k) for k in ("overall", "hour", "dow", "streak")}
 
@@ -1726,7 +1677,7 @@ def alerts_trend(tf: str = Query("all", pattern=_TF_ALL_RE)) -> dict:
 
 
 @app.get("/api/alerts/history")
-def alerts_history(tf: str = Query("5m", pattern=_TF_ALL_RE),
+def alerts_history(tf: str = Query(_DEFAULT_TF, pattern=_TF_ALL_RE),
                    limit: int = Query(0, ge=0, le=20000)) -> dict:
     """История уведомлений лидера режима. Пишутся в БД сразу при сигнале и хранятся постоянно.
     tf=all — все режимы; limit=0 — все строки за всё время, иначе последние N."""
@@ -1773,7 +1724,7 @@ def alerts_history(tf: str = Query("5m", pattern=_TF_ALL_RE),
 
 
 @app.get("/api/selection")
-def selection_log(tf: str = Query("5m", pattern=_TF_RE),
+def selection_log(tf: str = Query(_DEFAULT_TF, pattern=_TF_RE),
                   limit: int = Query(40, ge=1, le=200)) -> dict:
     """Текущий лидер режима и хронология отбора. Сама ставка отсюда не ставится."""
     frame = _frame(tf)
@@ -1806,25 +1757,10 @@ def selection_log(tf: str = Query("5m", pattern=_TF_RE),
 
 
 @app.get("/api/strategies")
-def strategies_report(tf: str = Query("5m", pattern=_TF_RE)) -> dict:
+def strategies_report(tf: str = Query(_DEFAULT_TF, pattern=_TF_RE)) -> dict:
     """Сравнение стратегий: пересчитывается в фоне раз в MAINTENANCE_EVERY секунд."""
     frame = _frame(tf)
     return _slot(frame).get("strategies") or strategies.evaluate([], tf=frame)
-
-
-@app.get("/api/exchange-rules")
-def exchange_rules_report() -> dict:
-    """fng_contrarian и nr7_breakout по окнам BTC. Автоставку не включает."""
-    cached = state.get("exchange_rules")
-    if cached:
-        return cached
-    return {
-        "pending": True,
-        "orders": False,
-        "generated_at": None,
-        "rules": [],
-        "note": "Разбор ещё считается. В ордера эти правила не идут.",
-    }
 
 
 @app.get("/api/effectiveness")

@@ -207,6 +207,7 @@ async function paint() {
     ["Оценка счёта", money(p.equity)],
     ["Итоговый PnL", signed(Number(p.equity || 75) - Number(p.start || 75))],
     ["Закрыто / открыто", `${signed(p.closedPnl)} / ${signed(p.openPnl)}`],
+    ["Комиссии Polymarket", money(p.feesPaid || 0)],
     ["Лимитки / открыто", `${(data.orders || []).length} / ${(p.open || []).length}`],
     ["Победы / пораж. / стопы", `${p.wins || 0} / ${p.losses || 0} / ${p.stops || 0}`],
   ];
