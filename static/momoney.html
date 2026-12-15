@@ -618,6 +618,7 @@ function renderFeeds(feeds, wsTicks, wsByFrame, fairMap) {
 
 async function paint() {
   const data = await fetch("/api/momoney", { cache: "no-store" }).then((response) => response.json());
+  if (data.pending) return;
   document.getElementById("feeds").innerHTML = renderFeeds(data.feeds, data.wsTicks, data.wsByFrame, data.fair);
   const split = data.split || {};
   const stats = [

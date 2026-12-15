@@ -258,6 +258,7 @@ function renderEdges(data) {
 
 async function paint() {
   const data = await fetch("/api/pinnacle", { cache: "no-store" }).then((r) => r.json());
+  if (data.pending) return;
   lastData = data;
   const paper = data.paper || {};
 

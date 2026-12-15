@@ -831,6 +831,7 @@ async def lifespan(app: FastAPI):
     state["collector"] = tfs[first]["collector"]
     state["predictor"] = tfs[first]["predictor"]
     tasks.append(asyncio.create_task(maintenance(clients, http)))
+    tasks.append(asyncio.create_task(_dashboard_loop()))
     tasks.append(asyncio.create_task(_strategies_loop()))
     tasks.append(asyncio.create_task(_exchange_rules_loop(http)))
     tasks.append(asyncio.create_task(_journal_loop()))
@@ -937,8 +938,8 @@ def _copy_secret_ok(request: Request) -> bool:
 
 
 @app.get("/api/copy")
-def copy_state() -> dict:
-    return CopyBook().summary()
+async def copy_state() -> dict:
+    return await _dashboard_get("copy")
 
 
 @app.post("/api/copy/commands")
@@ -990,15 +991,89 @@ async def live_copy_refresh() -> dict:
     return {"wallet": info, "state": await asyncio.to_thread(book.summary)}
 
 
+# Сводки считаются в фоне. Запрос страницы отдаёт уже готовый снимок и не ждёт
+# очередь потоков, в которой сидят циклы mo-money и копирования.
+_DASHBOARD_TTL = {
+    "momoney": 5.0,
+    "pfair": 5.0,
+    "copy": 5.0,
+    "barrier": 15.0,
+    "weather": 15.0,
+    "pinnacle": 15.0,
+}
+_dashboard_cache: dict[str, tuple[float, dict]] = {}
+_dashboard_locks: dict[str, asyncio.Lock] = {}
+
+
+def _dashboard_compute(name: str) -> dict:
+    if name == "momoney":
+        from app.momoney import MoMoneyBook
+        return MoMoneyBook().summary()
+    if name == "barrier":
+        from app.barrier_engine import dashboard_summary
+        return dashboard_summary()
+    if name == "weather":
+        from app.weather_engine import dashboard_summary
+        return dashboard_summary()
+    if name == "pinnacle":
+        from app.pinnacle_clv import dashboard_summary
+        return dashboard_summary()
+    if name == "pfair":
+        from app.pfair_v2 import PFairV2Book
+        return PFairV2Book().summary()
+    if name == "copy":
+        return CopyBook().summary()
+    raise KeyError(name)
+
+
+async def _dashboard_refresh(name: str) -> None:
+    lock = _dashboard_locks.setdefault(name, asyncio.Lock())
+    cached = _dashboard_cache.get(name)
+    if lock.locked() and cached is not None:
+        return
+    async with lock:
+        cached = _dashboard_cache.get(name)
+        if cached is not None and time.time() - cached[0] < _DASHBOARD_TTL[name]:
+            return
+        try:
+            data = await asyncio.to_thread(_dashboard_compute, name)
+            _dashboard_cache[name] = (time.time(), data)
+        except Exception:
+            log.warning("сводка %s не обновлена", name, exc_info=True)
+
+
+async def _dashboard_loop() -> None:
+    await asyncio.sleep(1)
+    while True:
+        now = time.time()
+        for name, ttl in _DASHBOARD_TTL.items():
+            cached = _dashboard_cache.get(name)
+            if cached is None or now - cached[0] >= ttl:
+                await _dashboard_refresh(name)
+        await asyncio.sleep(1)
+
+
+def _dashboard_view(name: str) -> dict | None:
+    cached = _dashboard_cache.get(name)
+    return None if cached is None else cached[1]
+
+
+async def _dashboard_get(name: str) -> dict:
+    cached = _dashboard_view(name)
+    if cached is not None:
+        return cached
+    asyncio.create_task(_dashboard_refresh(name))
+    return {"pending": True}
+
+
 @app.get("/momoney")
 def momoney_page() -> HTMLResponse:
     return _html_page("momoney.html")
 
 
 @app.get("/api/momoney")
-def momoney_state() -> dict:
-    from app.momoney import MoMoneyBook
-    return MoMoneyBook().summary()
+async def momoney_state() -> dict:
+    return await _dashboard_get("momoney")
 
 
 @app.get("/pinnacle")
@@ -1007,9 +1082,8 @@ def pinnacle_page() -> HTMLResponse:
 
 
 @app.get("/api/pinnacle")
-def pinnacle_state() -> dict:
-    from app.pinnacle_clv import dashboard_summary
-    return dashboard_summary()
+async def pinnacle_state() -> dict:
+    return await _dashboard_get("pinnacle")
 
 
 @app.get("/weather")
@@ -1018,9 +1092,8 @@ def weather_page() -> HTMLResponse:
 
 
 @app.get("/api/weather")
-def weather_state() -> dict:
-    from app.weather_engine import dashboard_summary
-    return dashboard_summary()
+async def weather_state() -> dict:
+    return await _dashboard_get("weather")
 
 
 @app.get("/barrier")
@@ -1029,9 +1102,8 @@ def barrier_page() -> HTMLResponse:
 
 
 @app.get("/api/barrier")
-def barrier_state() -> dict:
-    from app.barrier_engine import dashboard_summary
-    return dashboard_summary()
+async def barrier_state() -> dict:
+    return await _dashboard_get("barrier")
 
 
 @app.get("/pfair")
@@ -1040,9 +1112,8 @@ def pfair_page() -> HTMLResponse:
 
 
 @app.get("/api/pfair")
-def pfair_state() -> dict:
-    from app.pfair_v2 import PFairV2Book
-    return PFairV2Book().summary()
+async def pfair_state() -> dict:
+    return await _dashboard_get("pfair")
 
 
 def _forecast_brief(conn) -> dict:

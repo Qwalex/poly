@@ -180,6 +180,7 @@ function table(columns, rows, empty = "Пока пусто.") {
 
 async function paint() {
   const data = await fetch("/api/barrier", { cache: "no-store" }).then((r) => r.json());
+  if (data.pending) return;
   const p = data.paper || {};
   const spots = Object.entries(data.spots || {}).map(([k, v]) => `${k}: $${Number(v).toLocaleString("en-US")}`).join(" · ");
   const ageText = data.ageSec == null ? "нет данных" : `${data.ageSec} с назад (${hms(data.lastTs)})`;

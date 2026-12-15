@@ -191,6 +191,7 @@ async function paint() {
     const res = await fetch("/api/weather", { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    if (data.pending) return;
     const p = data.paper || {};
   const ageText = data.ageSec == null ? "нет данных" : `${data.ageSec} с назад (${hms(data.lastTs)})`;
   document.getElementById("status-bar").innerHTML = `

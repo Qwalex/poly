@@ -421,6 +421,7 @@ async function paint() {
   const res = await fetch("/api/pfair", { cache: "no-store" });
   if (!res.ok) throw new Error("HTTP " + res.status);
   const data = await res.json();
+  if (data.pending) return;
 
   document.getElementById("feeds").innerHTML = renderFeeds(data);
   document.getElementById("equity-now").textContent = money(data.equity);

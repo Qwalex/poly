@@ -184,6 +184,7 @@ function table(columns, rows, empty = "Пока пусто.") {
 
 async function paint() {
   const data = await fetch("/api/copy", { cache: "no-store" }).then((r) => r.json());
+  if (data.pending) return;
   const leaders = data.leaders || [];
   document.getElementById("leader").innerHTML = leaders.map((l) => {
     const url = `https://polymarket.com/profile/${l.wallet}`;
