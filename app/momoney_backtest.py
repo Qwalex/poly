@@ -821,8 +821,14 @@ def sim_fair_live(
     min_sigma: float = 1.0,
     entry_lo: float = momoney.FAIR_ENTRY_LO,
     entry_hi: float = momoney.FAIR_ENTRY_HI,
+    max_vol_ratio: float | None = None,
+    no_entry: bool = False,
 ) -> dict | None:
-    """Точный симулятор боевой next_actions_fair с честной задержкой latency_ms, IV-калибровкой и стопом 30 с."""
+    """Точный симулятор боевой next_actions_fair с честной задержкой latency_ms, IV-калибровкой и стопом 30 с.
+
+    max_vol_ratio: новые входы запрещены, пока реализованная σ₁с / подразумеваемая σ (IV) выше порога.
+    no_entry: окно целиком без новых входов (пауза после стопа).
+    """
     if strike is None or strike <= 0:
         return None
     coin = frame.split("-", 1)[0] if "-" in frame else "btc"
@@ -944,6 +950,22 @@ def sim_fair_live(
             entry_hi=entry_hi,
         )
 
+        # Фильтр режима: на плоском окне не открываем новую первую ногу.
+        if momoney._invested(state) <= 1e-9:
+            block = no_entry
+            if not block and max_vol_ratio is not None and use_iv and iv_tracker is not None and iv_tracker.is_warm(coin):
+                # σ без пола MIN_SIGMA_BY_COIN: иначе у XRP/SOL пол выше реальной σ₁с и фильтр режет всё.
+                free_sig = _estimate_sigma_1s(btc_seconds, min_sigma=1e-12)
+                if len(btc_seconds) >= 30 and sig > 0 and free_sig / sig > max_vol_ratio:
+                    block = True
+            if block:
+                actions["snipe"] = None
+                actions["places"] = []
+                actions["place"] = None
+                for o in open_orders:
+                    if o.get("cancel_at") is None and o["id"] not in {oid for oid, _ in actions["cancel"]}:
+                        actions["cancel"].append((o["id"], "фильтр режима"))
+
         # Подтверждение глубокого стоп-выхода >= STOP_CONFIRM_SEC непрерывно.
         if actions["stop_sell"] is not None:
             stop_since = ts if stop_since is None else stop_since
@@ -957,7 +979,7 @@ def sim_fair_live(
                 net_proc, _sf = taker_sell_net_proceeds(momoney._shares(state, ss["side"]), float(ss["price"]), fee_rate_for_frame(frame))
                 pnl = net_proc - cost - fees
                 tot_cost = cost + fees
-                return {"cost": tot_cost, "pnl": pnl, "ret": pnl / tot_cost, "paired": False, "pair_pnl": 0.0, "dir_pnl": pnl}
+                return {"cost": tot_cost, "pnl": pnl, "ret": pnl / tot_cost, "paired": False, "pair_pnl": 0.0, "dir_pnl": pnl, "stopped": True}
         else:
             stop_since = None
 
@@ -1024,6 +1046,8 @@ def evaluate_ws_fair_live(
     entry_lo: float = momoney.FAIR_ENTRY_LO,
     entry_hi: float = momoney.FAIR_ENTRY_HI,
     fok_edge: float = momoney.FOK_SNIPE_EDGE,
+    max_vol_ratio: float | None = None,
+    cooldown_windows: int = 0,
 ) -> dict:
     """Хронологическая оценка боевой fair_maker (2/3 подбор / 1/3 проверка, каузальные σ и IV)."""
     coin = frame.split("-", 1)[0] if "-" in frame else "btc"
@@ -1034,6 +1058,7 @@ def evaluate_ws_fair_live(
     iv_tracker = momoney.ImpliedVolTracker()
     train_res: list[dict] = []
     test_res: list[dict] = []
+    cooldown_left = 0
 
     for idx, (st, out, ticks, meta) in enumerate(ws_windows):
         ptb = meta.get("price_to_beat")
@@ -1064,7 +1089,13 @@ def evaluate_ws_fair_live(
             entry_lo=entry_lo,
             entry_hi=entry_hi,
             fok_edge=fok_edge,
+            max_vol_ratio=max_vol_ratio,
+            no_entry=cooldown_left > 0,
         )
+        if cooldown_left > 0:
+            cooldown_left -= 1
+        if res is not None and res.get("stopped"):
+            cooldown_left = int(cooldown_windows)
         if res is not None:
             if idx < cut:
                 train_res.append(res)
@@ -1103,6 +1134,16 @@ HYPO_GRID = (
     ("коридор 0.30-0.68, БЕЗ FOK", dict(entry_lo=0.30, entry_hi=0.68, allow_fok=False, fok_edge=0.03)),
     ("коридор 0.30-0.68, FOK 0.06", dict(entry_lo=0.30, entry_hi=0.68, allow_fok=True, fok_edge=0.06)),
     ("коридор 0.25-0.70, БЕЗ FOK", dict(entry_lo=0.25, entry_hi=0.70, allow_fok=False, fok_edge=0.03)),
+)
+
+REGIME_GRID = (
+    ("база", dict()),
+    ("σ_real/IV ≤ 2.0", dict(max_vol_ratio=2.0)),
+    ("σ_real/IV ≤ 1.5", dict(max_vol_ratio=1.5)),
+    ("σ_real/IV ≤ 1.2", dict(max_vol_ratio=1.2)),
+    ("пауза 1 окно после стопа", dict(cooldown_windows=1)),
+    ("пауза 2 окна после стопа", dict(cooldown_windows=2)),
+    ("σ≤1.5 + пауза 1", dict(max_vol_ratio=1.5, cooldown_windows=1)),
 )
 
 
@@ -1305,6 +1346,7 @@ def main() -> None:
     parser.add_argument("--frames", type=str, default="", help="Фильтр фреймов через запятую (например: 15m,1h,eth-15m,sol-15m,xrp-15m)")
     parser.add_argument("--self-check", action="store_true", help="Прогнать внутреннюю самопроверку и выйти")
     parser.add_argument("--hypo", action="store_true", help="Сетка гипотез fair_live (коридор входа, FOK) только по торгуемым 1h-рынкам")
+    parser.add_argument("--regime", action="store_true", help="Сетка фильтров режима fair_live (σ_real/IV, пауза после стопа) по торгуемым 1h-рынкам")
     args = parser.parse_args()
 
     _self_check()
@@ -1333,6 +1375,17 @@ def main() -> None:
     if args.frames.strip():
         wanted = {item.strip() for item in args.frames.split(",") if item.strip()}
         targets = [t for t in targets if t[0] in wanted]
+
+    if args.regime:
+        targets = [t for t in targets if t[0] in momoney.TRADE_FRAMES]
+        print(f"=== Фильтры режима fair_live 60 мс (каталог: {data_dir}) ===")
+        for frame, span_sec, poly_db in targets:
+            ws_windows = load_ws_windows(db_mo, poly_db, frame, span_sec)
+            print(f"\n--- {frame}: окон ws_ticks {len(ws_windows)} ---")
+            for tag, kw in REGIME_GRID:
+                ev = evaluate_ws_fair_live(ws_windows, span_sec, latency_ms=60, frame=frame, use_iv=True, allow_stop=True, **kw)
+                _print_row(tag, ev, is_ws=True)
+        return
 
     if args.hypo:
         targets = [t for t in targets if t[0] in momoney.TRADE_FRAMES]
