@@ -819,6 +819,8 @@ def sim_fair_live(
     sigma_seed: deque[tuple[int, float]] | None = None,
     iv_tracker: momoney.ImpliedVolTracker | None = None,
     min_sigma: float = 1.0,
+    entry_lo: float = momoney.FAIR_ENTRY_LO,
+    entry_hi: float = momoney.FAIR_ENTRY_HI,
 ) -> dict | None:
     """Точный симулятор боевой next_actions_fair с честной задержкой latency_ms, IV-калибровкой и стопом 30 с."""
     if strike is None or strike <= 0:
@@ -938,6 +940,8 @@ def sim_fair_live(
             allow_fok=allow_fok,
             allow_stop=allow_stop,
             pair_max_override=pair_max_override,
+            entry_lo=entry_lo,
+            entry_hi=entry_hi,
         )
 
         # Подтверждение глубокого стоп-выхода >= STOP_CONFIRM_SEC непрерывно.
@@ -1017,6 +1021,9 @@ def evaluate_ws_fair_live(
     allow_fok: bool = True,
     allow_stop: bool = True,
     pair_max_override: float | None = None,
+    entry_lo: float = momoney.FAIR_ENTRY_LO,
+    entry_hi: float = momoney.FAIR_ENTRY_HI,
+    fok_edge: float = momoney.FOK_SNIPE_EDGE,
 ) -> dict:
     """Хронологическая оценка боевой fair_maker (2/3 подбор / 1/3 проверка, каузальные σ и IV)."""
     coin = frame.split("-", 1)[0] if "-" in frame else "btc"
@@ -1054,6 +1061,9 @@ def evaluate_ws_fair_live(
             sigma_seed=sigma_seed,
             iv_tracker=iv_tracker,
             min_sigma=min_sig,
+            entry_lo=entry_lo,
+            entry_hi=entry_hi,
+            fok_edge=fok_edge,
         )
         if res is not None:
             if idx < cut:
@@ -1083,6 +1093,17 @@ def evaluate_ws_fair_live(
         "confirmed": bool(train_ok and test_ok),
         "test_only_positive": bool((not train_ok) and test_ok),
     }
+
+
+HYPO_GRID = (
+    ("база: 0.15-0.85, FOK 0.03", dict(entry_lo=0.15, entry_hi=0.85, allow_fok=True, fok_edge=0.03)),
+    ("коридор 0.30-0.68, FOK 0.03", dict(entry_lo=0.30, entry_hi=0.68, allow_fok=True, fok_edge=0.03)),
+    ("коридор 0.25-0.70, FOK 0.03", dict(entry_lo=0.25, entry_hi=0.70, allow_fok=True, fok_edge=0.03)),
+    ("база 0.15-0.85, БЕЗ FOK", dict(entry_lo=0.15, entry_hi=0.85, allow_fok=False, fok_edge=0.03)),
+    ("коридор 0.30-0.68, БЕЗ FOK", dict(entry_lo=0.30, entry_hi=0.68, allow_fok=False, fok_edge=0.03)),
+    ("коридор 0.30-0.68, FOK 0.06", dict(entry_lo=0.30, entry_hi=0.68, allow_fok=True, fok_edge=0.06)),
+    ("коридор 0.25-0.70, БЕЗ FOK", dict(entry_lo=0.25, entry_hi=0.70, allow_fok=False, fok_edge=0.03)),
+)
 
 
 def evaluate_ws_fair_maker(
@@ -1283,6 +1304,7 @@ def main() -> None:
     parser.add_argument("--ws-only", action="store_true", help="Прогонять только субсекундные ws_ticks (быстро по всем 17 рынкам)")
     parser.add_argument("--frames", type=str, default="", help="Фильтр фреймов через запятую (например: 15m,1h,eth-15m,sol-15m,xrp-15m)")
     parser.add_argument("--self-check", action="store_true", help="Прогнать внутреннюю самопроверку и выйти")
+    parser.add_argument("--hypo", action="store_true", help="Сетка гипотез fair_live (коридор входа, FOK) только по торгуемым 1h-рынкам")
     args = parser.parse_args()
 
     _self_check()
@@ -1311,6 +1333,17 @@ def main() -> None:
     if args.frames.strip():
         wanted = {item.strip() for item in args.frames.split(",") if item.strip()}
         targets = [t for t in targets if t[0] in wanted]
+
+    if args.hypo:
+        targets = [t for t in targets if t[0] in momoney.TRADE_FRAMES]
+        print(f"=== Сетка гипотез fair_live 60 мс (каталог: {data_dir}) ===")
+        for frame, span_sec, poly_db in targets:
+            ws_windows = load_ws_windows(db_mo, poly_db, frame, span_sec)
+            print(f"\n--- {frame}: окон ws_ticks {len(ws_windows)} ---")
+            for tag, kw in HYPO_GRID:
+                ev = evaluate_ws_fair_live(ws_windows, span_sec, latency_ms=60, frame=frame, use_iv=True, allow_stop=True, **kw)
+                _print_row(tag, ev, is_ws=True)
+        return
 
     print(f"=== Бэктестер momoney (read-only, каталог: {data_dir}) ===")
     print("Правило подтверждения: подбор (2/3) roi_lo > 0 И проверка (1/3) n >= 30, roi_lo > 0 (на ws_ticks).")
