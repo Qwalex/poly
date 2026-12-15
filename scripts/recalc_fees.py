@@ -78,7 +78,24 @@ def compute(conn: sqlite3.Connection):
 
 
 
+def make_backup(name: str) -> str:
+    """Бэкап отдельным соединением ДО записывающей транзакции (иначе backup() блокируется)."""
+    src = sqlite3.connect(os.path.join(DATA_DIR, f"{name}.sqlite"), timeout=60)
+    backup = os.path.join(DATA_DIR, f"{name}.pre_fee_backup.sqlite")
+    if os.path.exists(backup):
+        if os.path.getsize(backup) > 0:
+            src.close()
+            return backup  # исходный бэкап уже есть, не затираем
+        os.remove(backup)
+    dst = sqlite3.connect(backup)
+    src.backup(dst)
+    dst.close()
+    src.close()
+    return backup
+
+
 def recalc(name: str, apply: bool) -> None:
+    backup = make_backup(name) if apply else None
     conn = sqlite3.connect(os.path.join(DATA_DIR, f"{name}.sqlite"), timeout=60)
     conn.row_factory = sqlite3.Row
     conn.execute("begin immediate")
@@ -98,13 +115,6 @@ def recalc(name: str, apply: bool) -> None:
     if not apply:
         conn.rollback()
         return
-
-    backup = os.path.join(DATA_DIR, f"{name}.pre_fee_backup.sqlite")
-    if os.path.exists(backup):
-        os.remove(backup)
-    bconn = sqlite3.connect(backup)
-    conn.backup(bconn)
-    bconn.close()
 
     for p in positions:
         if p["new_fee"] > 0:
