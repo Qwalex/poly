@@ -653,19 +653,20 @@ async def _effectiveness_loop() -> None:
 
 async def _copy_loop(client: PolymarketClient) -> None:
     """Переоценка и резолв бумажных и реальных копий."""
-    from app.live_copy import LiveCopyBook
+    from app.live_copy import all_live_books
     book = CopyBook()
-    live_book = LiveCopyBook()
+    live_books = all_live_books()
     tick = 0
     while True:
         await asyncio.sleep(60)
         tick += 1
-        try:
-            await asyncio.to_thread(live_book.settle)
-            if tick == 1 or tick % 5 == 0:
-                await asyncio.to_thread(live_book.refresh_wallet)
-        except Exception:
-            log.info("реальное копирование: ошибка обновления статуса")
+        for live_book in live_books:
+            try:
+                await asyncio.to_thread(live_book.settle)
+                if tick == 1 or tick % 5 == 0:
+                    await asyncio.to_thread(live_book.refresh_wallet)
+            except Exception:
+                log.info("реальное копирование: ошибка обновления статуса счёта %s", live_book.account_id)
         try:
             opens = await asyncio.to_thread(book.open_positions)
             if not opens:
@@ -903,12 +904,18 @@ async def copy_commands(request: Request) -> dict:
     tokens = [str(c.get("tokenId") or c.get("token_id") or "").strip() for c in batch if isinstance(c, dict)]
     quotes = await asyncio.to_thread(fetch_clob_quotes, [t for t in tokens if t])
     results = await asyncio.to_thread(CopyBook().apply, batch, quotes, True)
+    live_results: list[dict] = []
     try:
-        from app.live_copy import LiveCopyBook
-        live_results = await asyncio.to_thread(LiveCopyBook().apply, batch, quotes)
+        from app.live_copy import all_live_books
+        for live_book in all_live_books():
+            try:
+                part = await asyncio.to_thread(live_book.apply, batch, quotes)
+            except Exception:
+                log.exception("live_copy apply failed for account %s", live_book.account_id)
+                continue
+            live_results.extend(part)
     except Exception:
         log.exception("live_copy apply failed")
-        live_results = []
     return {"results": results, "liveResults": live_results}
 
 
@@ -917,24 +924,31 @@ def live_copy_page() -> HTMLResponse:
     return _html_page("live.html")
 
 
+def _live_account_id(raw: str | None) -> str:
+    key = str(raw or "1").strip() or "1"
+    return key if key in ("1", "2") else "1"
+
+
 @app.get("/api/live-copy")
-def live_copy_state() -> dict:
-    from app.live_copy import LiveCopyBook
-    return LiveCopyBook().summary()
+def live_copy_state(account: str = "1") -> dict:
+    from app.live_copy import book_for
+    return book_for(_live_account_id(account)).summary()
 
 
 @app.post("/api/live-copy/toggle")
-async def live_copy_toggle(request: Request) -> dict:
-    from app.live_copy import LiveCopyBook
+async def live_copy_toggle(request: Request, account: str = "1") -> dict:
+    from app.live_copy import book_for
     body = await request.json()
     enabled = bool(body.get("enabled")) if isinstance(body, dict) else False
-    return await asyncio.to_thread(LiveCopyBook().set_enabled, enabled)
+    if isinstance(body, dict) and body.get("account"):
+        account = str(body.get("account"))
+    return await asyncio.to_thread(book_for(_live_account_id(account)).set_enabled, enabled)
 
 
 @app.post("/api/live-copy/refresh")
-async def live_copy_refresh() -> dict:
-    from app.live_copy import LiveCopyBook
-    book = LiveCopyBook()
+async def live_copy_refresh(account: str = "1") -> dict:
+    from app.live_copy import book_for
+    book = book_for(_live_account_id(account))
     info = await asyncio.to_thread(book.refresh_wallet)
     await asyncio.to_thread(book.settle)
     return {"wallet": info, "state": await asyncio.to_thread(book.summary)}

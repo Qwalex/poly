@@ -17,6 +17,7 @@ import os
 import sqlite3
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -83,6 +84,10 @@ DEFAULT_LEADER_WALLET = "0x92839e2d4f467ae41dc141913585afad1d474277"
 DEFAULT_LEADER_NAME = "wangyou1288"
 DEFAULT_LEADER_SLOT = "paper-4"
 DEFAULT_BUDGET = 20.0
+WEATHER_LEADER_WALLET = "0x65f7226a82e093e5115e47ec2f4f7e733cd28b98"
+WEATHER_LEADER_NAME = "0x65f7226a (City Weather)"
+WEATHER_BUDGET = 40.0
+WEATHER_BUDGET_CAP = 50.0
 MIN_STAKE = 1.05          # $1.00 минимум CLOB V2 + буфер $0.05 на комиссию/округление
 ACCUM_FLOOR = 0.75        # на $20 округляем долю >= $0.75 до MIN_STAKE, чтобы не пропускать входы
 MAX_POS_SHARE = 0.35      # макс. 35% бюджета на один токен (чтобы 5× conviction-ставка лидера не обрезалась)
@@ -100,7 +105,79 @@ _INIT_LOCK = threading.Lock()
 _INITIALIZED: set[str] = set()
 _PATH_LOCKS: dict[str, threading.Lock] = {}
 _EXCHANGE_LOCK = threading.Lock()
-_EXCHANGE_SINGLETON = None
+_EXCHANGES: dict[str, Any] = {}
+
+
+@dataclass(frozen=True)
+class LiveAccount:
+    """Один реальный счёт: своя база, свой лидер и свой кошелёк Polymarket."""
+
+    id: str
+    db_name: str
+    leader_wallet: str
+    leader_name: str
+    leader_slot: str
+    env_suffix: str
+    label: str
+    max_pos_share: float
+    max_event_share: float
+    max_event_positions: int
+
+
+def live_accounts() -> dict[str, LiveAccount]:
+    return {
+        "1": LiveAccount(
+            id="1",
+            db_name="live_copy.sqlite",
+            leader_wallet=DEFAULT_LEADER_WALLET,
+            leader_name=DEFAULT_LEADER_NAME,
+            leader_slot=DEFAULT_LEADER_SLOT,
+            env_suffix="",
+            label="Счёт 1 · wangyou1288",
+            max_pos_share=MAX_POS_SHARE,
+            max_event_share=MAX_EVENT_SHARE,
+            max_event_positions=MAX_EVENT_POSITIONS,
+        ),
+        "2": LiveAccount(
+            id="2",
+            db_name="live_copy_2.sqlite",
+            leader_wallet=WEATHER_LEADER_WALLET,
+            leader_name=WEATHER_LEADER_NAME,
+            leader_slot="paper-2",
+            env_suffix="_2",
+            label="Счёт 2 · City Weather",
+            max_pos_share=0.15,
+            max_event_share=0.25,
+            max_event_positions=MAX_EVENT_POSITIONS,
+        ),
+    }
+
+
+def account_budget(account_id: str) -> float:
+    """Бюджет счёта 2 читается из LIVE_COPY_2_BUDGET и не поднимается выше $50."""
+    if str(account_id) != "2":
+        return DEFAULT_BUDGET
+    raw = (os.environ.get("LIVE_COPY_2_BUDGET") or "").strip()
+    try:
+        value = float(raw) if raw else WEATHER_BUDGET
+    except ValueError:
+        value = WEATHER_BUDGET
+    if not math.isfinite(value):
+        value = WEATHER_BUDGET
+    return max(MIN_STAKE, min(WEATHER_BUDGET_CAP, value))
+
+
+def account_choices() -> list[dict]:
+    return [
+        {
+            "id": spec.id,
+            "label": spec.label,
+            "leader": spec.leader_name,
+            "wallet": spec.leader_wallet,
+            "budget": account_budget(spec.id),
+        }
+        for spec in live_accounts().values()
+    ]
 
 
 def _lock_for(path: Path) -> threading.Lock:
@@ -131,21 +208,27 @@ def _signal_age_sec(traded_at: Any) -> float | None:
         return None
 
 
-def db_path() -> Path:
-    raw = os.environ.get("LIVE_COPY_DB")
-    if raw:
-        return Path(raw)
+def db_path(name: str | None = None) -> Path:
+    """Первый счёт по-прежнему уважает LIVE_COPY_DB. Второй файл живёт рядом и не подменяется."""
+    if name is None:
+        raw = os.environ.get("LIVE_COPY_DB")
+        if raw:
+            return Path(raw)
+        name = "live_copy.sqlite"
     data = Path(os.environ.get("POLY_DATA_DIR") or (Path(__file__).resolve().parent.parent / "data"))
-    return data / "live_copy.sqlite"
+    return data / name
 
 
-def get_exchange():
-    global _EXCHANGE_SINGLETON
+def get_exchange(env_suffix: str = ""):
+    """Отдельный клиент CLOB на каждый кошелёк. Ключи первого счёта не уходят во второй."""
+    suffix = str(env_suffix or "")
     with _EXCHANGE_LOCK:
-        if _EXCHANGE_SINGLETON is None:
+        client = _EXCHANGES.get(suffix)
+        if client is None:
             from app.trading import Exchange
-            _EXCHANGE_SINGLETON = Exchange()
-        return _EXCHANGE_SINGLETON
+            client = Exchange(env_suffix=suffix)
+            _EXCHANGES[suffix] = client
+        return client
 
 
 _FAIL_DECISIONS = frozenset({"rejected", "error", "unconfirmed", "skipped"})
@@ -181,9 +264,10 @@ def fill_text(
     price: float,
     leader: float | None,
     delayed: bool = False,
+    prefix: str = "",
 ) -> str:
     head = "Живая копия: отложенный ордер исполнился" if delayed else f"Живая копия: купил {side or 'BUY'}"
-    lines = [head, _clip_market(title, outcome), f"{float(stake):.2f} $ @ {float(price):.3f}"]
+    lines = [f"{prefix}{head}", _clip_market(title, outcome), f"{float(stake):.2f} $ @ {float(price):.3f}"]
     if leader is not None:
         try:
             leader_px = float(leader)
@@ -196,10 +280,10 @@ def fill_text(
     return "\n".join(lines)
 
 
-def fail_text(*, title: str, outcome: str, reason: str) -> str:
+def fail_text(*, title: str, outcome: str, reason: str, prefix: str = "") -> str:
     why = _safe_reason(reason) or "без текста"
     return "\n".join([
-        "Живая копия: ордер не исполнен",
+        f"{prefix}Живая копия: ордер не исполнен",
         _clip_market(title, outcome),
         f"причина: {why}",
     ])
@@ -213,17 +297,19 @@ def settle_text(
     stake: float,
     proceeds: float,
     won: bool,
+    prefix: str = "",
 ) -> str:
     word = "выигрыш" if won else "проигрыш"
     return "\n".join([
-        f"Живая копия: {word} {float(pnl):+.2f} $",
+        f"{prefix}Живая копия: {word} {float(pnl):+.2f} $",
         _clip_market(title, outcome),
         f"ставка {float(stake):.2f} $ · выплата {float(proceeds):.2f} $",
     ])
 
 
-def toggle_text(enabled: bool) -> str:
-    return "Живая копия: включена" if enabled else "Живая копия: на паузе"
+def toggle_text(enabled: bool, prefix: str = "") -> str:
+    word = "включена" if enabled else "на паузе"
+    return f"{prefix}Живая копия: {word}"
 
 
 def _deliver(text: str) -> None:
@@ -240,10 +326,25 @@ def _ping(text: str) -> None:
 
 
 class LiveCopyBook:
-    """Изолированная книга реальной торговли по одному (или списку) проверенному лидеру."""
+    """Изолированная книга реальной торговли по одному проверенному лидеру.
 
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = path or db_path()
+    account="1" — wangyou1288 и live_copy.sqlite.
+    account="2" — City Weather и live_copy_2.sqlite. Истории счетов не смешиваются.
+    """
+
+    def __init__(self, path: Path | None = None, account: str = "1") -> None:
+        spec = live_accounts().get(str(account or "1"), live_accounts()["1"])
+        self.account_id = spec.id
+        self.spec = spec
+        self.max_pos_share = spec.max_pos_share
+        self.max_event_share = spec.max_event_share
+        self.max_event_positions = spec.max_event_positions
+        if path is not None:
+            self.path = path
+        elif spec.id == "1":
+            self.path = db_path()
+        else:
+            self.path = db_path(spec.db_name)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = _lock_for(self.path)
         key = str(self.path.resolve())
@@ -341,7 +442,13 @@ class LiveCopyBook:
                 """insert or ignore into config (
                      id, enabled, budget, leader_wallet, leader_name, leader_slot, started_at
                    ) values (1, 1, ?, ?, ?, ?, ?)""",
-                (DEFAULT_BUDGET, DEFAULT_LEADER_WALLET, DEFAULT_LEADER_NAME, DEFAULT_LEADER_SLOT, now),
+                (
+                    account_budget(self.account_id),
+                    self.spec.leader_wallet,
+                    self.spec.leader_name,
+                    self.spec.leader_slot,
+                    now,
+                ),
             )
             if conn.execute("select count(*) from equity_snapshots").fetchone()[0] == 0:
                 cfg = conn.execute("select budget, started_at from config where id = 1").fetchone()
@@ -350,6 +457,12 @@ class LiveCopyBook:
                     "insert into equity_snapshots (observed_at, cash, equity, wallet_balance) values (?, ?, ?, null)",
                     (cfg["started_at"], b, b),
                 )
+
+    def _prefix(self) -> str:
+        """Первый счёт пишет как раньше. Второй помечает сообщения, чтобы их не спутать."""
+        if self.account_id == "1":
+            return ""
+        return f"[Счёт {self.account_id} · {self.spec.leader_name}] "
 
     def _cfg(self, conn: sqlite3.Connection) -> dict:
         row = conn.execute("select * from config where id = 1").fetchone()
@@ -382,12 +495,12 @@ class LiveCopyBook:
     def set_enabled(self, enabled: bool) -> dict:
         with self._lock, self._connect() as conn:
             conn.execute("update config set enabled = ? where id = 1", (1 if enabled else 0,))
-        _ping(toggle_text(enabled))
+        _ping(toggle_text(enabled, prefix=self._prefix()))
         return self.summary()
 
     def refresh_wallet(self, exchange: Any | None = None) -> dict:
         """Обновляет реальный баланс USDC и allowance кошелька Polymarket (ордер не ставит)."""
-        ex = exchange or get_exchange()
+        ex = exchange or get_exchange(self.spec.env_suffix)
         info = ex.balance_now()
         now = _now()
         with self._lock, self._connect() as conn:
@@ -516,7 +629,7 @@ class LiveCopyBook:
             is_open = open_row is not None and open_row["status"] == "open"
             already_stake = float(open_row["stake"]) if is_open else 0.0
 
-            max_pos = _cents(max(MIN_STAKE, equity * MAX_POS_SHARE))
+            max_pos = _cents(max(MIN_STAKE, equity * self.max_pos_share))
             room_pos = max(0.0, max_pos - already_stake)
             if room_pos + 1e-9 < MIN_STAKE:
                 return _log_skip("pos_cap", f"лимит на позицию ({max_pos:.2f} $)")
@@ -537,9 +650,9 @@ class LiveCopyBook:
                     ev_cnt += 1
                     cur_px = float(mk) if mk is not None else float(er["price"])
                     ev_stake += min(float(er["stake"]), float(er["shares"]) * cur_px)
-                if not is_open and ev_cnt >= MAX_EVENT_POSITIONS:
+                if not is_open and ev_cnt >= self.max_event_positions:
                     return _log_skip("event_cap", f"уже {ev_cnt} активных позиций в этом событии")
-                max_event = _cents(max(MIN_STAKE, equity * MAX_EVENT_SHARE))
+                max_event = _cents(max(MIN_STAKE, equity * self.max_event_share))
                 room_event = max(0.0, max_event - (ev_stake + already_stake))
                 if room_event + 1e-9 < MIN_STAKE:
                     return _log_skip("event_cap", f"лимит на событие ({max_event:.2f} $)")
@@ -593,7 +706,7 @@ class LiveCopyBook:
             }
 
         # Фаза 2: реальный вызов Polymarket CLOB (вне блокировки SQLite)
-        ex = exchange or get_exchange()
+        ex = exchange or get_exchange(self.spec.env_suffix)
         order_id = ""
         fill_price = None
         filled_usd = 0.0
@@ -708,9 +821,12 @@ class LiveCopyBook:
                 stake=filled_usd,
                 price=fill_price if fill_price else plan["ask_px"],
                 leader=leader_price,
+                prefix=self._prefix(),
             ))
         elif decision in _FAIL_DECISIONS:
-            _ping(fail_text(title=plan["title"], outcome=plan["outcome"], reason=reason))
+            _ping(fail_text(
+                title=plan["title"], outcome=plan["outcome"], reason=reason, prefix=self._prefix(),
+            ))
 
         return {
             "dedupeKey": key,
@@ -781,7 +897,7 @@ class LiveCopyBook:
             ]
         if not suspect:
             return 0
-        ex = exchange or get_exchange()
+        ex = exchange or get_exchange(self.spec.env_suffix)
         recovered = 0
         for row in suspect:
             found = self._confirm_order_fill(ex, row["order_id"], attempts=1, pause_s=0.0)
@@ -819,6 +935,7 @@ class LiveCopyBook:
                 price=px,
                 leader=row.get("leader_price"),
                 delayed=True,
+                prefix=self._prefix(),
             ))
             recovered += 1
         return recovered
@@ -867,6 +984,7 @@ class LiveCopyBook:
                         stake=float(r["stake"]),
                         proceeds=proceeds,
                         won=payout_px >= 0.5,
+                        prefix=self._prefix(),
                     ))
                     settled += 1
                     continue
@@ -923,6 +1041,9 @@ class LiveCopyBook:
         curve.append({"observed_at": _now(), "equity": round(equity, 2)})
 
         return {
+            "account": self.account_id,
+            "label": self.spec.label,
+            "accounts": account_choices(),
             "enabled": bool(int(cfg["enabled"])),
             "budget": round(budget, 2),
             "start": round(budget, 2),
@@ -945,9 +1066,9 @@ class LiveCopyBook:
             },
             "limits": {
                 "minStake": MIN_STAKE,
-                "maxPosShare": MAX_POS_SHARE,
-                "maxEventShare": MAX_EVENT_SHARE,
-                "maxEventPositions": MAX_EVENT_POSITIONS,
+                "maxPosShare": self.max_pos_share,
+                "maxEventShare": self.max_event_share,
+                "maxEventPositions": self.max_event_positions,
                 "maxSlippage": MAX_SLIPPAGE,
                 "buyMinPx": BUY_MIN_PX,
                 "buyMaxPx": BUY_MAX_PX,
@@ -959,6 +1080,17 @@ class LiveCopyBook:
             "orders": recent,
             "curve": curve,
         }
+
+
+def book_for(account: str | None = None) -> LiveCopyBook:
+    key = str(account or "1").strip() or "1"
+    if key not in live_accounts():
+        key = "1"
+    return LiveCopyBook(account=key)
+
+
+def all_live_books() -> list[LiveCopyBook]:
+    return [LiveCopyBook(account=key) for key in live_accounts()]
 
 
 def _self_check() -> None:
@@ -1125,16 +1257,57 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
     assert loss.startswith("Живая копия: проигрыш -0.80 $")
 
     sentinel = "supersecretkeyvalue"
+    sentinel2 = "secondwalletsecretvalue"
     saved_secret = os.environ.get("POLYMARKET_API_SECRET")
+    saved_key2 = os.environ.get("POLYMARKET_PRIVATE_KEY_2")
     os.environ["POLYMARKET_API_SECRET"] = sentinel
+    os.environ["POLYMARKET_PRIVATE_KEY_2"] = sentinel2
     try:
-        hidden = fail_text(title="T", outcome="No", reason=f"err {sentinel}")
+        hidden = fail_text(title="T", outcome="No", reason=f"err {sentinel} {sentinel2}")
     finally:
         if saved_secret is None:
             os.environ.pop("POLYMARKET_API_SECRET", None)
         else:
             os.environ["POLYMARKET_API_SECRET"] = saved_secret
-    assert sentinel not in hidden and "***" in hidden
+        if saved_key2 is None:
+            os.environ.pop("POLYMARKET_PRIVATE_KEY_2", None)
+        else:
+            os.environ["POLYMARKET_PRIVATE_KEY_2"] = saved_key2
+    assert sentinel not in hidden and sentinel2 not in hidden and "***" in hidden
+
+    folder2 = Path(tempfile.mkdtemp())
+    saved_budget = os.environ.get("LIVE_COPY_2_BUDGET")
+    os.environ["LIVE_COPY_2_BUDGET"] = "40"
+    try:
+        book2 = LiveCopyBook(folder2 / "live_copy_2.sqlite", account="2")
+        s2 = book2.summary()
+        assert s2["account"] == "2" and s2["budget"] == 40.0
+        assert s2["leader"]["wallet"].lower() == WEATHER_LEADER_WALLET
+        assert s2["limits"]["maxPosShare"] == 0.15
+        assert book2.path.resolve() != book.path.resolve()
+        ex2 = mock_cls()
+        before2 = len(sent)
+        ignored = book2.apply(
+            [{**cmd, "dedupeKey": "wx-other", "wallet": DEFAULT_LEADER_WALLET}],
+            quotes={"tok-live-1": {"ask": 0.69}},
+            exchange=ex2,
+        )
+        assert ignored == [] and ex2.posts == 0 and len(sent) == before2
+        weather = book2.apply(
+            [{**cmd, "dedupeKey": "wx-1", "wallet": WEATHER_LEADER_WALLET}],
+            quotes={"tok-live-1": {"ask": 0.69}},
+            exchange=ex2,
+        )[0]
+        assert weather["decision"] == "filled" and weather["stake"] == 6.0 and ex2.posts == 1
+        assert sent[-1].startswith(f"[Счёт 2 · {WEATHER_LEADER_NAME}] Живая копия: купил BUY")
+        assert book.summary()["account"] == "1"
+        assert any(row["token_id"] == "tok-live-1" for row in book2.summary()["open"])
+        assert all(row["token_id"] != "tok-live-1" for row in book.summary()["open"])
+    finally:
+        if saved_budget is None:
+            os.environ.pop("LIVE_COPY_2_BUDGET", None)
+        else:
+            os.environ["LIVE_COPY_2_BUDGET"] = saved_budget
 
     from app import telegram_bot as tg
     saved_creds = tg.credentials

@@ -220,8 +220,12 @@ _RU: dict[str, str] = {
     " No order was placed.": " Ордер не ставился.",
     "POLYMARKET_PRIVATE_KEY must be a wallet private key: 64 hex characters, optional 0x prefix. A wallet address or an API key does not belong here. No bet was sent.":
         "POLYMARKET_PRIVATE_KEY должен быть приватным ключом кошелька: 64 шестнадцатеричных символа, в начале можно 0x. Адрес кошелька и API-ключ сюда не подходят. Ставка не отправлялась.",
+    "{name} must be a wallet private key: 64 hex characters, optional 0x prefix. A wallet address or an API key does not belong here. No bet was sent.":
+        "{name} должен быть приватным ключом кошелька: 64 шестнадцатеричных символа, в начале можно 0x. Адрес кошелька и API-ключ сюда не подходят. Ставка не отправлялась.",
     "POLYMARKET_FUNDER must be a wallet address: 0x and 40 hex characters. No bet was sent.":
         "POLYMARKET_FUNDER должен быть адресом кошелька: 0x и 40 шестнадцатеричных символов. Ставка не отправлялась.",
+    "{name} must be a wallet address: 0x and 40 hex characters. No bet was sent.":
+        "{name} должен быть адресом кошелька: 0x и 40 шестнадцатеричных символов. Ставка не отправлялась.",
     " No spending allowance, a live bet will not go through yet.":
         " Разрешения на списание нет, живая ставка пока не пройдёт.",
     " Spending is allowed.": " Разрешение на списание есть.",

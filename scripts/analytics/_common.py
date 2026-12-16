@@ -32,6 +32,12 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "start": 0.0,
         "dims": ["close_reason", "outcome"],
     },
+    "live2": {
+        "title": "Live copy #2", "db": "live_copy_2.sqlite", "table": "positions", "unit": "row",
+        "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
+        "opened": "opened_at", "closed": "closed_at", "start": 0.0,
+        "dims": ["close_reason", "outcome"],
+    },
     "copy": {
         "title": "Paper copy", "db": "copytrade.sqlite", "table": "positions", "unit": "row",
         "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
@@ -119,7 +125,7 @@ def start_cash(key: str, conn: sqlite3.Connection, override: float | None) -> fl
             row = conn.execute("SELECT COALESCE(SUM(budget), 0) FROM leaders").fetchone()
             if row and row[0] and row[0] > 0:
                 return float(row[0])
-        if key == "live":
+        if key in ("live", "live2"):
             row = conn.execute("SELECT budget FROM config WHERE id = 1").fetchone()
             if row and row[0]:
                 return float(row[0])

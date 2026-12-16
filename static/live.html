@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Реальная торговля Polymarket ($20 · wangyou1288)</title>
+  <title>Реальная торговля Polymarket</title>
   <link rel="stylesheet" href="/static/style.css?v=19">
   <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
   <script src="/static/perf.js?v=1"></script>
@@ -24,6 +24,7 @@
     .live-btn:hover { background: rgba(255,255,255,0.12); }
     .live-btn.danger { border-color: rgba(231, 76, 60, 0.6); color: #ff8a7a; }
     .live-btn.primary { border-color: rgba(46, 204, 113, 0.6); color: #6ee7a0; }
+    .live-btn.active { background: rgba(74, 163, 255, 0.2); border-color: #4aa3ff; }
     .tv-wrap { position: relative; height: 280px; width: 100%; }
     .tv-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
     .tv-group { display: flex; gap: 6px; }
@@ -54,12 +55,13 @@
     <a class="overview-link" href="/weather">погода</a>
     <a class="overview-link" href="/barrier">барьеры</a>
   </div>
-  <div class="muted small">Живое копирование на реальном кошельке Polymarket CLOB V2 (отдельная база live_copy.sqlite). Жёсткий потолок бюджета эксперимента — 20 $ (динамические процентные ставки от текущего equity — сложный процент работает автоматически), торгуется только белый список (wangyou1288). Рыночные BUY (FAK), мин. ставка 1,05 $, макс. 20 % на позицию, 30 % / 2 поз. на событие, слиппедж ≤ 3 ¢, коридор 0,03–0,90.</div>
+  <div class="muted small" id="live-note">Живое копирование на реальном кошельке Polymarket CLOB V2. У каждого счёта своя база и свой лимит. Рыночные BUY (FAK), мин. ставка 1,05 $, слиппедж ≤ 3 ¢, коридор 0,03–0,90.</div>
 </header>
 <main>
   <div class="live-banner off" id="live-banner">
     <span class="live-dot"></span>
     <strong id="live-status-text">Загрузка…</strong>
+    <span class="tv-group" id="account-switch"></span>
     <span class="badge" id="leader-badge"></span>
     <span class="badge" id="wallet-badge"></span>
     <span style="flex:1"></span>
@@ -129,6 +131,12 @@ function table(cols, rows, emptyText = "Пока пусто.") {
 
 let tvChart = null, tvSeries = null, tvRange = "all", tvInited = false, tvPoints = [];
 let currentEnabled = false;
+let currentAccount = new URLSearchParams(location.search).get("account") || "1";
+if (currentAccount !== "1" && currentAccount !== "2") currentAccount = "1";
+
+function accountQuery() {
+  return `account=${encodeURIComponent(currentAccount)}`;
+}
 
 function ensureTvChart() {
   if (tvChart || !window.LightweightCharts) return;
@@ -206,10 +214,10 @@ document.getElementById("btn-toggle").addEventListener("click", async () => {
   const next = !currentEnabled;
   const label = next ? "Включить реальную торговлю ордерами на Polymarket?" : "Поставить реальную торговлю на паузу?";
   if (!confirm(label)) return;
-  await fetch("/api/live-copy/toggle", {
+  await fetch(`/api/live-copy/toggle?${accountQuery()}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ enabled: next }),
+    body: JSON.stringify({ enabled: next, account: currentAccount }),
   });
   await paint();
 });
@@ -219,7 +227,7 @@ document.getElementById("btn-refresh").addEventListener("click", async () => {
   btn.disabled = true;
   btn.textContent = "Обновляю…";
   try {
-    await fetch("/api/live-copy/refresh", { method: "POST" });
+    await fetch(`/api/live-copy/refresh?${accountQuery()}`, { method: "POST" });
     await paint();
   } finally {
     btn.disabled = false;
@@ -227,9 +235,32 @@ document.getElementById("btn-refresh").addEventListener("click", async () => {
   }
 });
 
+function renderAccounts(data) {
+  const box = document.getElementById("account-switch");
+  const accounts = data.accounts && data.accounts.length ? data.accounts : [{ id: currentAccount, label: data.label || "Счёт" }];
+  box.innerHTML = accounts.map((item) =>
+    `<button class="live-btn ${item.id === currentAccount ? "active" : ""}" data-account="${item.id}">${item.label}</button>`
+  ).join("");
+}
+
+document.getElementById("account-switch").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-account]");
+  if (!btn || btn.dataset.account === currentAccount) return;
+  currentAccount = btn.dataset.account;
+  const url = new URL(location.href);
+  url.searchParams.set("account", currentAccount);
+  history.replaceState(null, "", url);
+  tvInited = false;
+  paint().catch((err) => { document.getElementById("stats").textContent = String(err); });
+});
+
 async function paint() {
-  const data = await fetch("/api/live-copy", { cache: "no-store" }).then((r) => r.json());
+  const data = await fetch(`/api/live-copy?${accountQuery()}`, { cache: "no-store" }).then((r) => r.json());
   currentEnabled = Boolean(data.enabled);
+  renderAccounts(data);
+  const leaderName = (data.leader && data.leader.userName) || "лидер";
+  document.getElementById("live-note").textContent =
+    `Живое копирование на реальном кошельке Polymarket CLOB V2. Сейчас ${data.label || "счёт"} · ${leaderName}, лимит ${money(data.budget)}. Рыночные BUY (FAK), мин. ставка 1,05 $, слиппедж ≤ 3 ¢, коридор 0,03–0,90.`;
   const banner = document.getElementById("live-banner");
   banner.className = `live-banner ${currentEnabled ? "on" : "off"}`;
   document.getElementById("live-status-text").textContent = currentEnabled
@@ -277,7 +308,7 @@ async function paint() {
     { label: "Акции", num: true, cell: (r) => Number(r.shares).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) },
     { label: "Потрачено", num: true, cell: (r) => money(r.stake) },
     { label: "Текущий PnL", num: true, cell: (r) => signed(r.pnl) },
-  ], data.open || [], "Открытых реальных позиций пока нет — ждём следующий вход wangyou1288.");
+  ], data.open || [], `Открытых реальных позиций пока нет — ждём следующий вход ${leaderName}.`);
 
   const counts = data.counts || {};
   document.getElementById("counts").textContent = Object.entries(counts).map(([k, n]) => `${k}: ${n}`).join(" · ") || "ордеров пока нет";
@@ -288,7 +319,7 @@ async function paint() {
     { label: "Лидер → Ask → Факт", num: true, cell: (r) => `${px(r.leader_price)} → ${px(r.ask_price)} → ${px(r.fill_price)}` },
     { label: "Сумма", num: true, cell: (r) => r.stake == null ? "—" : money(r.stake) },
     { label: "Order ID", cell: (r) => `<span class="mono">${shortId(r.order_id)}</span>` },
-  ], data.orders || [], "Журнал реальных ордеров пока пуст — новые сигналы от wangyou1288 появятся здесь автоматически.");
+  ], data.orders || [], `Журнал реальных ордеров пока пуст — новые сигналы от ${leaderName} появятся здесь автоматически.`);
 
   document.getElementById("closed-meta").textContent = `побед ${data.wins || 0} / поражений ${data.losses || 0}`;
   document.getElementById("closed").innerHTML = table([

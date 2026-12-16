@@ -30,10 +30,12 @@ _FILL_PAUSE_S = 0.5
 _BOOK_PAUSE_S = 1.0
 _BOOK_LIMIT_S = 6 * 60   # сколько держать повтор, если биржа не отвечает
 _BOOK_TAIL_S = 15        # в последние секунды окна уже не входим
-_SECRET_ENV = (
+_SECRET_BASES = (
     "POLYMARKET_PRIVATE_KEY", "POLYMARKET_API_KEY",
     "POLYMARKET_API_SECRET", "POLYMARKET_API_PASSPHRASE",
 )
+# Второй реальный счёт читает те же имена с суффиксом _2. Оба набора маскируются в логах.
+_SECRET_ENV = tuple(f"{base}{suffix}" for base in _SECRET_BASES for suffix in ("", "_2"))
 
 
 def utc_day_start(now: float | None = None) -> int:
@@ -252,9 +254,16 @@ def clean_tf_patch(current: dict, patch: dict) -> dict:
 
 
 class Exchange:
-    """Живой клиент. Создаётся при первой необходимости и не пишет ключи в лог."""
+    """Живой клиент. Создаётся при первой необходимости и не пишет ключи в лог.
 
-    def __init__(self) -> None:
+    env_suffix="" — первый кошелёк (POLYMARKET_PRIVATE_KEY).
+    env_suffix="_2" — второй счёт (POLYMARKET_PRIVATE_KEY_2 / POLYMARKET_FUNDER_2).
+    Тип подписи второго счёта, если не задан отдельно, берётся у первого.
+    API-ключи второго счёта не подменяются ключами первого.
+    """
+
+    def __init__(self, env_suffix: str = "") -> None:
+        self.env_suffix = str(env_suffix or "")
         self.client = None
         self.error: str | None = None
         self.installed: bool | None = None
@@ -262,12 +271,18 @@ class Exchange:
         self.balance_at = 0.0
         self._lock = threading.Lock()
 
+    def _env(self, base: str, *, fallback: bool = False) -> str:
+        value = (os.environ.get(f"{base}{self.env_suffix}") or "").strip()
+        if value or not fallback or not self.env_suffix:
+            return value
+        return (os.environ.get(base) or "").strip()
+
     def keys(self) -> dict:
-        key = (os.environ.get("POLYMARKET_PRIVATE_KEY") or "").strip()
-        funder = (os.environ.get("POLYMARKET_FUNDER") or "").strip()
-        raw_sig = (os.environ.get("POLYMARKET_SIGNATURE_TYPE") or "").strip()
+        key = self._env("POLYMARKET_PRIVATE_KEY")
+        funder = self._env("POLYMARKET_FUNDER")
+        raw_sig = self._env("POLYMARKET_SIGNATURE_TYPE", fallback=True)
         signature = int(raw_sig) if raw_sig.isdigit() else None
-        api = all((os.environ.get(name) or "").strip() for name in (
+        api = all(self._env(name) for name in (
             "POLYMARKET_API_KEY", "POLYMARKET_API_SECRET", "POLYMARKET_API_PASSPHRASE"))
         return {
             "ready": bool(key and funder),
@@ -310,16 +325,16 @@ class Exchange:
         kwargs: dict[str, Any] = {
             "host": CLOB,
             "chain_id": CHAIN_ID,
-            "key": os.environ["POLYMARKET_PRIVATE_KEY"].strip(),
+            "key": self._env("POLYMARKET_PRIVATE_KEY"),
             "signature_type": info["signature_type"] if info["signature_type"] is not None else 0,
-            "funder": os.environ["POLYMARKET_FUNDER"].strip(),
+            "funder": self._env("POLYMARKET_FUNDER"),
             "use_server_time": True,
         }
         if info["api_creds"]:
             kwargs["creds"] = ApiCreds(
-                api_key=os.environ["POLYMARKET_API_KEY"].strip(),
-                api_secret=os.environ["POLYMARKET_API_SECRET"].strip(),
-                api_passphrase=os.environ["POLYMARKET_API_PASSPHRASE"].strip(),
+                api_key=self._env("POLYMARKET_API_KEY"),
+                api_secret=self._env("POLYMARKET_API_SECRET"),
+                api_passphrase=self._env("POLYMARKET_API_PASSPHRASE"),
             )
         try:
             client = ClobClient(**kwargs)
@@ -335,7 +350,7 @@ class Exchange:
     def probe(self) -> dict:
         """Проверяет ключи и читает баланс. Ордер не отправляет."""
         info = self.keys()
-        funder = (os.environ.get("POLYMARKET_FUNDER") or "").strip()
+        funder = self._env("POLYMARKET_FUNDER")
         tail = funder[-4:] if len(funder) >= 4 else ""
         wallet = tr(", wallet …{tail}", tail=tail) if tail else ""
         names = {0: tr("own key"), 1: tr("Magic/email"), 2: tr("Gnosis Safe"), 3: tr("deposit wallet")}
@@ -346,7 +361,7 @@ class Exchange:
                 self.error = tr("keys are not set")
             return {"ok": False, "balance": None, "allowance": None,
                     "message": tr("The .env file has no private key or wallet address. No bet was sent.")}
-        problem = _key_problem()
+        problem = _key_problem(self.env_suffix)
         if problem:
             with self._lock:
                 self.client = None
@@ -381,7 +396,7 @@ class Exchange:
         if not info["ready"]:
             return {"ok": False, "balance": None, "allowance": None,
                     "message": tr("The .env file has no private key or wallet address. No order was placed.")}
-        problem = _key_problem()
+        problem = _key_problem(self.env_suffix)
         if problem:
             return {"ok": False, "balance": None, "allowance": None, "message": problem}
         with self._lock:
@@ -503,14 +518,21 @@ def _is_hex(value: str, size: int) -> bool:
     return len(body) == size and all(ch in "0123456789abcdefABCDEF" for ch in body)
 
 
-def _key_problem() -> str | None:
+def _key_problem(env_suffix: str = "") -> str | None:
     """Ловит перепутанные поля до запроса на биржу. Значение ключа не возвращает."""
-    key = os.environ.get("POLYMARKET_PRIVATE_KEY") or ""
-    funder = os.environ.get("POLYMARKET_FUNDER") or ""
+    suffix = str(env_suffix or "")
+    key_name = f"POLYMARKET_PRIVATE_KEY{suffix}"
+    funder_name = f"POLYMARKET_FUNDER{suffix}"
+    key = os.environ.get(key_name) or ""
+    funder = os.environ.get(funder_name) or ""
     if not _is_hex(key, 64):
-        return tr("POLYMARKET_PRIVATE_KEY must be a wallet private key: 64 hex characters, optional 0x prefix. A wallet address or an API key does not belong here. No bet was sent.")
+        if not suffix:
+            return tr("POLYMARKET_PRIVATE_KEY must be a wallet private key: 64 hex characters, optional 0x prefix. A wallet address or an API key does not belong here. No bet was sent.")
+        return tr("{name} must be a wallet private key: 64 hex characters, optional 0x prefix. A wallet address or an API key does not belong here. No bet was sent.", name=key_name)
     if not funder.strip().lower().startswith("0x") or not _is_hex(funder, 40):
-        return tr("POLYMARKET_FUNDER must be a wallet address: 0x and 40 hex characters. No bet was sent.")
+        if not suffix:
+            return tr("POLYMARKET_FUNDER must be a wallet address: 0x and 40 hex characters. No bet was sent.")
+        return tr("{name} must be a wallet address: 0x and 40 hex characters. No bet was sent.", name=funder_name)
     return None
 
 
