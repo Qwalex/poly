@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from collections import deque
 
@@ -626,11 +627,31 @@ class ClobMarketFeed:
         self._want: tuple[str, ...] = ()
         self._resub = False
         self._last_rx: float = 0.0
-        self._task: asyncio.Task | None = None
+        self._thread: threading.Thread | None = None
+        self._main_loop: asyncio.AbstractEventLoop | None = None
 
     def start(self) -> None:
-        if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._run())
+        if self._thread is not None and self._thread.is_alive():
+            return
+        try:
+            self._main_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._main_loop = None
+        self._thread = threading.Thread(target=self._thread_main, name=f"ws-{self.name}", daemon=True)
+        self._thread.start()
+
+    def _thread_main(self) -> None:
+        try:
+            asyncio.run(self._run())
+        except Exception:
+            log.exception("%s ws поток остановился", self.name)
+
+    def _wake_main(self) -> None:
+        wake = self._wake
+        loop = self._main_loop
+        if wake is None or loop is None or not loop.is_running():
+            return
+        loop.call_soon_threadsafe(wake.set)
 
     def want(self, asset_ids: list[str]) -> None:
         fresh = tuple(dict.fromkeys(item for item in asset_ids if item))
@@ -672,8 +693,8 @@ class ClobMarketFeed:
             if prev is None or prev.bid != bid or prev.ask != ask:
                 bbo_changed = True
             self._books[asset] = _Book(bid, ask, last, now)
-        if bbo_changed and self._wake is not None:
-            self._wake.set()
+        if bbo_changed:
+            self._wake_main()
 
     async def _run(self) -> None:
         import websockets
