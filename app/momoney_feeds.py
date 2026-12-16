@@ -10,10 +10,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import multiprocessing
 import os
 import threading
 import time
 from collections import deque
+from queue import Empty, Full
 
 log = logging.getLogger("momoney.feeds")
 
@@ -629,8 +631,36 @@ class ClobMarketFeed:
         self._last_rx: float = 0.0
         self._thread: threading.Thread | None = None
         self._main_loop: asyncio.AbstractEventLoop | None = None
+        self._isolated = False
+        self._cmd_q = None
+        self._snap_q = None
+        self._ctx = None
+        self._proc = None
+        self._rx_thread: threading.Thread | None = None
+
+    def isolate(self) -> None:
+        """Фоновый поток в своём процессе: общий GIL не успевает вычитывать 26 токенов."""
+        if self._cmd_q is not None:
+            return
+        self._isolated = True
+        self._ctx = multiprocessing.get_context("spawn")
+        self._cmd_q = self._ctx.Queue()
+        self._snap_q = self._ctx.Queue(maxsize=1)
 
     def start(self) -> None:
+        if self._isolated:
+            if self._proc is not None and self._proc.is_alive():
+                return
+            self._proc = self._ctx.Process(
+                target=_clob_bg_entry, args=(self._cmd_q, self._snap_q), daemon=True, name="clob-bg",
+            )
+            self._proc.start()
+            if self._rx_thread is None or not self._rx_thread.is_alive():
+                self._rx_thread = threading.Thread(target=self._apply_snaps, name="ws-clob_bg-snap", daemon=True)
+                self._rx_thread.start()
+            if self._want:
+                self._cmd_q.put(self._want)
+            return
         if self._thread is not None and self._thread.is_alive():
             return
         try:
@@ -658,8 +688,28 @@ class ClobMarketFeed:
         if fresh != self._want:
             self._want = fresh
             self._resub = True
+            if self._cmd_q is not None:
+                self._cmd_q.put(fresh)
             if self._wake is not None:
                 self._wake.set()
+
+    def _apply_snaps(self) -> None:
+        while True:
+            try:
+                snap = self._snap_q.get(timeout=5)
+            except Empty:
+                if self._proc is not None and not self._proc.is_alive():
+                    self.connected = False
+                continue
+            self.connected = bool(snap.get("connected"))
+            self._last_rx = float(snap.get("last_rx") or 0)
+            books = {}
+            for asset, rec in (snap.get("books") or {}).items():
+                bid, ask, last, at = rec
+                books[asset] = _Book(bid, ask, last, at)
+            self._books = books
+            self.ping.last_ms = snap.get("ping_last")
+            self.ping.timeouts = int(snap.get("timeouts") or 0)
 
     def quote(self, asset_id: str, now: float | None = None) -> dict | None:
         book = self._books.get(asset_id)
@@ -785,6 +835,49 @@ class ClobMarketFeed:
                 await asyncio.sleep(1)
 
 
+def _clob_bg_entry(cmd_q, snap_q) -> None:
+    """Отдельный процесс: только чтение фонового CLOB, без GIL основного сервера."""
+    feed = ClobMarketFeed(None, name="clob_bg")
+
+    async def pump() -> None:
+        asyncio.create_task(feed._run())
+        while True:
+            while True:
+                try:
+                    fresh = cmd_q.get_nowait()
+                except Empty:
+                    break
+                feed.want(list(fresh))
+            books = {
+                asset: (book.bid, book.ask, book.last, book.at)
+                for asset, book in list(feed._books.items())
+            }
+            snap = {
+                "connected": feed.connected,
+                "last_rx": feed._last_rx,
+                "books": books,
+                "ping_last": feed.ping.last_ms,
+                "timeouts": feed.ping.timeouts,
+            }
+            try:
+                snap_q.put_nowait(snap)
+            except Full:
+                try:
+                    snap_q.get_nowait()
+                except Empty:
+                    pass
+                try:
+                    snap_q.put_nowait(snap)
+                except Full:
+                    pass
+            await asyncio.sleep(0.05)
+
+    try:
+        asyncio.run(pump())
+    except Exception:
+        log.exception("clob_bg процесс остановился")
+
+
 class _FanoutEvent(asyncio.Event):
     """wake для momoney + зеркальное событие mirror для независимых потребителей (p_fair+)."""
 
@@ -807,6 +900,7 @@ class FeedHub:
         # Приоритетный торговый сокет (только торгуемые 1h/4h/1d токены) и изолированный фоновый (ws_ticks 5m/15m).
         self.clob = ClobMarketFeed(self.wake, name="clob")
         self.clob_bg = ClobMarketFeed(None, name="clob_bg")
+        self.clob_bg.isolate()
         self.started = False
 
     def start(self) -> None:
