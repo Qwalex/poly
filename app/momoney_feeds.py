@@ -684,52 +684,80 @@ class ClobMarketFeed:
                 continue
             subscribed = self._want
             reopen_fast = False
+            reason: str | None = None
             try:
-                # Очередь по умолчанию — 16 кадров. На фоне ~1000 сообщений/с короткой
-                # паузы цикла хватает, чтобы чтение встало и сервер закрыл сокет.
+                # Очередь по умолчанию — 16 кадров: на фоне ~1000 сообщений/с чтение
+                # встаёт и сервер рвёт TCP. recv нельзя отменять wait_for: оборванный
+                # кадр оставляет сокет без данных и без close-frame.
                 async with websockets.connect(
                     CLOB_URL, ping_interval=None, open_timeout=10, max_queue=None,
                 ) as ws:
                     self.connected = True
                     self._resub = False
                     self._books.clear()
+                    self._last_rx = 0.0
                     await ws.send(json.dumps({"assets_ids": list(subscribed), "type": "market"}))
                     log.info("%s ws подключен (%d токенов)", self.name, len(subscribed))
                     ping_sent_mono: float | None = None
-                    ping_at = 0.0
-                    while True:
-                        if self._resub and self._want != subscribed:
-                            reopen_fast = True
-                            break
-                        mono_now = time.monotonic()
-                        if ping_sent_mono is not None and mono_now - ping_sent_mono > PING_TIMEOUT_SEC:
-                            self.ping.record_timeout()
-                            ping_sent_mono = None
-                        if ping_sent_mono is None and (ping_at <= 0.0 or mono_now - ping_at >= PING_INTERVAL_SEC):
-                            await ws.send("PING")
-                            ping_sent_mono = time.monotonic()
-                            ping_at = ping_sent_mono
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
-                        except asyncio.TimeoutError:
-                            continue
-                        if isinstance(raw, bytes):
-                            raw = raw.decode()
-                        now_rx = time.time()
-                        self._last_rx = now_rx
-                        if raw in ("PONG", "pong"):
-                            if ping_sent_mono is not None:
-                                self.ping.record((time.monotonic() - ping_sent_mono) * 1000.0, now_rx)
+                    opened = time.time()
+
+                    async def steer() -> None:
+                        nonlocal reason, ping_sent_mono
+                        next_ping = time.monotonic() + PING_INTERVAL_SEC
+                        while True:
+                            await asyncio.sleep(1.0)
+                            if self._resub and self._want != subscribed:
+                                reason = "resub"
+                                await ws.close()
+                                return
+                            last = self._last_rx or opened
+                            if time.time() - last > 20.0:
+                                reason = "silence"
+                                await ws.close()
+                                return
+                            mono_now = time.monotonic()
+                            if ping_sent_mono is not None and mono_now - ping_sent_mono > PING_TIMEOUT_SEC:
+                                self.ping.record_timeout()
                                 ping_sent_mono = None
-                            continue
-                        self._apply(parse_clob(raw), now_rx)
+                            if ping_sent_mono is None and mono_now >= next_ping:
+                                await ws.send("PING")
+                                sent = time.monotonic()
+                                ping_sent_mono = sent
+                                next_ping = sent + PING_INTERVAL_SEC
+
+                    steer_task = asyncio.create_task(steer())
+                    try:
+                        while True:
+                            raw = await ws.recv()
+                            if isinstance(raw, bytes):
+                                raw = raw.decode()
+                            now_rx = time.time()
+                            self._last_rx = now_rx
+                            if raw in ("PONG", "pong"):
+                                if ping_sent_mono is not None:
+                                    self.ping.record((time.monotonic() - ping_sent_mono) * 1000.0, now_rx)
+                                    ping_sent_mono = None
+                                continue
+                            self._apply(parse_clob(raw), now_rx)
+                    finally:
+                        steer_task.cancel()
+                        try:
+                            await steer_task
+                        except asyncio.CancelledError:
+                            pass
             except asyncio.CancelledError:
                 self.connected = False
                 raise
             except Exception as exc:
                 self.connected = False
-                log.info("%s ws прервался: %s", self.name, exc)
-                await asyncio.sleep(2)
+                if reason == "resub":
+                    reopen_fast = True
+                else:
+                    if reason == "silence":
+                        log.info("%s ws тишина 20 с, переподключение", self.name)
+                    else:
+                        log.info("%s ws прервался: %s", self.name, exc)
+                    await asyncio.sleep(2)
                 continue
             if not reopen_fast:
                 self.connected = False
