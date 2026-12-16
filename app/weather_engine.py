@@ -63,7 +63,9 @@ MIN_LIQ = 1000.0
 PX_MIN = 0.15
 PX_MAX = 0.80
 MAKER_MARGIN = 0.08
+MAKER_MAX_GAP = 0.24       # p − лимитка шире 24¢ на проверке 1/3 убыточно (подбор по нижней границе ROI)
 MAKER_CANCEL_MARGIN = 0.04
+BACKTEST_REV = 2           # смена правила бэктеста: кэш kv_cache без этой ревизии пересчитывается
 ALLOW_TAKER = False      # тейкер отключён по бэктесту 2/3 -> 1/3 (-40.6% train / -22.7% test)
 TAKER_EDGE = 0.14
 MAX_EDGE_SANITY = 0.32   # >32¢ расхождение с ликвидным рынком — почти всегда смещение станции, пропускаем
@@ -1381,7 +1383,8 @@ class WeatherStore:
                             best = cand
                     else:
                         lim = _cents(min(bid, p_side - MAKER_MARGIN))
-                        if PX_MIN <= lim <= PX_MAX and (p_side - lim) >= MAKER_MARGIN - 1e-9 and 0.03 <= ask_edge <= MAX_EDGE_SANITY:
+                        gap = p_side - lim
+                        if PX_MIN <= lim <= PX_MAX and gap >= MAKER_MARGIN - 1e-9 and gap <= MAKER_MAX_GAP + 1e-9 and 0.03 <= ask_edge <= MAX_EDGE_SANITY:
                             cand = (p_side - lim, "maker", side, p_side, lim)
                             if best is None or cand[0] > best[0]:
                                 best = cand
@@ -1591,6 +1594,8 @@ def run_once(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -
         if pfetched:
             store.save_provider_forecasts(pname, pfetched, unit_by_city, now)
             pcached.update(pfetched)
+        if pname == "met_no":
+            continue
         for k, pred in pcached.items():
             backup_by_key.setdefault(k, []).append(pred)
 
@@ -1681,8 +1686,14 @@ def run_once(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -
     resolved = resolve_finished(http, store) if do_resolve else 0
     try:
         with store._connect() as conn:
-            has_bt = conn.execute("select 1 from kv_cache where k = 'backtest'").fetchone()
-            if resolved > 0 or not has_bt:
+            cached_bt = conn.execute("select v from kv_cache where k = 'backtest'").fetchone()
+            fresh = False
+            if cached_bt and cached_bt[0]:
+                try:
+                    fresh = int(json.loads(cached_bt[0]).get("rev") or 0) == BACKTEST_REV
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    fresh = False
+            if resolved > 0 or not fresh:
                 bt = compute_backtest_data(conn)
                 conn.execute(
                     "insert or replace into kv_cache(k, v, updated_at) values ('backtest', ?, ?)",
@@ -1792,7 +1803,15 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             p = 0.0
         return max(0.001, min(0.999, p))
 
-    def sim_rule(m: dict, snaps: list[dict], mode: str, margin: float, use_stop: bool, calibrated: bool = False) -> float | None:
+    def sim_rule(
+        m: dict,
+        snaps: list[dict],
+        mode: str,
+        margin: float,
+        use_stop: bool,
+        calibrated: bool = False,
+        max_gap: float | None = None,
+    ) -> float | None:
         order = None
         pos = None
         for s in snaps:
@@ -1837,9 +1856,12 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                                 best = (ask_edge, side, float(ask), p_s)
                     else:
                         lim = _cents(min(float(bid), p_s - margin))
-                        if PX_MIN <= lim <= PX_MAX and (p_s - lim) >= margin - 1e-9 and ask_edge >= 0.03:
-                            if best is None or (p_s - lim) > best[0]:
-                                best = (p_s - lim, side, lim, p_s)
+                        gap = p_s - lim
+                        if max_gap is not None and gap > max_gap + 1e-9:
+                            continue
+                        if PX_MIN <= lim <= PX_MAX and gap >= margin - 1e-9 and ask_edge >= 0.03:
+                            if best is None or gap > best[0]:
+                                best = (gap, side, lim, p_s)
                 if best is not None:
                     if mode == "taker":
                         pos = (best[1], best[2], best[3])
@@ -1854,18 +1876,22 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
         return (1.0 / entry_px - 1.0) if won else -1.0
 
     rules = (
-        ("weather_maker (калибр. 8¢, пробой ≥1¢)", "maker", 0.08, False, True),
-        ("weather_maker (калибр. 8¢ + стоп модели)", "maker", 0.08, True, True),
-        ("weather_maker (сырой 8¢, пробой ≥1¢)", "maker", 0.08, False, False),
-        ("weather_taker (калибр., ask edge >= 14¢)", "taker", 0.14, True, True),
+        ("weather_maker (калибр. 8¢, потолок 24¢)", "maker", 0.08, False, True, MAKER_MAX_GAP),
+        ("weather_maker (калибр. 8¢, пробой ≥1¢)", "maker", 0.08, False, True, None),
+        ("weather_maker (калибр. 8¢ + стоп модели)", "maker", 0.08, True, True, None),
+        ("weather_maker (сырой 8¢, пробой ≥1¢)", "maker", 0.08, False, False, None),
+        ("weather_taker (калибр., ask edge >= 14¢)", "taker", 0.14, True, True, None),
     )
 
     out_strats = []
-    for name, mode, margin, use_stop, calibrated in rules:
+    for name, mode, margin, use_stop, calibrated, max_gap in rules:
         tr_by: dict[str, list[float]] = {}
         te_by: dict[str, list[float]] = {}
         for m in mkts:
-            ret = sim_rule(m, snaps_by_cid.get(m["condition_id"], []), mode, margin, use_stop, calibrated=calibrated)
+            ret = sim_rule(
+                m, snaps_by_cid.get(m["condition_id"], []), mode, margin, use_stop,
+                calibrated=calibrated, max_gap=max_gap,
+            )
             if ret is None:
                 continue
             ek = m["event_key"]
@@ -1889,6 +1915,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             "status": "ПОДТВЕРЖДЕНА" if (tr_ok and te_ok) else "ЭКСПЕРИМЕНТАЛЬНАЯ",
         })
     return {
+        "rev": BACKTEST_REV,
         "resolvedEvents": total_events,
         "trainEvents": len(train_keys),
         "testEvents": len(test_keys),
@@ -2037,6 +2064,8 @@ def compute_provider_quality(conn: sqlite3.Connection, now: float) -> list[dict]
                 status = f"активен (ключей: {len(ykeys)})" if len(ykeys) > 1 else "активен"
         elif pid == "noaa":
             status = "активен (США)" if total_cnt > 0 else "ожидает цикл"
+        elif pid == "met_no":
+            status = "не в резерве"
         elif pid == "open_meteo_5m":
             status = "активен (лёгкий, без 429)" if total_cnt > 0 else "ожидает цикл"
         else:

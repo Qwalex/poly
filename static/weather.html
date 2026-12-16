@@ -47,7 +47,7 @@
     <a class="overview-link" href="/pinnacle">pinnacle</a>
     <a class="overview-link" href="/barrier">барьеры</a>
   </div>
-  <div class="muted small">Изолированный демо-счёт 75 $ (weather.sqlite). Ансамбль Open-Meteo (ECMWF + GFS + ICON, 122 прогона, кэш 6ч) + живые METAR-сводки. Вход строго в коридоре 0,15–0,80 консервативной мейкер-лимиткой (запас 8 ¢, исполнение ask &le; L или bid &lt; L; тейкер отключён по бэктесту 2/3 &rarr; 1/3). Стоп-продажа в bid при развороте прогноза на &ge; 15 п.п. Ставка ~2 % equity (мин. 1 $, лимитка ≥ 5 шаров). Живые ордера выключены.</div>
+  <div class="muted small">Изолированный демо-счёт 75 $ (weather.sqlite). Ансамбль Open-Meteo (ECMWF + GFS + ICON, 122 прогона, кэш 6ч) + живые METAR-сводки. Вход строго в коридоре 0,15–0,80 консервативной мейкер-лимиткой (запас 8 ¢, потолок p − лимитка ≤ 0,24, исполнение ask &le; L или bid &lt; L; тейкер отключён по бэктесту 2/3 &rarr; 1/3). Стоп-продажа в bid при развороте прогноза на &ge; 15 п.п. Ставка ~2 % equity (мин. 1 $, лимитка ≥ 5 шаров). Живые ордера выключены.</div>
 </header>
 <main>
   <div class="feed-bar" id="status-bar"></div>
@@ -90,7 +90,7 @@
   </article>
 
   <article class="card">
-    <div class="card-head"><h2>Качество источников прогноза (API)</h2><span class="muted small">каскад: Open-Meteo &rarr; MET Norway + NOAA + Яндекс Погода</span></div>
+    <div class="card-head"><h2>Качество источников прогноза (API)</h2><span class="muted small">каскад: Open-Meteo &rarr; 5 моделей + NOAA + Яндекс. MET Norway только в таблице</span></div>
     <div id="providers"></div>
   </article>
 
