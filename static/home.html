@@ -344,10 +344,17 @@
     const l = totals.live || {};
     const m = totals.markets || {};
     const wr = p.winratePct != null ? ` · WR ${p.winratePct}%` : "";
-    const liveBadge = l.enabled
-      ? '<span class="pill live"><span class="dot"></span>ВКЛ</span>'
-      : '<span class="pill paused"><span class="dot"></span>ПАУЗА</span>';
-    const walletSub = l.walletBalance != null ? ` · кошелёк ${usd(l.walletBalance)}` : "";
+    const several = (l.count || 0) > 1;
+    const liveLabel = several
+      ? (l.activeCount ? `${l.activeCount}/${l.count} ВКЛ` : "ПАУЗА")
+      : (l.enabled ? "ВКЛ" : "ПАУЗА");
+    const liveOn = several ? (l.activeCount || 0) > 0 : !!l.enabled;
+    const liveBadge = liveOn
+      ? `<span class="pill live"><span class="dot"></span>${liveLabel}</span>`
+      : `<span class="pill paused"><span class="dot"></span>${liveLabel}</span>`;
+    const walletSub = l.walletNote
+      ? ` · ${l.walletNote}`
+      : (l.walletBalance != null ? ` · кошелёк ${usd(l.walletBalance)}` : "");
 
     document.getElementById("kpi-grid").innerHTML = `
       <div class="kpi-card">

@@ -178,23 +178,32 @@ def _offline_card(
     }
 
 
-def _read_live_copy() -> dict[str, Any]:
-    from app.live_copy import DEFAULT_BUDGET, db_path
+def _read_live_copy(account_id: str = "1") -> dict[str, Any]:
+    """Один реальный счёт. Базы не смешиваются: у каждого свой sqlite и свой href."""
+    from app.live_copy import account_budget, db_path, live_accounts
 
-    subtitle = "Живой CLOB FAK · wangyou1288"
-    conn = _open_ro(db_path())
+    spec = live_accounts().get(str(account_id), live_accounts()["1"])
+    budget_default = account_budget(spec.id)
+    href = "/live" if spec.id == "1" else f"/live?account={spec.id}"
+    key = "live" if spec.id == "1" else f"live-{spec.id}"
+    path = db_path() if spec.id == "1" else db_path(spec.db_name)
+    conn = _open_ro(path)
     if conn is None:
-        return _offline_card("live", "Реальный копитрейдинг", "/live", "live", subtitle, DEFAULT_BUDGET)
+        return _offline_card(
+            key, f"Реальный счёт · {spec.leader_name}", href, "live", "Живой CLOB FAK", budget_default,
+        )
     try:
         cfg = conn.execute(
             "SELECT enabled, budget, leader_name, leader_slot, started_at, wallet_balance, last_error FROM config WHERE id = 1"
         ).fetchone()
         if not cfg:
-            return _offline_card("live", "Реальный копитрейдинг", "/live", "live", subtitle, DEFAULT_BUDGET)
+            return _offline_card(
+                key, f"Реальный счёт · {spec.leader_name}", href, "live", "Живой CLOB FAK", budget_default,
+            )
 
         enabled = bool(int(cfg["enabled"]))
-        budget = float(cfg["budget"] or DEFAULT_BUDGET)
-        leader = cfg["leader_name"] or "—"
+        budget = float(cfg["budget"] or budget_default)
+        leader = cfg["leader_name"] or spec.leader_name or "—"
         slot = cfg["leader_slot"] or ""
         wallet_bal = float(cfg["wallet_balance"]) if cfg["wallet_balance"] is not None else None
         last_error = str(cfg["last_error"] or "").strip()
@@ -233,9 +242,9 @@ def _read_live_copy() -> dict[str, Any]:
             note += " · есть ошибка"
 
         return {
-            "key": "live",
-            "title": "Реальный копитрейдинг",
-            "href": "/live",
+            "key": key,
+            "title": f"Реальный счёт · {leader}",
+            "href": href,
             "mode": "live",
             "status": "active" if enabled else "paused",
             "available": True,
@@ -728,7 +737,8 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
 
     cards: list[dict[str, Any]] = []
     collectors = (
-        ("live", _read_live_copy),
+        ("live", lambda: _read_live_copy("1")),
+        ("live-2", lambda: _read_live_copy("2")),
         ("copy", _read_copytrade),
         (
             "momoney",
@@ -787,7 +797,14 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
             cards.append(fn())
         except Exception as exc:
             log.warning("home_summary %s failed: %r", key, exc)
-            cards.append(_offline_card(key, key, f"/{key}", "paper", "Ошибка чтения", 0.0, str(exc)[:80]))
+            if key == "live":
+                cards.append(_offline_card("live", "Реальный счёт", "/live", "live", "Ошибка чтения", 0.0, str(exc)[:80]))
+            elif key == "live-2":
+                cards.append(_offline_card(
+                    "live-2", "Реальный счёт", "/live?account=2", "live", "Ошибка чтения", 0.0, str(exc)[:80],
+                ))
+            else:
+                cards.append(_offline_card(key, key, f"/{key}", "paper", "Ошибка чтения", 0.0, str(exc)[:80]))
 
     now_ts = time.time()
     for c in cards:
@@ -812,8 +829,16 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
     live_start = sum(float(c["start"] or 0.0) for c in live_cards)
     live_equity = sum(float(c["equity"] or 0.0) for c in live_cards)
     live_pnl = live_equity - live_start
-    live_enabled = any(c["status"] == "active" for c in live_cards)
-    live_wallet = next((c.get("walletBalance") for c in live_cards if c.get("walletBalance") is not None), None)
+    live_active = sum(1 for c in live_cards if c.get("status") == "active")
+    live_enabled = live_active > 0
+    live_wallets = [float(c["walletBalance"]) for c in live_cards if c.get("walletBalance") is not None]
+    live_wallet = round(sum(live_wallets), 2) if live_wallets else None
+    if len(live_wallets) >= 2:
+        live_wallet_note = "кошельки " + " + ".join(f"${value:.2f}" for value in live_wallets)
+    elif len(live_wallets) == 1:
+        live_wallet_note = f"кошелёк ${live_wallets[0]:.2f}"
+    else:
+        live_wallet_note = ""
 
     def _earliest_iso(items: list[dict[str, Any]]) -> str | None:
         best_ts = None
@@ -898,11 +923,14 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
             },
             "live": {
                 "enabled": live_enabled,
+                "count": len(live_cards),
+                "activeCount": live_active,
                 "start": round(live_start, 2),
                 "equity": round(live_equity, 2),
                 "pnl": round(live_pnl, 2),
                 "roiPct": _roi_pct(live_pnl, live_start),
                 "walletBalance": live_wallet,
+                "walletNote": live_wallet_note,
             },
             "markets": {
                 "count": markets_card.get("marketsCount", 0) if markets_card else 0,
