@@ -2193,6 +2193,11 @@ class MoMoneyBook:
                 }
                 ws_ticks_count = sum(item["rows"] for item in ws_by_frame.values())
                 _WS_STATS_CACHE[cache_key] = (now_m, ws_by_frame, ws_ticks_count)
+            # count(*) по ws_ticks держится в кэше 60 с, а точка 5m зелёная только при last_ts ≤ 10 с.
+            for frame, ts in feeds.live_tick_ts().items():
+                item = ws_by_frame.get(frame)
+                if item is not None and ts > float(item.get("last_ts") or 0):
+                    item["last_ts"] = round(float(ts), 1)
 
         equity = cash
         open_rows = []

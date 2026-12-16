@@ -685,7 +685,11 @@ class ClobMarketFeed:
             subscribed = self._want
             reopen_fast = False
             try:
-                async with websockets.connect(CLOB_URL, ping_interval=None, open_timeout=10) as ws:
+                # Очередь по умолчанию — 16 кадров. На фоне ~1000 сообщений/с короткой
+                # паузы цикла хватает, чтобы чтение встало и сервер закрыл сокет.
+                async with websockets.connect(
+                    CLOB_URL, ping_interval=None, open_timeout=10, max_queue=None,
+                ) as ws:
                     self.connected = True
                     self._resub = False
                     self._books.clear()
@@ -724,7 +728,7 @@ class ClobMarketFeed:
                 raise
             except Exception as exc:
                 self.connected = False
-                log.info("%s ws прервался: %s", self.name, type(exc).__name__)
+                log.info("%s ws прервался: %s", self.name, exc)
                 await asyncio.sleep(2)
                 continue
             if not reopen_fast:
@@ -950,6 +954,20 @@ def tick_sql() -> str:
     """
 
 
+_live_tick_ts: dict[str, float] = {}
+
+
+def note_live_tick(frame: str, ts: float) -> None:
+    """Свежий ts тика в памяти процесса: счётчики ws_ticks кэшируются, индикатор — нет."""
+    prev = _live_tick_ts.get(frame, 0.0)
+    if ts > prev:
+        _live_tick_ts[frame] = float(ts)
+
+
+def live_tick_ts() -> dict[str, float]:
+    return _live_tick_ts
+
+
 def insert_tick(conn, start_ts: int, row: dict) -> None:
     conn.execute(
         """insert into ws_ticks (ts, frame, start_ts, up_bid, up_ask, down_bid, down_ask, btc_mid)
@@ -957,6 +975,7 @@ def insert_tick(conn, start_ts: int, row: dict) -> None:
         (row["ts"], row["frame"], int(start_ts), row["up_bid"], row["up_ask"],
          row["down_bid"], row["down_ask"], row["btc_mid"]),
     )
+    note_live_tick(str(row["frame"]), float(row["ts"]))
 
 
 def prune_ticks(conn, now: float) -> None:
