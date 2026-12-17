@@ -145,6 +145,23 @@ function table(cols, rows, emptyText = "Пока пусто.") {
 let tvChart = null, tvSeries = null, tvRange = "all", tvInited = false, tvPoints = [];
 let currentEnabled = false;
 
+function moscowDate(time) {
+  const sec = typeof time === "number" ? time : Math.floor(Date.UTC(time.year, (time.month || 1) - 1, time.day || 1) / 1000);
+  return new Date(sec * 1000);
+}
+function moscowFmt(time, opts) {
+  return new Intl.DateTimeFormat("ru-RU", Object.assign({ timeZone: "Europe/Moscow" }, opts)).format(moscowDate(time));
+}
+function moscowTick(time, tickMarkType) {
+  if (tickMarkType <= 0) return moscowFmt(time, { year: "numeric" });
+  if (tickMarkType === 1) return moscowFmt(time, { month: "short" });
+  if (tickMarkType === 2) return moscowFmt(time, { day: "2-digit", month: "short" });
+  return moscowFmt(time, { hour: "2-digit", minute: "2-digit" });
+}
+function moscowTime(time) {
+  return moscowFmt(time, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
 function ensureTvChart() {
   if (tvChart || !window.LightweightCharts) return;
   const el = document.getElementById("equity");
@@ -153,7 +170,8 @@ function ensureTvChart() {
     height: el.clientHeight,
     layout: { background: { color: "transparent" }, textColor: "#9aa4b2" },
     grid: { vertLines: { color: "rgba(255,255,255,0.05)" }, horzLines: { color: "rgba(255,255,255,0.05)" } },
-    timeScale: { timeVisible: true, secondsVisible: false, borderColor: "rgba(255,255,255,0.1)" },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: "rgba(255,255,255,0.1)", tickMarkFormatter: moscowTick },
+    localization: { timeFormatter: moscowTime },
     rightPriceScale: { borderColor: "rgba(255,255,255,0.1)" },
   });
   tvSeries = tvChart.addBaselineSeries({

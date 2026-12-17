@@ -126,7 +126,22 @@ const pct = (v) => {
 const px = (v) => v == null ? "—" : Number(v).toFixed(3);
 const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
 
-const TZ_OFFSET_SEC = -new Date().getTimezoneOffset() * 60;
+function moscowDate(time) {
+  const sec = typeof time === "number" ? time : Math.floor(Date.UTC(time.year, (time.month || 1) - 1, time.day || 1) / 1000);
+  return new Date(sec * 1000);
+}
+function moscowFmt(time, opts) {
+  return new Intl.DateTimeFormat("ru-RU", Object.assign({ timeZone: "Europe/Moscow" }, opts)).format(moscowDate(time));
+}
+function moscowTick(time, tickMarkType) {
+  if (tickMarkType <= 0) return moscowFmt(time, { year: "numeric" });
+  if (tickMarkType === 1) return moscowFmt(time, { month: "short" });
+  if (tickMarkType === 2) return moscowFmt(time, { day: "2-digit", month: "short" });
+  return moscowFmt(time, { hour: "2-digit", minute: "2-digit" });
+}
+function moscowTime(time) {
+  return moscowFmt(time, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
 const tv = { chart: null, series: null, fittedOnce: false, points: [], start: 75 };
 
 function initTv() {
@@ -136,7 +151,8 @@ function initTv() {
     width: el.clientWidth, height: el.clientHeight,
     layout: { background: { color: "#131722" }, textColor: "#9aa4b2" },
     grid: { vertLines: { color: "#1f2633" }, horzLines: { color: "#1f2633" } },
-    timeScale: { timeVisible: true, secondsVisible: false, borderColor: "#263042" },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: "#263042", tickMarkFormatter: moscowTick },
+    localization: { timeFormatter: moscowTime },
     rightPriceScale: { borderColor: "#263042" },
   });
   tv.series = tv.chart.addBaselineSeries({
@@ -166,7 +182,7 @@ function updateTv(raw, equity, startCash) {
   for (const r of raw || []) {
     const ms = new Date(r.observed_at).getTime();
     const v = Number(r.equity);
-    if (Number.isFinite(ms) && Number.isFinite(v)) m.set(Math.floor(ms / 1000) + TZ_OFFSET_SEC, v);
+    if (Number.isFinite(ms) && Number.isFinite(v)) m.set(Math.floor(ms / 1000), v);
   }
   tv.points = Array.from(m.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
   if (tv.series && tv.points.length) {

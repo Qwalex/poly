@@ -100,7 +100,22 @@ const tone = (v) => v > 0 ? "up" : v < 0 ? "down" : "";
 const px = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { minimumFractionDigits: 3, maximumFractionDigits: 3 });
 const whenIso = (iso) => iso ? new Date(iso).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
 
-const TZ_OFFSET_SEC = -new Date().getTimezoneOffset() * 60;
+function moscowDate(time) {
+  const sec = typeof time === "number" ? time : Math.floor(Date.UTC(time.year, (time.month || 1) - 1, time.day || 1) / 1000);
+  return new Date(sec * 1000);
+}
+function moscowFmt(time, opts) {
+  return new Intl.DateTimeFormat("ru-RU", Object.assign({ timeZone: "Europe/Moscow" }, opts)).format(moscowDate(time));
+}
+function moscowTick(time, tickMarkType) {
+  if (tickMarkType <= 0) return moscowFmt(time, { year: "numeric" });
+  if (tickMarkType === 1) return moscowFmt(time, { month: "short" });
+  if (tickMarkType === 2) return moscowFmt(time, { day: "2-digit", month: "short" });
+  return moscowFmt(time, { hour: "2-digit", minute: "2-digit" });
+}
+function moscowTime(time) {
+  return moscowFmt(time, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
 const tv = { chart: null, series: null, fittedOnce: false, range: "all", points: [] };
 
 function normPoints(raw) {
@@ -109,7 +124,7 @@ function normPoints(raw) {
     const ms = new Date(r.observed_at).getTime();
     const v = Number(r.equity);
     if (!Number.isFinite(ms) || !Number.isFinite(v)) continue;
-    m.set(Math.floor(ms / 1000) + TZ_OFFSET_SEC, v);
+    m.set(Math.floor(ms / 1000), v);
   }
   return Array.from(m.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
 }
@@ -122,7 +137,8 @@ function initTvChart() {
     height: el.clientHeight,
     layout: { background: { color: "#131722" }, textColor: "#9aa4b2" },
     grid: { vertLines: { color: "#1f2633" }, horzLines: { color: "#1f2633" } },
-    timeScale: { timeVisible: true, secondsVisible: false, borderColor: "#263042" },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: "#263042", tickMarkFormatter: moscowTick },
+    localization: { timeFormatter: moscowTime },
     rightPriceScale: { borderColor: "#263042" },
   });
   tv.series = tv.chart.addBaselineSeries({

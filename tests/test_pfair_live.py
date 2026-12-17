@@ -24,6 +24,9 @@ class MockExecutor:
         self.fills_to_return: list[dict] = []
         self.fak_buys: list[dict] = []
         self.fak_sells: list[dict] = []
+        self.depth_usd: float | None = None
+        self.keep_open = False
+        self.fill_on_cancel: dict | None = None
 
     def balance_now(self) -> dict:
         return {"ok": True, "balance": self.balance, "allowance": 1_000_000.0, "message": "ok"}
@@ -44,7 +47,21 @@ class MockExecutor:
         self.open_orders.clear()
         return {"ok": True, "reason": ""}
 
-    def market_buy_fak(self, token_id: str, stake_usd: float, limit_px: float) -> dict:
+    def confirm_cancelled(self, order_ids: list[str]) -> set[str]:
+        ids = [str(x).strip() for x in order_ids if str(x).strip()]
+        if self.keep_open:
+            return {oid.lower() for oid in ids}
+        for oid in ids:
+            self.cancel_order(oid)
+        if self.fill_on_cancel is not None:
+            self.fills_to_return.append(self.fill_on_cancel)
+            self.fill_on_cancel = None
+        return set()
+
+    def ask_depth_usd(self, token_id: str, limit_px: float) -> float | None:
+        return self.depth_usd
+
+    def market_buy_fak(self, token_id: str, stake_usd: float, limit_px: float, slippage: float | None = None) -> dict:
         self.seq += 1
         oid = f"0xfakb{self.seq}"
         px = round(limit_px, 2)
@@ -216,6 +233,91 @@ class TestPFairLiveBook(unittest.TestCase):
         self.assertEqual(len(self.ex.fak_sells), 1)
         self.assertEqual(len(self.book.summary()["open"]), 0)
         self.assertLess(self.book.summary()["closedPnl"], 0.0)
+
+    def _open_main(self, quote: dict, fair: float) -> dict:
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 10.0,
+            self.w, quote, None, None, None, fair, "gamma_ptb", True,
+        )
+        order = next(o for o in self.book.summary()["openOrders"] if o["side"] == "up")
+        self.ex.open_orders.pop(order["order_id"], None)
+        self.ex.fills_to_return.append({
+            "fill_key": f"main:{order['order_id']}",
+            "trade_id": "main",
+            "order_id": order["order_id"],
+            "token_id": "TU1",
+            "side": "BUY",
+            "shares": float(order["shares"]),
+            "price": float(order["limit_px"]),
+            "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        return order
+
+    def test_taker_waits_until_resting_hedge_is_cancelled(self) -> None:
+        self._open_main(self.q_eq, 0.50)
+        # Ask второй стороны дороже потолка — ставится лимитка хеджа, тейкера нет.
+        q_limit = {"up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.40, "down_ask": 0.55}
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 30.0,
+            self.w, q_limit, None, None, None, 0.55, "gamma_ptb", True,
+        )
+        hedge = [o for o in self.book.summary()["openOrders"] if o["role"] == "hedge"]
+        self.assertEqual(len(hedge), 1)
+        self.ex.keep_open = True
+        before = len(self.ex.fak_buys)
+        q_take = {"up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.40, "down_ask": 0.42}
+        res = self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 40.0,
+            self.w, q_take, None, None, None, 0.55, "gamma_ptb", True,
+        )
+        self.assertEqual(len(self.ex.fak_buys), before)
+        self.assertTrue(any("hedge wait cancel" in e for e in res["events"]))
+        self.assertEqual(len(self.book.summary()["open"]), 1)
+
+    def test_fill_during_cancel_does_not_send_second_hedge(self) -> None:
+        order = self._open_main(self.q_eq, 0.50)
+        q_limit = {"up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.40, "down_ask": 0.55}
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 30.0,
+            self.w, q_limit, None, None, None, 0.55, "gamma_ptb", True,
+        )
+        hedge = next(o for o in self.book.summary()["openOrders"] if o["role"] == "hedge")
+        self.ex.fill_on_cancel = {
+            "fill_key": "hedge-fill",
+            "trade_id": "hedge",
+            "order_id": hedge["order_id"],
+            "token_id": "TD1",
+            "side": "BUY",
+            "shares": 5.0,
+            "price": float(hedge["limit_px"]),
+            "taker": False,
+        }
+        q_take = {"up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.40, "down_ask": 0.42}
+        res = self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 40.0,
+            self.w, q_take, None, None, None, 0.55, "gamma_ptb", True,
+        )
+        self.assertEqual(self.ex.fak_buys, [])
+        self.assertFalse(any(e.startswith("taker hedge") for e in res["events"]))
+        sides = {row["side"] for row in self.book.summary()["open"]}
+        self.assertEqual(sides, {"up", "down"})
+        self.assertEqual(self.book.summary()["unhedgedCount"], 0)
+        self.assertNotEqual(order["order_id"], hedge["order_id"])
+
+    def test_partial_book_buys_only_size_that_keeps_the_lock(self) -> None:
+        quote = {"up_bid": 0.20, "up_ask": 0.29, "down_bid": 0.70, "down_ask": 0.80}
+        self._open_main(quote, 0.30)
+        self.ex.depth_usd = 1.50
+        q_take = {"up_bid": 0.48, "up_ask": 0.49, "down_bid": 0.49, "down_ask": 0.50}
+        res = self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 40.0,
+            self.w, q_take, None, None, None, 0.50, "gamma_ptb", True,
+        )
+        self.assertEqual(len(self.ex.fak_buys), 1)
+        self.assertAlmostEqual(self.ex.fak_buys[0]["stake_usd"], 1.50, places=2)
+        self.assertTrue(any("taker hedge" in e for e in res["events"]))
+        self.assertEqual(self.book.summary()["unhedgedCount"], 0)
 
 
 if __name__ == "__main__":

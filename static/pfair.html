@@ -189,7 +189,24 @@ function buildLine(points) {
 }
 
 function fmtTime(sec) {
-  return new Date(sec * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  return moscowFmt(sec, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function moscowDate(time) {
+  const sec = typeof time === "number" ? time : Math.floor(Date.UTC(time.year, (time.month || 1) - 1, time.day || 1) / 1000);
+  return new Date(sec * 1000);
+}
+function moscowFmt(time, opts) {
+  return new Intl.DateTimeFormat("ru-RU", Object.assign({ timeZone: "Europe/Moscow" }, opts)).format(moscowDate(time));
+}
+function moscowTick(time, tickMarkType) {
+  if (tickMarkType <= 0) return moscowFmt(time, { year: "numeric" });
+  if (tickMarkType === 1) return moscowFmt(time, { month: "short" });
+  if (tickMarkType === 2) return moscowFmt(time, { day: "2-digit", month: "short" });
+  return moscowFmt(time, { hour: "2-digit", minute: "2-digit" });
+}
+function moscowTime(time) {
+  return moscowFmt(time, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
 function setHud(val, delta, extra) {
@@ -213,10 +230,10 @@ function initTvChart() {
     grid: { vertLines: { color: "rgba(42, 46, 57, 0.5)" }, horzLines: { color: "rgba(42, 46, 57, 0.5)" } },
     crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
     rightPriceScale: { borderColor: "#2a2e39", scaleMargins: { top: 0.12, bottom: 0.12 } },
-    timeScale: { borderColor: "#2a2e39", timeVisible: true, secondsVisible: false, rightOffset: 6 },
+    timeScale: { borderColor: "#2a2e39", timeVisible: true, secondsVisible: false, rightOffset: 6, tickMarkFormatter: moscowTick },
     handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
     handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true },
-    localization: { locale: "ru-RU", priceFormatter: (p) => p.toFixed(2) + " $" },
+    localization: { locale: "ru-RU", timeFormatter: moscowTime, priceFormatter: (p) => p.toFixed(2) + " $" },
   });
   tvState.chart = chart;
   createSeries();

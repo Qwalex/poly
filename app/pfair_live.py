@@ -271,6 +271,50 @@ class CLOBLiveExecutor:
         except Exception as exc:
             return {"ok": False, "reason": _safe_text(exc)}
 
+    def confirm_cancelled(self, order_ids: list[str]) -> set[str]:
+        """Снимает заявки и возвращает id, которые биржа всё ещё держит открытыми.
+
+        Пустой набор значит, что каждую заявку можно считать снятой или уже исполненной.
+        Если стакан открытых заявок прочитать не удалось, id остаются в ответе:
+        тейкер поверх них не отправляется.
+        """
+        ids: list[str] = []
+        seen: set[str] = set()
+        for raw in order_ids:
+            oid = str(raw or "").strip()
+            key = oid.lower()
+            if not oid or key in seen:
+                continue
+            seen.add(key)
+            ids.append(oid)
+        if not ids:
+            return set()
+        for oid in ids:
+            self.cancel_order(oid)
+        pending = {oid.lower() for oid in ids}
+        for _ in range(4):
+            if not pending:
+                break
+            time.sleep(0.2)
+            live = self.fetch_open_order_ids()
+            if live is None:
+                continue
+            pending = {oid for oid in pending if oid in live}
+        return pending
+
+    def ask_depth_usd(self, token_id: str, limit_px: float) -> float | None:
+        """Сколько долларов продаётся по ask не дороже limit_px. None, если стакан не прочитан."""
+        try:
+            from app.trading import _read_book
+            with self.exchange._lock:
+                raw = self._client().get_order_book(token_id)
+            book = _read_book(raw)
+        except Exception as exc:
+            log.info("pfair_live depth %s: %s", str(token_id)[:12], _safe_text(exc))
+            return None
+        cap = float(limit_px) + 1e-9
+        return sum(size * price for price, size in book["asks"] if price <= cap)
+
     def cancel_all(self) -> dict:
         try:
             with self.exchange._lock:
@@ -280,10 +324,20 @@ class CLOBLiveExecutor:
         except Exception as exc:
             return {"ok": False, "reason": _safe_text(exc)}
 
-    def market_buy_fak(self, token_id: str, stake_usd: float, limit_px: float) -> dict:
-        """Рыночная покупка FAK не дороже limit_px."""
+    def market_buy_fak(
+        self,
+        token_id: str,
+        stake_usd: float,
+        limit_px: float,
+        slippage: float | None = None,
+    ) -> dict:
+        """Рыночная покупка FAK не дороже limit_px.
+
+        slippage=0 не даёт заплатить выше переданного потолка. Для хеджа потолок — цена замка.
+        """
+        slip = ORDER_SLIPPAGE if slippage is None else float(slippage)
         try:
-            prev = self.exchange.preview(token_id, float(limit_px), ORDER_SLIPPAGE, float(stake_usd))
+            prev = self.exchange.preview(token_id, float(limit_px), slip, float(stake_usd))
             if prev.get("skip"):
                 return {
                     "ok": False,
@@ -1091,6 +1145,54 @@ class PFairLiveBook:
 
         return {"fills": new_fills, "closed_missing": closed_missing}
 
+    @staticmethod
+    def _lock_after_buy(state: dict, side: str, add_shares: float, add_stake: float) -> float:
+        """Замок после дополнительной покупки. Положительный — пара уже в плюсе."""
+        shares = {
+            "up": base_mm._shares(state, "up"),
+            "down": base_mm._shares(state, "down"),
+        }
+        shares[side] = shares.get(side, 0.0) + float(add_shares)
+        cost = base_mm._invested(state) + float(add_stake)
+        return min(shares["up"], shares["down"]) - cost
+
+    def _hedge_buy(
+        self,
+        ex: Any,
+        state: dict,
+        side: str,
+        token_id: str,
+        need_shares: float,
+        cap_px: float,
+        ask: float | None,
+    ) -> tuple[float, float] | None:
+        """Ставка тейкер-хеджа: не дороже потолка замка и не больше доступного ask.
+
+        Возвращает (stake, limit_px) либо None, если объёма не хватает на положительный замок.
+        """
+        cap = round(float(cap_px), 2)
+        if cap < 0.01 or need_shares <= 1e-6:
+            return None
+        if ask is None or ask > cap + 1e-9:
+            return None
+        unit = min(float(ask), cap)
+        full = max(MIN_STAKE, round(need_shares * unit + 1e-9, 2))
+        if full / unit + 1e-9 < need_shares:
+            full = round(full + 0.01, 2)
+        depth = ex.ask_depth_usd(token_id, cap) if hasattr(ex, "ask_depth_usd") else None
+        if depth is None:
+            stake = full
+        else:
+            stake = min(full, math.floor(float(depth) * 100.0) / 100.0)
+        if stake + 1e-9 < MIN_STAKE:
+            return None
+        shares = stake / unit
+        if self._lock_after_buy(state, side, shares, stake) <= 1e-9:
+            return None
+        # Лимит равен текущему ask, не потолку. Если книга уйдёт выше, этот тик
+        # пропускается и следующий повторит попытку, пока ask ещё внутри замка.
+        return stake, round(unit, 2)
+
     # ---------- Один тик стратегии (реальные ордера) ----------
 
     def apply_tick(
@@ -1344,11 +1446,21 @@ class PFairLiveBook:
                         events.append(f"queue fok {sn['side']} <={sn['limit_px']:.2f}")
                     elif actions["take"] is not None:
                         leg = actions["take"]
+                        heavy, _light, need = base_mm._imbalance(state)
+                        avg_heavy = 0.0
+                        if heavy and base_mm._shares(state, heavy) > 1e-9:
+                            avg_heavy = float((state.get("stake_by_side") or {}).get(heavy) or 0.0) / base_mm._shares(state, heavy)
+                        age = 0.0
+                        if state.get("first_add_ts") is not None:
+                            age = max(0.0, float(now) - float(state["first_add_ts"]))
+                        cap_px = base_mm._cents(base_mm.effective_pair_max(frame, age) - avg_heavy)
                         plan_take = {
                             "side": leg["side"],
                             "token_id": tokens[leg["side"]],
                             "price": float(leg["price"]),
                             "stake": max(MIN_STAKE, float(leg["stake"])),
+                            "cap_px": cap_px,
+                            "need_shares": float(need),
                         }
                     elif actions["merge"] and not state.get("merged"):
                         lock_pnl = self._check_and_mark_lock_conn(conn, start_ts, frame)
@@ -1381,30 +1493,36 @@ class PFairLiveBook:
         notices: list[str] = []
         changed = False
 
-        # 2a. Снять старые ордера с прошлых окон + плановые отмены
+        # 2a. Снять заявки и дождаться, что биржа их отпустила. В базе строка
+        # остаётся открытой, пока sync не увидит филл или отсутствие в стакане:
+        # иначе тейкер уходит поверх ещё живой лимитки.
+        cancel_rows = list(stale_orders_to_cancel) + [o for o, _reason in plan_cancels]
+        cancel_ids = [str(o.get("order_id") or "") for o in cancel_rows if o.get("order_id")]
+        if hasattr(ex, "confirm_cancelled"):
+            still_open = ex.confirm_cancelled(cancel_ids)
+        else:
+            for oid in cancel_ids:
+                ex.cancel_order(oid)
+            still_open = set()
+        if cancel_ids:
+            try:
+                self.sync_orders_and_fills()
+            except Exception:
+                log.warning("pfair_live: sync после отмены не удался", exc_info=True)
         for o in stale_orders_to_cancel:
-            if o.get("order_id"):
-                ex.cancel_order(o["order_id"])
-            with self._lock, self._connect() as conn:
-                conn.execute(
-                    "update live_orders set status = 'cancelled', reason = 'окно сменилось' where id = ? and status = 'open'",
-                    (o["id"],),
-                )
             events.append(f"cancel stale {o['side']}")
-
         for o, reason in plan_cancels:
-            if o.get("order_id"):
-                res_c = ex.cancel_order(o["order_id"])
-                if not res_c.get("ok"):
-                    log.info("pfair_live cancel %s: %s", o["order_id"][:12], res_c.get("reason"))
-            with self._lock, self._connect() as conn:
-                conn.execute(
-                    "update live_orders set status = 'cancelled', reason = ? where id = ? and status = 'open'",
-                    (reason, o["id"]),
-                )
             events.append(f"cancel {o['side']} ({reason})")
 
-        # 2b. Стоп-продажа односторонней ноги (FAK SELL)
+        # 2b. Стоп-продажа односторонней ноги (FAK SELL).
+        # Если за время отмены хедж уже исполнился, продавать ногу нельзя.
+        if plan_stop_sell is not None:
+            with self._lock, self._connect() as conn:
+                state_now = self._window_state_conn(conn, start_ts, frame)
+            _heavy, _light, need_now = base_mm._imbalance(state_now)
+            if state_now.get("merged") or _heavy != plan_stop_sell["side"] or need_now <= 1e-6:
+                plan_stop_sell = None
+                events.append("stop skipped")
         if plan_stop_sell is not None:
             res_s = ex.market_sell_fak(plan_stop_sell["token_id"], plan_stop_sell["shares"], plan_stop_sell["price"])
             with self._lock, self._connect() as conn:
@@ -1471,50 +1589,85 @@ class PFairLiveBook:
                 else:
                     self._log_event_conn(conn, frame, start_ts, "snipe_miss", res_f.get("reason") or res_f.get("status") or "")
 
-        # 2d. Немедленный тейкер-хедж (FAK BUY)
+        # 2d. Немедленный тейкер-хедж (FAK BUY) только на недостающие шары
+        # и только после того, как лимитка на этот токен ушла из стакана.
         if plan_take is not None:
-            res_t = ex.market_buy_fak(plan_take["token_id"], plan_take["stake"], plan_take["price"])
             with self._lock, self._connect() as conn:
-                if res_t.get("balance") is not None:
-                    conn.execute(
-                        "update config set wallet_balance = ?, wallet_allowance = ?, wallet_checked_at = ? where id = 1",
-                        (float(res_t["balance"]), float(res_t.get("allowance") or 0.0), _now()),
+                busy = conn.execute(
+                    "select 1 from live_orders where status = 'open' and token_id = ?",
+                    (plan_take["token_id"],),
+                ).fetchone()
+                state_now = self._window_state_conn(conn, start_ts, frame)
+            if busy is not None or str(plan_take["token_id"]).lower() in {x.lower() for x in still_open}:
+                events.append("hedge wait cancel")
+            elif state_now.get("merged"):
+                events.append("hedge already locked")
+            else:
+                _heavy, light, need = base_mm._imbalance(state_now)
+                ask = base_mm._price((book_quotes or {}).get(f"{plan_take['side']}_ask"))
+                sized = None
+                if light == plan_take["side"] and need > 1e-6:
+                    sized = self._hedge_buy(
+                        ex, state_now, plan_take["side"], plan_take["token_id"],
+                        need, float(plan_take.get("cap_px") or plan_take["price"]), ask,
                     )
-                if res_t.get("ok"):
-                    sh = float(res_t["shares"])
-                    px = float(res_t["fill_price"])
-                    st = float(res_t["filled_usd"])
-                    self._record_position_fill_conn(
-                        conn,
-                        start_ts=start_ts,
-                        frame=frame,
-                        condition_id=cond,
-                        slug=slug,
-                        token_id=plan_take["token_id"],
-                        side=plan_take["side"],
-                        price=px,
-                        shares=sh,
-                        stake=st,
-                        role="hedge",
-                        taker=True,
-                        order_id=str(res_t.get("order_id") or ""),
-                    )
-                    self._log_event_conn(conn, frame, start_ts, "taker_hedge", f"{plan_take['side']} {sh:.2f} @{px:.2f} ({st:.2f}$)")
-                    lock_pnl = self._check_and_mark_lock_conn(conn, start_ts, frame)
-                    self._snapshot_equity_conn(conn)
-                    changed = True
-                    events.append(f"taker hedge {plan_take['side']} @{px:.2f} ({st:.2f}$)")
-                    if lock_pnl is not None:
-                        events.append(f"lock +{lock_pnl:.2f}$")
-                        notices.append(f"[Реал p_fair+] {frame}: ЗАМОК (тейкер-хедж @{px:.2f}, +{lock_pnl:.2f} $)")
-                    else:
-                        notices.append(f"[Реал p_fair+] {frame}: тейкер-хедж {plan_take['side'].upper()} @{px:.2f} ({st:.2f} $)")
+                if sized is None:
+                    with self._lock, self._connect() as conn:
+                        self._log_event_conn(conn, frame, start_ts, "hedge_miss", "хедж не даёт замок или ask выше потолка")
+                    events.append("hedge skip")
                 else:
-                    err = _safe_text(res_t.get("reason") or res_t.get("status") or "hedge rejected")
-                    self._log_event_conn(conn, frame, start_ts, "hedge_miss", err)
+                    stake, cap_px = sized
+                    res_t = ex.market_buy_fak(plan_take["token_id"], stake, cap_px, slippage=0.0)
+                    with self._lock, self._connect() as conn:
+                        if res_t.get("balance") is not None:
+                            conn.execute(
+                                "update config set wallet_balance = ?, wallet_allowance = ?, wallet_checked_at = ? where id = 1",
+                                (float(res_t["balance"]), float(res_t.get("allowance") or 0.0), _now()),
+                            )
+                        if res_t.get("ok"):
+                            sh = float(res_t["shares"])
+                            px = float(res_t["fill_price"])
+                            st = float(res_t["filled_usd"])
+                            self._record_position_fill_conn(
+                                conn,
+                                start_ts=start_ts,
+                                frame=frame,
+                                condition_id=cond,
+                                slug=slug,
+                                token_id=plan_take["token_id"],
+                                side=plan_take["side"],
+                                price=px,
+                                shares=sh,
+                                stake=st,
+                                role="hedge",
+                                taker=True,
+                                order_id=str(res_t.get("order_id") or ""),
+                            )
+                            self._log_event_conn(conn, frame, start_ts, "taker_hedge", f"{plan_take['side']} {sh:.2f} @{px:.2f} ({st:.2f}$)")
+                            lock_pnl = self._check_and_mark_lock_conn(conn, start_ts, frame)
+                            self._snapshot_equity_conn(conn)
+                            changed = True
+                            events.append(f"taker hedge {plan_take['side']} @{px:.2f} ({st:.2f}$)")
+                            if lock_pnl is not None:
+                                events.append(f"lock +{lock_pnl:.2f}$")
+                                notices.append(f"[Реал p_fair+] {frame}: ЗАМОК (тейкер-хедж @{px:.2f}, +{lock_pnl:.2f} $)")
+                            else:
+                                notices.append(f"[Реал p_fair+] {frame}: тейкер-хедж {plan_take['side'].upper()} @{px:.2f} ({st:.2f} $)")
+                        else:
+                            err = _safe_text(res_t.get("reason") or res_t.get("status") or "hedge rejected")
+                            self._log_event_conn(conn, frame, start_ts, "hedge_miss", err)
 
-        # 2e. Постановка реальных GTC post_only BUY лимиток
+        # 2e. Постановка реальных GTC post_only BUY лимиток.
+        # На токен, где заявка ещё открыта, новую не ставим.
         for p in plan_places:
+            with self._lock, self._connect(readonly=True) as conn:
+                busy = conn.execute(
+                    "select 1 from live_orders where status = 'open' and token_id = ?",
+                    (p["token_id"],),
+                ).fetchone()
+            if busy is not None:
+                events.append(f"place-wait {p['side']}")
+                continue
             res_p = ex.place_limit_buy(p["token_id"], p["limit_px"], p["shares"])
             with self._lock, self._connect() as conn:
                 if res_p.get("ok") and res_p.get("order_id"):
