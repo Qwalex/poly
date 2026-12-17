@@ -45,6 +45,8 @@ STOP_CONFIRM_SEC = pv2.STOP_CONFIRM_SEC
 ORDER_SLIPPAGE = 0.01     # допуск цены при отправке FAK (тейкер-хедж / стоп-продажа)
 REQUOTE_COOLDOWN_SEC = 3.0  # анти-спам для неэкстренной перестановки лимитки
 SYNC_INTERVAL_SEC = 1.5     # частота сверки открытых ордеров и трейдов на бирже
+ORDER_MATCH_AFTER_END_SEC = 300.0  # сверять снятую лимитку до конца окна и ещё 5 минут
+MATCH_RECHECK_SEC = 20.0    # как часто перечитывать size_matched у уже снятых заявок
 WALLET_SYNC_SEC = 60.0      # частота обновления баланса USDC кошелька
 EQUITY_INTERVAL_SEC = 30.0
 REST_FALLBACK_INTERVAL = 4.0
@@ -498,6 +500,39 @@ class CLOBLiveExecutor:
                 return tot_sh, tot_usd / tot_sh, tot_usd
         return None
 
+    def fetch_order_matched(self, order_id: str) -> dict | None:
+        """Сколько шаров ордер уже набрал. None — биржа не ответила, ноль отличать нельзя.
+
+        size_matched живёт и после отмены: лимитка часто исполняется в тот же момент,
+        когда мы её снимаем, и в журнале иначе остаётся «0 шаров».
+        """
+        oid = str(order_id or "").strip()
+        if not oid:
+            return None
+        try:
+            with self.exchange._lock:
+                raw = self._client().get_order(oid)
+        except Exception as exc:
+            log.warning("pfair_live get_order %s: %s", oid[:12], _safe_text(exc))
+            return None
+        if not isinstance(raw, dict):
+            return None
+        raw_sh = raw.get("size_matched")
+        if raw_sh is None:
+            raw_sh = raw.get("sizeMatched")
+        try:
+            shares = float(raw_sh or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if shares > 1_000_000:
+            shares /= 1_000_000.0
+        try:
+            price = float(raw.get("price") or 0.0)
+        except (TypeError, ValueError):
+            price = 0.0
+        token = str(raw.get("asset_id") or raw.get("assetId") or "")
+        return {"order_id": oid.lower(), "shares": shares, "price": price, "token_id": token}
+
     def fetch_open_order_ids(self) -> set[str] | None:
         try:
             with self.exchange._lock:
@@ -600,6 +635,7 @@ class PFairLiveBook:
         self._executor = executor
         self._pending_fok: dict[tuple[str, int], dict] = {}
         self._stop_since: dict[tuple[str, int], float] = {}
+        self._match_checked: dict[str, float] = {}
         key = str(self.path.resolve())
         with _INIT_LOCK:
             need_init = key not in _INITIALIZED
@@ -887,6 +923,15 @@ class PFairLiveBook:
         order_id: str,
     ) -> None:
         fee = calc_taker_fee(stake, price, fee_rate_for_frame(frame)) if taker else 0.0
+        held = conn.execute(
+            "select status from positions where token_id = ?", (token_id,)
+        ).fetchone()
+        if held is not None and str(held["status"]) != "open":
+            self._log_event_conn(
+                conn, frame, int(start_ts), "late_fill",
+                f"{side} {shares:.2f} @{price:.2f} не добавлен: позиция уже закрыта",
+            )
+            return
         existing = conn.execute(
             "select * from positions where token_id = ? and status = 'open'", (token_id,)
         ).fetchone()
@@ -994,18 +1039,141 @@ class PFairLiveBook:
             self._log_event_conn(conn, "sys", 0, "cancel_all", f"{reason} (снято {cancelled})")
         return cancelled
 
+    def _book_order_match_conn(self, conn: sqlite3.Connection, order: dict, snap: dict) -> bool:
+        """Дописывает шары, которые биржа уже набрала по лимитке, но журнал ещё не видел.
+
+        Закрытую позицию не переписывает: поздний филл только отмечается в clob_fills.
+        """
+        oid = str(order.get("order_id") or "").strip().lower()
+        if not oid:
+            return False
+        try:
+            matched = float(snap.get("shares") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if matched <= 0.01:
+            return False
+        known = float(conn.execute(
+            "select coalesce(sum(shares), 0) from clob_fills where lower(order_id) = ?",
+            (oid,),
+        ).fetchone()[0] or 0.0)
+        delta = matched - known
+        conn.execute(
+            "update live_orders set filled_shares = ? where id = ? and filled_shares < ?",
+            (matched, order["id"], matched),
+        )
+        if delta <= 0.05:
+            return False
+        try:
+            px = float(snap.get("price") or 0.0)
+        except (TypeError, ValueError):
+            px = 0.0
+        if not (0.0 < px < 1.0):
+            px = float(order["limit_px"])
+        stake = delta * px
+        fill_key = f"order-matched:{oid}:{matched:.4f}"
+        if conn.execute("select 1 from clob_fills where fill_key = ?", (fill_key,)).fetchone():
+            return False
+        token = str(snap.get("token_id") or order.get("token_id") or "")
+        held = conn.execute(
+            "select status from positions where token_id = ?", (token,)
+        ).fetchone() if token else None
+        conn.execute(
+            """insert into clob_fills (fill_key, order_id, token_id, shares, price, stake, fee, created_at)
+               values (?, ?, ?, ?, ?, ?, 0, ?)""",
+            (fill_key, oid, token, delta, px, stake, _now()),
+        )
+        if held is not None and str(held["status"]) != "open":
+            self._log_event_conn(
+                conn, order["frame"], int(order["start_ts"]), "late_fill",
+                f"{order['side']} +{delta:.2f} @{px:.2f} после закрытия, в позицию не добавлен",
+            )
+            return False
+        state_before = self._window_state_conn(conn, int(order["start_ts"]), order["frame"])
+        is_first = base_mm._invested(state_before) <= 1e-9
+        pos_role = "main" if (order["role"] == "entry" and is_first) else "hedge"
+        self._record_position_fill_conn(
+            conn,
+            start_ts=int(order["start_ts"]),
+            frame=order["frame"],
+            condition_id=order.get("condition_id") or "",
+            slug=order.get("slug") or "",
+            token_id=token,
+            side=order["side"],
+            price=px,
+            shares=delta,
+            stake=stake,
+            role=pos_role,
+            taker=False,
+            order_id=oid,
+        )
+        self._log_event_conn(
+            conn, order["frame"], int(order["start_ts"]), "fill",
+            f"{pos_role} {order['side']} {delta:.2f} @{px:.2f} ({stake:.2f}$) по size_matched",
+        )
+        return True
+
+    def _match_targets(self, orders: list[dict], now: float) -> list[dict]:
+        """Открытые заявки всегда. Снятые с нулевым филлом — пачкой, пока окно не закрылось."""
+        chosen: list[dict] = []
+        cancelled: list[dict] = []
+        horizon = now - ORDER_MATCH_AFTER_END_SEC
+        for order in orders:
+            oid = str(order.get("order_id") or "").strip().lower()
+            if not oid:
+                continue
+            if order["status"] == "open":
+                chosen.append(order)
+                continue
+            if order["status"] != "cancelled":
+                continue
+            if float(order.get("filled_shares") or 0.0) + 0.05 >= float(order.get("shares") or 0.0):
+                continue
+            if float(order.get("start_ts") or 0.0) + 3600.0 < horizon:
+                continue
+            if now - self._match_checked.get(oid, 0.0) < MATCH_RECHECK_SEC:
+                continue
+            cancelled.append(order)
+        cancelled.sort(key=lambda row: float(row.get("placed_at") or 0.0), reverse=True)
+        return chosen + cancelled[:8]
+
+    def _read_matches(self, orders: list[dict], now: float) -> dict[str, dict | None]:
+        ex = self._exec()
+        if not hasattr(ex, "fetch_order_matched"):
+            return {}
+        found: dict[str, dict | None] = {}
+        for order in orders:
+            oid = str(order.get("order_id") or "").strip()
+            key = oid.lower()
+            if not key:
+                continue
+            found[key] = ex.fetch_order_matched(oid)
+            self._match_checked[key] = now
+        return found
+
     def sync_orders_and_fills(self) -> dict:
-        """Сверяет открытые (и недавно снятые) лимитные ордера с биржей и фиксирует реальные филлы."""
+        """Сверяет открытые и недавно снятые лимитки с биржей и фиксирует реальные филлы."""
         now = time.time()
         with self._lock, self._connect(readonly=True) as conn:
-            # Смотрим открытые + недавно отменённые за последние 3 мин (на случай race cancel vs fill!)
+            # Снятые заявки текущего окна тоже читаем: size_matched часто появляется
+            # уже после того, как стакан перестал показывать ордер.
             tracked = [
                 dict(r)
                 for r in conn.execute(
                     """select * from live_orders
-                       where order_id <> ''
-                         and (status = 'open' or (status = 'cancelled' and placed_at >= ?))""",
-                    (now - 180.0,),
+                       where order_id <> '' and status = 'open'
+                       union all
+                       select * from live_orders
+                       where id in (
+                         select id from live_orders
+                         where order_id <> ''
+                           and status = 'cancelled'
+                           and filled_shares + 0.05 < shares
+                           and start_ts + 3600 >= ?
+                         order by placed_at desc
+                         limit 8
+                       )""",
+                    (now - ORDER_MATCH_AFTER_END_SEC,),
                 ).fetchall()
             ]
         if not tracked:
@@ -1014,6 +1182,26 @@ class PFairLiveBook:
         order_by_oid = {str(r["order_id"]).strip().lower(): r for r in tracked if r.get("order_id")}
         open_on_exchange = self._exec().fetch_open_order_ids()
         recent_fills = self._exec().fetch_recent_fills_for_orders(set(order_by_oid.keys()))
+        matches = self._read_matches(self._match_targets(tracked, now), now)
+        if open_on_exchange is not None:
+            retry: list[dict] = []
+            for order in tracked:
+                if order["status"] != "open":
+                    continue
+                oid = str(order.get("order_id") or "").strip().lower()
+                if not oid or oid in open_on_exchange:
+                    continue
+                if now - float(order.get("placed_at") or 0.0) < 4.0:
+                    continue
+                snap = matches.get(oid)
+                if snap is not None and float(snap.get("shares") or 0.0) <= 0.01:
+                    retry.append(order)
+            if retry:
+                # Филл в гонке с отменой часто виден со второй попытки, уже после ухода из стакана.
+                time.sleep(0.25)
+                for key, snap in self._read_matches(retry, time.time()).items():
+                    if snap is not None:
+                        matches[key] = snap
 
         new_fills = 0
         closed_missing = 0
@@ -1103,7 +1291,33 @@ class PFairLiveBook:
                         if ro["order_id"]:
                             orders_to_cancel_after_fill.append((int(ro["id"]), str(ro["order_id"])))
 
-            # 2. Если ордер числится open в БД, но его уже нет в get_open_orders на бирже (и он старше 4 с)
+            # 1b. size_matched самой заявки. Лента трейдов его иногда ещё не содержит.
+            for order in tracked:
+                oid = str(order.get("order_id") or "").strip().lower()
+                snap = matches.get(oid)
+                if not snap:
+                    continue
+                if self._book_order_match_conn(conn, order, snap):
+                    new_fills += 1
+                    fr = order["frame"]
+                    notices.append(
+                        f"[Реал p_fair+] {fr}: филл {order['side'].upper()} "
+                        f"{float(snap.get('shares') or 0):.2f} шар. по заявке"
+                    )
+                    if order["role"] == "entry":
+                        siblings = conn.execute(
+                            "select id, order_id from live_orders where status = 'open' and frame = ? and start_ts = ? and id <> ? and role = 'entry'",
+                            (fr, int(order["start_ts"]), order["id"]),
+                        ).fetchall()
+                        for sib in siblings:
+                            if sib["order_id"]:
+                                orders_to_cancel_after_fill.append((int(sib["id"]), str(sib["order_id"])))
+                    lock_pnl = self._check_and_mark_lock_conn(conn, int(order["start_ts"]), order["frame"])
+                    if lock_pnl is not None:
+                        notices.append(f"[Реал p_fair+] {fr}: ЗАМОК собран (+{lock_pnl:.2f} $, ждёт резолва)")
+
+            # 2. Если ордер числится open в БД, но его уже нет в стакане (и он старше 4 с).
+            # Неизвестный size_matched не превращаем в «снят с нулём»: тейкер тогда купит вторую ногу.
             if open_on_exchange is not None:
                 for r in tracked:
                     if r["status"] != "open":
@@ -1112,6 +1326,8 @@ class PFairLiveBook:
                     if oid in open_on_exchange:
                         continue
                     if now - float(r["placed_at"] or 0.0) < 4.0:
+                        continue
+                    if oid in matches and matches[oid] is None:
                         continue
                     cur = conn.execute("select filled_shares, status from live_orders where id = ?", (r["id"],)).fetchone()
                     if cur and cur["status"] == "open":

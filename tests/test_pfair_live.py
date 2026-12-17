@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -27,6 +28,8 @@ class MockExecutor:
         self.depth_usd: float | None = None
         self.keep_open = False
         self.fill_on_cancel: dict | None = None
+        self.matched: dict[str, dict] = {}
+        self.unknown_orders: set[str] = set()
 
     def balance_now(self) -> dict:
         return {"ok": True, "balance": self.balance, "allowance": 1_000_000.0, "message": "ok"}
@@ -103,6 +106,26 @@ class MockExecutor:
     def fetch_recent_fills_for_orders(self, order_ids: set[str]) -> list[dict]:
         wanted = {x.lower() for x in order_ids}
         return [f for f in self.fills_to_return if f["order_id"].lower() in wanted]
+
+    def fetch_order_matched(self, order_id: str) -> dict | None:
+        oid = str(order_id or "").strip().lower()
+        if oid in self.unknown_orders:
+            return None
+        shares = 0.0
+        price = 0.0
+        token = ""
+        for fill in self.fills_to_return:
+            if str(fill.get("order_id") or "").lower() != oid:
+                continue
+            shares += float(fill.get("shares") or 0.0)
+            price = float(fill.get("price") or price)
+            token = str(fill.get("token_id") or token)
+        extra = self.matched.get(oid)
+        if extra:
+            shares = max(shares, float(extra.get("shares") or 0.0))
+            price = float(extra.get("price") or price or 0.0)
+            token = str(extra.get("token_id") or token)
+        return {"order_id": oid, "shares": shares, "price": price, "token_id": token}
 
 
 class TestPFairLiveBook(unittest.TestCase):
@@ -304,6 +327,94 @@ class TestPFairLiveBook(unittest.TestCase):
         self.assertEqual(sides, {"up", "down"})
         self.assertEqual(self.book.summary()["unhedgedCount"], 0)
         self.assertNotEqual(order["order_id"], hedge["order_id"])
+
+    def test_size_matched_on_cancel_is_booked_without_a_trade(self) -> None:
+        self._open_main(self.q_eq, 0.50)
+        q_limit = {"up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.40, "down_ask": 0.55}
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 30.0,
+            self.w, q_limit, None, None, None, 0.55, "gamma_ptb", True,
+        )
+        hedge = next(o for o in self.book.summary()["openOrders"] if o["role"] == "hedge")
+        self.ex.open_orders.pop(hedge["order_id"], None)
+        self.ex.matched[hedge["order_id"].lower()] = {
+            "shares": float(hedge["shares"]),
+            "price": float(hedge["limit_px"]),
+            "token_id": "TD1",
+        }
+        q_take = {"up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.40, "down_ask": 0.42}
+        res = self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 40.0,
+            self.w, q_take, None, None, None, 0.55, "gamma_ptb", True,
+        )
+        self.assertEqual(self.ex.fak_buys, [])
+        self.assertFalse(any(e.startswith("taker hedge") for e in res["events"]))
+        down = next(row for row in self.book.summary()["open"] if row["side"] == "down")
+        self.assertAlmostEqual(float(down["shares"]), float(hedge["shares"]), places=2)
+
+    def test_unknown_match_keeps_the_limit_and_blocks_taker(self) -> None:
+        self._open_main(self.q_eq, 0.50)
+        q_limit = {"up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.40, "down_ask": 0.55}
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 30.0,
+            self.w, q_limit, None, None, None, 0.55, "gamma_ptb", True,
+        )
+        hedge = next(o for o in self.book.summary()["openOrders"] if o["role"] == "hedge")
+        self.ex.open_orders.pop(hedge["order_id"], None)
+        self.ex.unknown_orders.add(hedge["order_id"].lower())
+        q_take = {"up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.40, "down_ask": 0.42}
+        res = self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 40.0,
+            self.w, q_take, None, None, None, 0.55, "gamma_ptb", True,
+        )
+        self.assertEqual(self.ex.fak_buys, [])
+        self.assertTrue(any("hedge wait cancel" in e for e in res["events"]))
+        still = [o for o in self.book.summary()["openOrders"] if o["order_id"] == hedge["order_id"]]
+        self.assertEqual(len(still), 1)
+
+    def test_cancelled_limit_is_reread_until_the_window_ends(self) -> None:
+        start = int(time.time()) // 3600 * 3600
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute(
+                """insert into live_orders (
+                     order_id, start_ts, frame, condition_id, slug, token_id,
+                     side, limit_px, shares, filled_shares, role, placed_at, status, reason
+                   ) values ('0xlate', ?, '1h', 'cond1', 'btc-1h', 'TD1',
+                             'down', 0.42, 5, 0, 'hedge', ?, 'cancelled', 'снят биржей / истёк')""",
+                (start, time.time()),
+            )
+        self.ex.matched["0xlate"] = {"shares": 5.0, "price": 0.42, "token_id": "TD1"}
+        self.book._match_checked.clear()
+        synced = self.book.sync_orders_and_fills()
+        self.assertEqual(synced["fills"], 1)
+        down = next(row for row in self.book.summary()["open"] if row["side"] == "down")
+        self.assertAlmostEqual(float(down["shares"]), 5.0, places=2)
+        self.book._match_checked.clear()
+        again = self.book.sync_orders_and_fills()
+        self.assertEqual(again["fills"], 0)
+        down_again = next(row for row in self.book.summary()["open"] if row["side"] == "down")
+        self.assertAlmostEqual(float(down_again["shares"]), 5.0, places=2)
+
+    def test_match_after_close_does_not_rewrite_the_position(self) -> None:
+        self._open_main(self.q_eq, 0.50)
+        self.book.settle_batch([("TU1", "TD1")])
+        closed_pnl = self.book.summary()["closedPnl"]
+        start = int(time.time()) // 3600 * 3600
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute(
+                """insert into live_orders (
+                     order_id, start_ts, frame, condition_id, slug, token_id,
+                     side, limit_px, shares, filled_shares, role, placed_at, status, reason
+                   ) values ('0xlate2', ?, '1h', 'cond1', 'btc-1h', 'TU1',
+                             'up', 0.50, 5, 0, 'entry', ?, 'cancelled', 'снят биржей / истёк')""",
+                (start, time.time()),
+            )
+        self.ex.matched["0xlate2"] = {"shares": 5.0, "price": 0.50, "token_id": "TU1"}
+        self.book._match_checked.clear()
+        self.book.sync_orders_and_fills()
+        summary = self.book.summary()
+        self.assertEqual(summary["open"], [])
+        self.assertAlmostEqual(summary["closedPnl"], closed_pnl, places=4)
 
     def test_partial_book_buys_only_size_that_keeps_the_lock(self) -> None:
         quote = {"up_bid": 0.20, "up_ask": 0.29, "down_bid": 0.70, "down_ask": 0.80}
