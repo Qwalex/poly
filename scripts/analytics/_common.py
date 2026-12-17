@@ -53,7 +53,7 @@ STRATEGIES: dict[str, dict[str, Any]] = {
     "pfair": {
         "title": "pFair v2", "db": "pfair.sqlite", "table": "positions", "unit": "window",
         "cost": "stake", "value": "shares * COALESCE(mark, price)",
-        "opened": "opened_at", "closed": "closed_at", "start": 100.0,
+        "opened": "opened_at", "closed": "closed_at", "start": 35.0,
         "dims": ["frame", "close_reason", "role", "side"],
     },
     "pinnacle": {
@@ -131,6 +131,10 @@ def start_cash(key: str, conn: sqlite3.Connection, override: float | None) -> fl
                 return float(row[0])
         if key == "momoney":
             from app.momoney import START_CASH  # type: ignore
+
+            return float(START_CASH)
+        if key == "pfair":
+            from app.pfair_v2 import START_CASH  # type: ignore
 
             return float(START_CASH)
         if key == "pinnacle":

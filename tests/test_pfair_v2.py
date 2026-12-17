@@ -232,6 +232,33 @@ class TestPFairV2BookIntegration(unittest.TestCase):
         with self.book._lock, self.book._connect() as conn:
             self.assertEqual(self.book._unhedged_windows_conn(conn), [])
 
+    def test_settle_expired_uses_resolved_token_for_tail(self) -> None:
+        import asyncio
+
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute(
+                """insert into positions (token_id, start_ts, frame, condition_id, slug, side, role,
+                     price, shares, stake, mark, opened_at, status)
+                   values ('T_WIN', ?, '1h', 'cond_1', 's', 'down', 'tail', 0.20, 0.50, 0.10, 0.99, '2026-01-01T00:00:00+00:00', 'open')""",
+                (self.ws,),
+            )
+
+        class _FakeClient:
+            async def midpoints(self, tokens):
+                return {}
+
+            async def resolved_token(self, cond):
+                return "T_WIN" if cond == "cond_1" else None
+
+        rt = pv2._LoopState()
+        asyncio.run(pv2._settle_expired(_FakeClient(), self.book, rt, float(self.ws + 3605)))
+        self.assertEqual(self.book.open_positions(), [])
+        with self.book._lock, self.book._connect() as conn:
+            row = conn.execute("select status, close_price, pnl from positions where token_id = 'T_WIN'").fetchone()
+        self.assertEqual(row["status"], "closed")
+        self.assertAlmostEqual(float(row["close_price"]), 1.0, places=4)
+        self.assertAlmostEqual(float(row["pnl"]), 0.40, places=4)
+
     def test_prune_keeps_1h_ticks_14_days_and_short_frames_48h(self) -> None:
         from app import momoney_feeds as feeds
 

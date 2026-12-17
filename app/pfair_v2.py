@@ -1507,8 +1507,9 @@ async def _settle_expired(client, book: PFairV2Book, runtime: _LoopState, now: f
     settled_items: list[tuple[str, str]] = []
     for cond, rows in expired_by_cond.items():
         try:
-            winner = await client.winning_token(cond)
+            winner = await client.resolved_token(cond)
         except Exception:
+            log.warning("p_fair+: ошибка resolved_token(%s)", cond[:16], exc_info=True)
             continue
         if winner:
             for r in rows:
