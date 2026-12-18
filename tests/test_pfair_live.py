@@ -430,6 +430,114 @@ class TestPFairLiveBook(unittest.TestCase):
         self.assertTrue(any("taker hedge" in e for e in res["events"]))
         self.assertEqual(self.book.summary()["unhedgedCount"], 0)
 
+    def test_trade_after_size_matched_does_not_double_shares(self) -> None:
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 10.0,
+            self.w, self.q_eq, None, None, None, 0.50, "gamma_ptb", True,
+        )
+        order = next(o for o in self.book.summary()["openOrders"] if o["side"] == "up")
+        oid = order["order_id"]
+        self.ex.matched[oid.lower()] = {
+            "shares": float(order["shares"]),
+            "price": float(order["limit_px"]),
+            "token_id": "TU1",
+        }
+        self.book.sync_orders_and_fills()
+        up = next(row for row in self.book.summary()["open"] if row["side"] == "up")
+        self.assertAlmostEqual(float(up["shares"]), float(order["shares"]), places=2)
+
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}",
+            "trade_id": "trade",
+            "order_id": oid,
+            "token_id": "TU1",
+            "side": "BUY",
+            "shares": float(order["shares"]),
+            "price": float(order["limit_px"]),
+            "taker": False,
+        })
+        self.book._match_checked.clear()
+        self.book.sync_orders_and_fills()
+        up_again = next(row for row in self.book.summary()["open"] if row["side"] == "up")
+        self.assertAlmostEqual(float(up_again["shares"]), float(order["shares"]), places=2)
+        self.assertAlmostEqual(float(up_again["stake"]), float(order["shares"]) * float(order["limit_px"]), places=2)
+
+    def test_requote_does_not_place_second_hedge_after_fill(self) -> None:
+        self._open_main(self.q_eq, 0.50)
+        q_limit = {"up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.40, "down_ask": 0.55}
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 30.0,
+            self.w, q_limit, None, None, None, 0.55, "gamma_ptb", True,
+        )
+        hedge = next(o for o in self.book.summary()["openOrders"] if o["role"] == "hedge")
+        self.ex.fill_on_cancel = {
+            "fill_key": "hedge-requote",
+            "trade_id": "hedge-requote",
+            "order_id": hedge["order_id"],
+            "token_id": "TD1",
+            "side": "BUY",
+            "shares": float(hedge["shares"]),
+            "price": float(hedge["limit_px"]),
+            "taker": False,
+        }
+        q_move = {"up_bid": 0.55, "up_ask": 0.56, "down_bid": 0.36, "down_ask": 0.55}
+        res = self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 40.0,
+            self.w, q_move, None, None, None, 0.55, "gamma_ptb", True,
+        )
+        self.assertFalse(any(e.startswith("place hedge") for e in res["events"]))
+        down_orders = [o for o in self.book.summary()["openOrders"] if o["side"] == "down"]
+        self.assertEqual(down_orders, [])
+        down = next(row for row in self.book.summary()["open"] if row["side"] == "down")
+        self.assertAlmostEqual(float(down["shares"]), float(hedge["shares"]), places=2)
+
+    def test_repair_drops_duplicate_fill_once(self) -> None:
+        start = self.ws
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute(
+                """insert into live_orders (
+                     order_id, start_ts, frame, condition_id, slug, token_id,
+                     side, limit_px, shares, filled_shares, role, placed_at, status, reason
+                   ) values ('0xdup', ?, '1h', 'cond1', 'btc-1h', 'TU1',
+                             'up', 0.46, 5, 10, 'entry', ?, 'filled', 'исполнено 10.00')""",
+                (start, float(start)),
+            )
+            conn.execute(
+                """insert into clob_fills (fill_key, order_id, token_id, shares, price, stake, fee, created_at)
+                   values ('order-matched:0xdup:5.0000', '0xdup', 'TU1', 5, 0.46, 2.3, 0, 't1')"""
+            )
+            conn.execute(
+                """insert into clob_fills (fill_key, order_id, token_id, shares, price, stake, fee, created_at)
+                   values ('trade:0xdup', '0xdup', 'TU1', 5, 0.46, 2.3, 0, 't2')"""
+            )
+            conn.execute(
+                """insert into positions (
+                     token_id, start_ts, frame, condition_id, slug, side, role,
+                     price, shares, stake, fee, mark, opened_at, status, order_id
+                   ) values ('TU1', ?, '1h', 'cond1', 'btc-1h', 'up', 'main',
+                             0.46, 10, 4.6, 0, 0.46, 't1', 'open', '0xdup')""",
+                (start,),
+            )
+            conn.execute(
+                """insert into entries (start_ts, frame, kind, reason, created_at)
+                   values (?, '1h', 'merged', 'замок', 't1')""",
+                (start,),
+            )
+            n = self.book._repair_double_booked_conn(conn)
+        self.assertEqual(n, 1)
+        up = next(row for row in self.book.summary()["open"] if row["side"] == "up")
+        self.assertAlmostEqual(float(up["shares"]), 5.0, places=2)
+        self.assertAlmostEqual(float(up["stake"]), 2.3, places=2)
+        with self.book._lock, self.book._connect() as conn:
+            again = self.book._repair_double_booked_conn(conn)
+        self.assertEqual(again, 0)
+        up_again = next(row for row in self.book.summary()["open"] if row["side"] == "up")
+        self.assertAlmostEqual(float(up_again["shares"]), 5.0, places=2)
+
+    def test_tick_below_cent_is_raised(self) -> None:
+        self.assertEqual(pl._normalize_tick(0.001), 0.01)
+        self.assertEqual(pl._normalize_tick(0.01), 0.01)
+
 
 if __name__ == "__main__":
     unittest.main()
