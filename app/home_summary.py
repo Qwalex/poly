@@ -1028,13 +1028,14 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
     live_pnl = live_equity - live_start
     live_active = sum(1 for c in live_cards if c.get("status") == "active")
     live_enabled = live_active > 0
-    # Кошелёк Счёта 2 общий для live-2 (на паузе) и pfair-live — не суммируем его дважды.
+    # Кошелёк Счёта 2 у pfair-live, Счёт 3 общий для live-2 и momoney-live — не суммируем дважды.
     wallet_by_slot: dict[str, float] = {}
     for c in live_cards:
         wb = c.get("walletBalance")
         if wb is None:
             continue
-        slot_key = "2" if c.get("key") in ("live-2", "pfair-live") else str(c.get("key") or "")
+        key = c.get("key")
+        slot_key = "2" if key == "pfair-live" else ("3" if key in ("live-2", "momoney-live") else str(key or ""))
         if slot_key not in wallet_by_slot or c.get("status") == "active":
             wallet_by_slot[slot_key] = float(wb)
     live_wallets = list(wallet_by_slot.values())

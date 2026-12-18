@@ -147,8 +147,9 @@ def live_accounts() -> dict[str, LiveAccount]:
             leader_wallet=SECOND_LEADER_WALLET,
             leader_name=SECOND_LEADER_NAME,
             leader_slot=SECOND_LEADER_SLOT,
-            env_suffix="_2",
-            label="Счёт 2 · justdance",
+            # Ключи Счёта 3: momoney_live на паузе, p_fair+ остаётся на _2.
+            env_suffix="_3",
+            label="Счёт 3 · justdance",
             max_pos_share=MAX_POS_SHARE,
             max_event_share=MAX_EVENT_SHARE,
             max_event_positions=MAX_EVENT_POSITIONS,
@@ -331,8 +332,8 @@ def _ping(text: str) -> None:
 class LiveCopyBook:
     """Изолированная книга реальной торговли по одному проверенному лидеру.
 
-    account="1" — wangyou1288 и live_copy.sqlite.
-    account="2" — justdance и live_copy_2.sqlite. Истории счетов не смешиваются.
+    account="1" — wangyou1288, live_copy.sqlite, ключи Счёта 1.
+    account="2" — justdance, live_copy_2.sqlite, ключи Счёта 3 (_3). Истории счетов не смешиваются.
     """
 
     def __init__(self, path: Path | None = None, account: str = "1") -> None:
@@ -497,7 +498,7 @@ class LiveCopyBook:
         """Первый счёт пишет как раньше. Второй помечает сообщения, чтобы их не спутать."""
         if self.account_id == "1":
             return ""
-        return f"[Счёт {self.account_id} · {self.spec.leader_name}] "
+        return f"[{self.spec.label}] "
 
     def _cfg(self, conn: sqlite3.Connection) -> dict:
         row = conn.execute("select * from config where id = 1").fetchone()
@@ -1317,6 +1318,8 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
         book2 = LiveCopyBook(folder2 / "live_copy_2.sqlite", account="2")
         s2 = book2.summary()
         assert s2["account"] == "2" and s2["budget"] == 40.0
+        assert live_accounts()["2"].env_suffix == "_3"
+        assert s2["label"] == "Счёт 3 · justdance"
         assert s2["leader"]["wallet"].lower() == SECOND_LEADER_WALLET
         assert s2["leader"]["userName"] == SECOND_LEADER_NAME
         assert s2["leader"]["slot"] == SECOND_LEADER_SLOT
@@ -1336,7 +1339,7 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
             exchange=ex2,
         )[0]
         assert copied["decision"] == "filled" and copied["stake"] == 6.0 and ex2.posts == 1
-        assert sent[-1].startswith(f"[Счёт 2 · {SECOND_LEADER_NAME}] Живая копия: купил BUY")
+        assert sent[-1].startswith(f"[Счёт 3 · {SECOND_LEADER_NAME}] Живая копия: купил BUY")
         assert book.summary()["account"] == "1"
         assert any(row["token_id"] == "tok-live-1" for row in book2.summary()["open"])
         assert all(row["token_id"] != "tok-live-1" for row in book.summary()["open"])
