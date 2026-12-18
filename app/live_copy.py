@@ -84,10 +84,13 @@ DEFAULT_LEADER_WALLET = "0x92839e2d4f467ae41dc141913585afad1d474277"
 DEFAULT_LEADER_NAME = "wangyou1288"
 DEFAULT_LEADER_SLOT = "paper-4"
 DEFAULT_BUDGET = 20.0
-WEATHER_LEADER_WALLET = "0x65f7226a82e093e5115e47ec2f4f7e733cd28b98"
-WEATHER_LEADER_NAME = "0x65f7226a (City Weather)"
-WEATHER_BUDGET = 40.0
-WEATHER_BUDGET_CAP = 50.0
+SECOND_LEADER_WALLET = "0xcc500cbcc8b7cf5bd21975ebbea34f21b5644c82"
+SECOND_LEADER_NAME = "justdance"
+SECOND_LEADER_SLOT = "paper-16"
+SECOND_BUDGET = 40.0
+SECOND_BUDGET_CAP = 50.0
+# Прежний лидер Счёта 2 (City Weather). Нужен только для миграции старой строки config.
+LEGACY_WEATHER_WALLET = "0x65f7226a82e093e5115e47ec2f4f7e733cd28b98"
 MIN_STAKE = 1.05          # $1.00 минимум CLOB V2 + буфер $0.05 на комиссию/округление
 ACCUM_FLOOR = 0.75        # на $20 округляем долю >= $0.75 до MIN_STAKE, чтобы не пропускать входы
 MAX_POS_SHARE = 0.35      # макс. 35% бюджета на один токен (чтобы 5× conviction-ставка лидера не обрезалась)
@@ -141,13 +144,13 @@ def live_accounts() -> dict[str, LiveAccount]:
         "2": LiveAccount(
             id="2",
             db_name="live_copy_2.sqlite",
-            leader_wallet=WEATHER_LEADER_WALLET,
-            leader_name=WEATHER_LEADER_NAME,
-            leader_slot="paper-2",
+            leader_wallet=SECOND_LEADER_WALLET,
+            leader_name=SECOND_LEADER_NAME,
+            leader_slot=SECOND_LEADER_SLOT,
             env_suffix="_2",
-            label="Счёт 2 · City Weather",
-            max_pos_share=0.15,
-            max_event_share=0.25,
+            label="Счёт 2 · justdance",
+            max_pos_share=MAX_POS_SHARE,
+            max_event_share=MAX_EVENT_SHARE,
             max_event_positions=MAX_EVENT_POSITIONS,
         ),
     }
@@ -159,12 +162,12 @@ def account_budget(account_id: str) -> float:
         return DEFAULT_BUDGET
     raw = (os.environ.get("LIVE_COPY_2_BUDGET") or "").strip()
     try:
-        value = float(raw) if raw else WEATHER_BUDGET
+        value = float(raw) if raw else SECOND_BUDGET
     except ValueError:
-        value = WEATHER_BUDGET
+        value = SECOND_BUDGET
     if not math.isfinite(value):
-        value = WEATHER_BUDGET
-    return max(MIN_STAKE, min(WEATHER_BUDGET_CAP, value))
+        value = SECOND_BUDGET
+    return max(MIN_STAKE, min(SECOND_BUDGET_CAP, value))
 
 
 def account_choices() -> list[dict]:
@@ -329,7 +332,7 @@ class LiveCopyBook:
     """Изолированная книга реальной торговли по одному проверенному лидеру.
 
     account="1" — wangyou1288 и live_copy.sqlite.
-    account="2" — City Weather и live_copy_2.sqlite. Истории счетов не смешиваются.
+    account="2" — justdance и live_copy_2.sqlite. Истории счетов не смешиваются.
     """
 
     def __init__(self, path: Path | None = None, account: str = "1") -> None:
@@ -354,6 +357,34 @@ class LiveCopyBook:
             self._init()
             with _INIT_LOCK:
                 _INITIALIZED.add(key)
+        else:
+            self._migrate_second_leader()
+
+    def _migrate_second_leader(self) -> None:
+        """Счёт 2: старую строку config с City Weather один раз меняем на justdance.
+
+        Вынесено отдельно от _init: книга может быть уже инициализирована в
+        этом процессе, а лидер в config всё ещё старый (например, после
+        обновления кода без перезапуска или в тесте).
+        """
+        if self.account_id != "2":
+            return
+        with self._lock, self._connect() as conn:
+            self._migrate_second_leader_conn(conn)
+
+    @staticmethod
+    def _migrate_second_leader_conn(conn: sqlite3.Connection) -> None:
+        current = conn.execute(
+            "select leader_wallet, leader_name from config where id = 1"
+        ).fetchone()
+        if current is not None and (
+            str(current["leader_wallet"] or "").strip().lower() == LEGACY_WEATHER_WALLET
+            or "city weather" in str(current["leader_name"] or "").lower()
+        ):
+            conn.execute(
+                "update config set leader_wallet = ?, leader_name = ?, leader_slot = ? where id = 1",
+                (SECOND_LEADER_WALLET, SECOND_LEADER_NAME, SECOND_LEADER_SLOT),
+            )
 
     def _connect(self, readonly: bool = False) -> sqlite3.Connection:
         if readonly and self.path.exists():
@@ -450,6 +481,10 @@ class LiveCopyBook:
                     now,
                 ),
             )
+            # Счёт 2 раньше копировал City Weather. Миграция config вынесена в
+            # _migrate_second_leader() и выполняется при каждом открытии книги.
+            if self.account_id == "2":
+                self._migrate_second_leader_conn(conn)
             if conn.execute("select count(*) from equity_snapshots").fetchone()[0] == 0:
                 cfg = conn.execute("select budget, started_at from config where id = 1").fetchone()
                 b = float(cfg["budget"])
@@ -1282,8 +1317,10 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
         book2 = LiveCopyBook(folder2 / "live_copy_2.sqlite", account="2")
         s2 = book2.summary()
         assert s2["account"] == "2" and s2["budget"] == 40.0
-        assert s2["leader"]["wallet"].lower() == WEATHER_LEADER_WALLET
-        assert s2["limits"]["maxPosShare"] == 0.15
+        assert s2["leader"]["wallet"].lower() == SECOND_LEADER_WALLET
+        assert s2["leader"]["userName"] == SECOND_LEADER_NAME
+        assert s2["leader"]["slot"] == SECOND_LEADER_SLOT
+        assert s2["limits"]["maxPosShare"] == 0.35
         assert book2.path.resolve() != book.path.resolve()
         ex2 = mock_cls()
         before2 = len(sent)
@@ -1293,16 +1330,26 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
             exchange=ex2,
         )
         assert ignored == [] and ex2.posts == 0 and len(sent) == before2
-        weather = book2.apply(
-            [{**cmd, "dedupeKey": "wx-1", "wallet": WEATHER_LEADER_WALLET}],
+        copied = book2.apply(
+            [{**cmd, "dedupeKey": "wx-1", "wallet": SECOND_LEADER_WALLET}],
             quotes={"tok-live-1": {"ask": 0.69}},
             exchange=ex2,
         )[0]
-        assert weather["decision"] == "filled" and weather["stake"] == 6.0 and ex2.posts == 1
-        assert sent[-1].startswith(f"[Счёт 2 · {WEATHER_LEADER_NAME}] Живая копия: купил BUY")
+        assert copied["decision"] == "filled" and copied["stake"] == 6.0 and ex2.posts == 1
+        assert sent[-1].startswith(f"[Счёт 2 · {SECOND_LEADER_NAME}] Живая копия: купил BUY")
         assert book.summary()["account"] == "1"
         assert any(row["token_id"] == "tok-live-1" for row in book2.summary()["open"])
         assert all(row["token_id"] != "tok-live-1" for row in book.summary()["open"])
+        # 7. Миграция старой строки config Счёта 2 с City Weather на justdance
+        with book2._lock, book2._connect() as conn:
+            conn.execute(
+                "update config set leader_wallet = ?, leader_name = ?, leader_slot = ? where id = 1",
+                (LEGACY_WEATHER_WALLET, "0x65f7226a (City Weather)", "paper-2"),
+            )
+        book2_migrated = LiveCopyBook(book2.path, account="2")
+        sm = book2_migrated.summary()
+        assert sm["leader"]["wallet"].lower() == SECOND_LEADER_WALLET
+        assert sm["leader"]["userName"] == SECOND_LEADER_NAME and sm["leader"]["slot"] == SECOND_LEADER_SLOT
     finally:
         if saved_budget is None:
             os.environ.pop("LIVE_COPY_2_BUDGET", None)
