@@ -757,8 +757,8 @@ async def lifespan(app: FastAPI):
     tasks.append(asyncio.create_task(momoney_loop(resolve)))
     from app.pfair_v2 import run_loop as pfair_loop
     tasks.append(asyncio.create_task(pfair_loop(resolve)))
-    from app.pfair_live import run_loop as pfair_live_loop
-    tasks.append(asyncio.create_task(pfair_live_loop(resolve)))
+    # Реальный p_fair+ на _2 заменён живым копированием fountaim (account=3, live_copy_3.sqlite).
+    # PFairLiveBook оставлен для истории/дашборда и не торгует на _2.
     from app.momoney_live import run_loop as momoney_live_loop
     tasks.append(asyncio.create_task(momoney_live_loop(resolve)))
 
@@ -930,7 +930,7 @@ def live_copy_page() -> HTMLResponse:
 
 def _live_account_id(raw: str | None) -> str:
     key = str(raw or "1").strip() or "1"
-    return key if key in ("1", "2") else "1"
+    return key if key in ("1", "2", "3") else "1"
 
 
 @app.get("/api/live-copy")

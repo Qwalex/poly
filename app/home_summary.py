@@ -926,7 +926,7 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
     collectors = (
         ("live", lambda: _read_live_copy("1")),
         ("live-2", lambda: _read_live_copy("2")),
-        ("pfair-live", _read_pfair_live),
+        ("live-3", lambda: _read_live_copy("3")),
         ("momoney-live", _read_momoney_live),
         ("copy", _read_copytrade),
         (
@@ -992,9 +992,9 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
                 cards.append(_offline_card(
                     "live-2", "Реальный счёт", "/live?account=2", "live", "Ошибка чтения", 0.0, str(exc)[:80],
                 ))
-            elif key == "pfair-live":
+            elif key == "live-3":
                 cards.append(_offline_card(
-                    "pfair-live", "Реальный p_fair+ (Счёт 2)", "/pfair-live", "live", "Ошибка чтения", 0.0, str(exc)[:80],
+                    "live-3", "Реальный счёт", "/live?account=3", "live", "Ошибка чтения", 0.0, str(exc)[:80],
                 ))
             elif key == "momoney-live":
                 cards.append(_offline_card(
@@ -1028,14 +1028,20 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
     live_pnl = live_equity - live_start
     live_active = sum(1 for c in live_cards if c.get("status") == "active")
     live_enabled = live_active > 0
-    # Кошелёк Счёта 2 у pfair-live, Счёт 3 общий для live-2 и momoney-live — не суммируем дважды.
+    # Кошелёк _2 принадлежит live-3 (fountaim, бывший p_fair+), Счёт 3 общий для live-2 и momoney-live —
+    # один кошелёк не суммируем дважды.
     wallet_by_slot: dict[str, float] = {}
     for c in live_cards:
         wb = c.get("walletBalance")
         if wb is None:
             continue
         key = c.get("key")
-        slot_key = "2" if key == "pfair-live" else ("3" if key in ("live-2", "momoney-live") else str(key or ""))
+        if key in ("pfair-live", "live-3"):
+            slot_key = "2"
+        elif key in ("live-2", "momoney-live"):
+            slot_key = "3"
+        else:
+            slot_key = str(key or "")
         if slot_key not in wallet_by_slot or c.get("status") == "active":
             wallet_by_slot[slot_key] = float(wb)
     live_wallets = list(wallet_by_slot.values())

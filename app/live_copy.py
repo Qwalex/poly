@@ -89,6 +89,12 @@ SECOND_LEADER_NAME = "justdance"
 SECOND_LEADER_SLOT = "paper-16"
 SECOND_BUDGET = 40.0
 SECOND_BUDGET_CAP = 50.0
+# Счёт 2 (_2) раньше вёл p_fair+; освобождён под живое копирование fountaim.
+THIRD_LEADER_WALLET = "0x4b72b21f7e9999d568d9b93f0be110257d9938d5"
+THIRD_LEADER_NAME = "fountaim"
+THIRD_LEADER_SLOT = "paper-26"
+THIRD_BUDGET = 42.0
+THIRD_BUDGET_CAP = 50.0
 # Прежний лидер Счёта 2 (City Weather). Нужен только для миграции старой строки config.
 LEGACY_WEATHER_WALLET = "0x65f7226a82e093e5115e47ec2f4f7e733cd28b98"
 MIN_STAKE = 1.05          # $1.00 минимум CLOB V2 + буфер $0.05 на комиссию/округление
@@ -147,9 +153,22 @@ def live_accounts() -> dict[str, LiveAccount]:
             leader_wallet=SECOND_LEADER_WALLET,
             leader_name=SECOND_LEADER_NAME,
             leader_slot=SECOND_LEADER_SLOT,
-            # Ключи Счёта 3: momoney_live на паузе, p_fair+ остаётся на _2.
+            # Ключи Счёта 3; momoney_live на паузе и использует _3.
             env_suffix="_3",
             label="Счёт 3 · justdance",
+            max_pos_share=MAX_POS_SHARE,
+            max_event_share=MAX_EVENT_SHARE,
+            max_event_positions=MAX_EVENT_POSITIONS,
+        ),
+        "3": LiveAccount(
+            id="3",
+            db_name="live_copy_3.sqlite",
+            leader_wallet=THIRD_LEADER_WALLET,
+            leader_name=THIRD_LEADER_NAME,
+            leader_slot=THIRD_LEADER_SLOT,
+            # Тот же кошелёк _2, который раньше вёл p_fair+.
+            env_suffix="_2",
+            label="Счёт 2 · fountaim",
             max_pos_share=MAX_POS_SHARE,
             max_event_share=MAX_EVENT_SHARE,
             max_event_positions=MAX_EVENT_POSITIONS,
@@ -158,17 +177,25 @@ def live_accounts() -> dict[str, LiveAccount]:
 
 
 def account_budget(account_id: str) -> float:
-    """Бюджет счёта 2 читается из LIVE_COPY_2_BUDGET и не поднимается выше $50."""
-    if str(account_id) != "2":
+    """Бюджет счёта 2 читается из LIVE_COPY_2_BUDGET, счёта 3 — из LIVE_COPY_3_BUDGET; потолок $50."""
+    if str(account_id) == "2":
+        raw = (os.environ.get("LIVE_COPY_2_BUDGET") or "").strip()
+        default, cap = SECOND_BUDGET, SECOND_BUDGET_CAP
+    elif str(account_id) == "3":
+        raw = (os.environ.get("LIVE_COPY_3_BUDGET") or "").strip()
+        default, cap = THIRD_BUDGET, THIRD_BUDGET_CAP
+    elif str(account_id) == "1":
+        raw = (os.environ.get("LIVE_COPY_1_BUDGET") or "").strip()
+        default, cap = DEFAULT_BUDGET, DEFAULT_BUDGET
+    else:
         return DEFAULT_BUDGET
-    raw = (os.environ.get("LIVE_COPY_2_BUDGET") or "").strip()
     try:
-        value = float(raw) if raw else SECOND_BUDGET
+        value = float(raw) if raw else default
     except ValueError:
-        value = SECOND_BUDGET
+        value = default
     if not math.isfinite(value):
-        value = SECOND_BUDGET
-    return max(MIN_STAKE, min(SECOND_BUDGET_CAP, value))
+        value = default
+    return max(MIN_STAKE, min(cap, value))
 
 
 def account_choices() -> list[dict]:
@@ -333,7 +360,8 @@ class LiveCopyBook:
     """Изолированная книга реальной торговли по одному проверенному лидеру.
 
     account="1" — wangyou1288, live_copy.sqlite, ключи Счёта 1.
-    account="2" — justdance, live_copy_2.sqlite, ключи Счёта 3 (_3). Истории счетов не смешиваются.
+    account="2" — justdance, live_copy_2.sqlite, ключи Счёта 3 (_3).
+    account="3" — fountaim, live_copy_3.sqlite, ключи Счёта 2 (_2, бывший p_fair+). Истории не смешиваются.
     """
 
     def __init__(self, path: Path | None = None, account: str = "1") -> None:
@@ -1314,6 +1342,8 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
     folder2 = Path(tempfile.mkdtemp())
     saved_budget = os.environ.get("LIVE_COPY_2_BUDGET")
     os.environ["LIVE_COPY_2_BUDGET"] = "40"
+    saved_budget3 = os.environ.get("LIVE_COPY_3_BUDGET")
+    os.environ.pop("LIVE_COPY_3_BUDGET", None)
     try:
         book2 = LiveCopyBook(folder2 / "live_copy_2.sqlite", account="2")
         s2 = book2.summary()
@@ -1358,6 +1388,38 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
             os.environ.pop("LIVE_COPY_2_BUDGET", None)
         else:
             os.environ["LIVE_COPY_2_BUDGET"] = saved_budget
+        if saved_budget3 is None:
+            os.environ.pop("LIVE_COPY_3_BUDGET", None)
+        else:
+            os.environ["LIVE_COPY_3_BUDGET"] = saved_budget3
+
+    # Счёт 3 (ключи _2) — живое копирование fountaim с бюджетом 42 $.
+    folder3 = Path(tempfile.mkdtemp())
+    os.environ.pop("LIVE_COPY_3_BUDGET", None)
+    try:
+        book3 = LiveCopyBook(folder3 / "live_copy_3.sqlite", account="3")
+        s3 = book3.summary()
+        assert s3["account"] == "3" and s3["budget"] == 42.0
+        assert live_accounts()["3"].env_suffix == "_2"
+        assert s3["label"] == "Счёт 2 · fountaim"
+        assert s3["leader"]["wallet"].lower() == THIRD_LEADER_WALLET
+        assert s3["leader"]["userName"] == THIRD_LEADER_NAME
+        assert s3["leader"]["slot"] == THIRD_LEADER_SLOT
+        assert s3["limits"]["maxPosShare"] == 0.35
+        ex3 = mock_cls()
+        before3 = len(sent)
+        copied3 = book3.apply(
+            [{**cmd, "dedupeKey": "fnt-1", "wallet": THIRD_LEADER_WALLET}],
+            quotes={"tok-live-1": {"ask": 0.69}},
+            exchange=ex3,
+        )[0]
+        assert copied3["decision"] == "filled" and ex3.posts == 1
+        assert sent[-1].startswith("[Счёт 2 · fountaim] Живая копия: купил BUY")
+        assert len(sent) == before3 + 1
+        assert book3.path.resolve() != book2.path.resolve()
+    finally:
+        if saved_budget3 is not None:
+            os.environ["LIVE_COPY_3_BUDGET"] = saved_budget3
 
     from app import telegram_bot as tg
     saved_creds = tg.credentials

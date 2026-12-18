@@ -132,7 +132,7 @@ function table(cols, rows, emptyText = "Пока пусто.") {
 let tvChart = null, tvSeries = null, tvRange = "all", tvInited = false, tvPoints = [];
 let currentEnabled = false;
 let currentAccount = new URLSearchParams(location.search).get("account") || "1";
-if (currentAccount !== "1" && currentAccount !== "2") currentAccount = "1";
+if (currentAccount !== "1" && currentAccount !== "2" && currentAccount !== "3") currentAccount = "1";
 
 function accountQuery() {
   return `account=${encodeURIComponent(currentAccount)}`;
