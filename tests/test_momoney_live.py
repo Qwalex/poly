@@ -159,6 +159,19 @@ class TestMomoneyLive(unittest.TestCase):
         )
         self.assertEqual(len(self.ex.open_orders), 2)
 
+    def test_skips_new_entry_at_18_msk(self) -> None:
+        from datetime import datetime, timezone, timedelta
+
+        self.book.set_enabled(True)
+        ts = int(datetime(2026, 12, 17, 18, 0, tzinfo=timezone(timedelta(hours=3))).timestamp())
+        w = {"up_token": "TU18", "down_token": "TD18", "condition_id": "cond18", "slug": "btc-1h-18"}
+        r = self.book.apply_tick(
+            ts, ts + 3600, "1h", 60.0, ts + 10.0,
+            w, self.q_eq, None, None, None, 0.50, "gamma_ptb", True,
+        )
+        self.assertEqual(self.ex.open_orders, {})
+        self.assertTrue(any(e == "skip" for e in r["events"]))
+
     def test_sync_down_places_nothing(self) -> None:
         self.book.set_enabled(True)
         self.book.sync_healthy = False

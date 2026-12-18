@@ -532,6 +532,7 @@ class WindowSim:
             fair_margin=p.fair_margin, fok_edge=p.fok_edge,
             allow_fok=allow_fok, allow_stop=p.stop_px > 0, pair_max_override=pm,
             entry_lo=p.entry_lo, entry_hi=p.entry_hi,
+            start_ts=self.st,
         )
         if tox_src == "btc_lead" and any("токсич" in r.lower() or "импульс" in r.lower() for _, r in act["cancel"]):
             self.ctx.btc_cancels += 1

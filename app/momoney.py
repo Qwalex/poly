@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -62,6 +62,9 @@ REST_FALLBACK_INTERVAL = 3.0
 TRADE_FRAMES = ("1h", "eth-1h", "sol-1h", "xrp-1h")
 CORRELATED_15M = ("15m", "eth-15m")
 MAX_UNHEDGED_WINDOWS = 2  # на 4×1h не больше двух незакрытых первых ног одновременно
+MSK = timezone(timedelta(hours=3))
+SKIP_ENTRY_HOURS_MSK = frozenset({18})
+SKIP_ENTRY_REASON = "пропуск часа 18:00 МСК"
 
 # Параметры входа по фреймам: (entry_lo, entry_hi, max_entry_elapsed_sec)
 FRAME_ENTRY = {
@@ -277,6 +280,19 @@ def own_hedge_need(shares: float, entry_px: float, pair_max: float = PAIR_MAX_LA
 
 ENTRY_HEDGE_GAS_USD = 0.002  # как в /pfair (ONCHAIN_MERGE_GAS_USD): единый порог входа 0,79 на лоте 5 шаров
 ENTRY_MIN_LOCK_USD = 0.05
+
+
+def skip_entry_hour_msk(start_ts: int | float | None) -> bool:
+    """Новый вход запрещён, если окно стартует в 18:00 МСК. Хедж и стоп уже открытой ноги не трогает."""
+    if start_ts is None:
+        return False
+    try:
+        ts = int(start_ts)
+    except (TypeError, ValueError):
+        return False
+    if ts <= 0:
+        return False
+    return datetime.fromtimestamp(ts, MSK).hour in SKIP_ENTRY_HOURS_MSK
 
 
 def is_entry_hedgeable(
@@ -669,6 +685,7 @@ def next_actions_fair(
     pair_max_override: float | None = None,
     entry_lo: float = FAIR_ENTRY_LO,
     entry_hi: float = FAIR_ENTRY_HI,
+    start_ts: int | float | None = None,
 ) -> dict:
     """Решения fair_maker: двусторонний мейкер у min(bid, p_fair − margin) + FOK-снайп + замок MERGE.
 
@@ -720,6 +737,15 @@ def next_actions_fair(
 
     # 1. Плоское окно: котируем обе стороны строго ниже p_fair и ловим устаревшие аски FOK-снайпом.
     if s_up <= 1e-9 and s_down <= 1e-9:
+        win_ts = start_ts
+        if win_ts is None and now is not None:
+            elapsed_sec = max(0.0, (float(span) - float(mins_left)) * 60.0)
+            win_ts = float(now) - elapsed_sec
+        if skip_entry_hour_msk(win_ts):
+            for order in open_orders:
+                result["cancel"].append((order["id"], SKIP_ENTRY_REASON))
+            result["skip"] = SKIP_ENTRY_REASON
+            return result
         if mins_left < MIN_LEFT:
             for order in open_orders:
                 result["cancel"].append((order["id"], "вышло время входа"))
@@ -1689,6 +1715,8 @@ class MoMoneyBook:
                         )
 
             # 0. Честная проверка долетевшего FOK-снайпа (через FOK_CONFIRM_SEC по актуальному ask!).
+            if skip_entry_hour_msk(start_ts) and _invested(state) <= 1e-9:
+                self._pending_fok.pop(win_key, None)
             pending_req = self._pending_fok.get(win_key)
             if pending_req is not None and now >= float(pending_req["arrive_at"]) - 1e-9:
                 self._pending_fok.pop(win_key, None)
@@ -1699,6 +1727,7 @@ class MoMoneyBook:
                     and not state.get("skipped")
                     and not state.get("stopped")
                     and frame in TRADE_FRAMES
+                    and not skip_entry_hour_msk(start_ts)
                 ):
                     f_side = pending_req["side"]
                     live_ask = _price(book_quotes.get(f"{f_side}_ask"))
@@ -1848,6 +1877,7 @@ class MoMoneyBook:
                     actions = next_actions_fair(
                         mins_left, book_quotes, avail_for_decision, equity, state, open_orders,
                         p_fair_up, toxic, span, frame, now, bad_ping, allow_fok=allow_fok,
+                        start_ts=start_ts,
                     )
                 else:
                     actions = next_actions(
@@ -3060,6 +3090,36 @@ def _self_check() -> None:
     q_mid = {"up_bid": 0.60, "up_ask": 0.61, "down_bid": 0.38, "down_ask": 0.40}
     act_mid = next_actions_fair(30.0, q_mid, 35.0, 35.0, _empty_state(), [], 0.62, frame="1h", span=60.0, now=1000.0)
     assert any(p["side"] == "up" and p["limit_px"] == 0.59 for p in act_mid["places"])
+
+    # 17. Пропуск нового входа в 18:00 МСК; хедж уже открытой ноги не блокируется.
+    ts_18 = int(datetime(2026, 12, 17, 18, 0, tzinfo=MSK).timestamp())
+    q_even18 = {"up_bid": 0.49, "up_ask": 0.50, "down_bid": 0.49, "down_ask": 0.50}
+    act_skip = next_actions_fair(
+        50.0, q_even18, 500.0, 500.0, _empty_state(), [], 0.50, None, 60.0, "1h", ts_18 + 10.0, start_ts=ts_18,
+    )
+    assert act_skip["skip"] == SKIP_ENTRY_REASON and act_skip["places"] == [] and act_skip["snipe"] is None
+    open_18 = [{"id": 18, "role": "entry", "side": "up", "limit_px": 0.47, "shares": 5.0}]
+    act_c18 = next_actions_fair(
+        50.0, q_even18, 500.0, 500.0, _empty_state(), open_18, 0.50, None, 60.0, "1h", ts_18 + 10.0, start_ts=ts_18,
+    )
+    assert any(oid == 18 and reason == SKIP_ENTRY_REASON for oid, reason in act_c18["cancel"])
+    held_18 = _empty_state()
+    held_18["shares_by_side"] = {"up": 5.0}
+    held_18["stake_by_side"] = {"up": 2.50}
+    held_18["first_add_ts"] = float(ts_18 + 5)
+    held_18["window_stake"] = 2.50
+    act_h18 = next_actions_fair(
+        50.0, q_even18, 500.0, 500.0, held_18, [], 0.50, None, 60.0, "1h", ts_18 + 120.0, start_ts=ts_18,
+    )
+    assert act_h18["skip"] is None
+    assert act_h18["place"] is not None and act_h18["place"]["role"] == "hedge"
+    win_18 = {"up_token": "U18", "down_token": "D18", "condition_id": "c18", "slug": "btc-updown-1h-18"}
+    r18 = book.apply_tick(
+        ts_18, ts_18 + 3600, "1h", 60.0, ts_18 + 10.0, win_18, q_even18, None, p_fair_up=0.50, strategy="fair",
+    )
+    assert any(e == "skip" for e in r18["events"]) and len(book.open_orders(ts_18, "1h")) == 0
+    assert skip_entry_hour_msk(ts_18) is True
+    assert skip_entry_hour_msk(ts_18 - 3600) is False
 
 
 if __name__ == "__main__":

@@ -948,6 +948,7 @@ def sim_fair_live(
             pair_max_override=pair_max_override,
             entry_lo=entry_lo,
             entry_hi=entry_hi,
+            start_ts=start_ts,
         )
 
         # Фильтр режима: на плоском окне не открываем новую первую ногу.

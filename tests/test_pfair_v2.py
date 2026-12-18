@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -190,6 +191,15 @@ class TestPFairV2BookIntegration(unittest.TestCase):
         r = self.book.apply_tick(self.ws, self.ws + 3600, "1h", 60.0, self.ws + 10.0, w, q_hi, None, None, None, 0.14, "gamma_ptb", True)
         self.assertFalse(any("down @0.8" in e for e in r["events"]))
         self.assertTrue(all(o["limit_px"] <= 0.78 for o in self.book.open_orders(self.ws, "1h")))
+
+    def test_skips_new_entry_at_18_msk(self) -> None:
+        ts = int(datetime(2026, 12, 17, 18, 0, tzinfo=base_mm.MSK).timestamp())
+        w = {"up_token": "U18", "down_token": "D18", "condition_id": "c18", "slug": "btc-1h-18"}
+        r = self.book.apply_tick(
+            ts, ts + 3600, "1h", 60.0, ts + 10.0, w, self.q_eq, None, None, None, 0.50, "gamma_ptb", True,
+        )
+        self.assertTrue(any(e == "skip" for e in r["events"]))
+        self.assertEqual(self.book.open_orders(ts, "1h"), [])
 
     def test_split_pnl_has_no_rounding_drift(self) -> None:
         with self.book._lock, self.book._connect() as conn:

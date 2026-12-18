@@ -843,6 +843,8 @@ class PFairV2Book:
                         )
 
             # 0. Честная проверка долетевшего FOK-снайпа (через 60 мс по актуальному ask).
+            if base_mm.skip_entry_hour_msk(start_ts) and base_mm._invested(state) <= 1e-9:
+                self._pending_fok.pop(win_key, None)
             pending_req = self._pending_fok.get(win_key)
             if pending_req is not None and now >= float(pending_req["arrive_at"]) - 1e-9:
                 self._pending_fok.pop(win_key, None)
@@ -856,6 +858,7 @@ class PFairV2Book:
                     and not state.get("stopped")
                     and not state.get("merged")
                     and frame in TRADE_FRAMES
+                    and not base_mm.skip_entry_hour_msk(start_ts)
                 ):
                     other_unh = self._unhedged_windows_conn(conn, frame, start_ts)
                     if len(other_unh) >= MAX_UNHEDGED_WINDOWS:
@@ -984,6 +987,7 @@ class PFairV2Book:
                 actions = base_mm.next_actions_fair(
                     mins_left, book_quotes, avail_decision, equity, state, open_orders,
                     p_fair_up, toxic, span, frame, now, bad_ping, allow_fok=effective_allow_fok,
+                    start_ts=start_ts,
                 )
 
                 # Телеметрия идеи 1.2: фиксируем, когда именно кросс-импульс BTC снял входную лимитку на альте!
