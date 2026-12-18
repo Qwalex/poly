@@ -679,6 +679,7 @@ def next_actions_fair(
     now: float | None = None,
     bad_ping: str | None = None,
     fair_margin: float = FAIR_MARGIN,
+    fair_cancel_pad: float = FAIR_CANCEL_PAD,
     fok_edge: float = FOK_SNIPE_EDGE,
     allow_fok: bool = True,
     allow_stop: bool = True,
@@ -808,7 +809,7 @@ def next_actions_fair(
                 result["cancel"].append((oid, f"высокий пинг ({bad_ping})"))
                 continue
             lim_now = float(order["limit_px"])
-            if lim_now > p_fair[side] - FAIR_CANCEL_PAD + 1e-9:
+            if lim_now > p_fair[side] - fair_cancel_pad + 1e-9:
                 result["cancel"].append((oid, "p_fair просела под лимитку (adverse selection)"))
                 continue
             fair_lim = _cents(p_fair[side] - fair_margin)

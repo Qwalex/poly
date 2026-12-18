@@ -608,6 +608,43 @@ class TestPFairLiveBook(unittest.TestCase):
         self.assertEqual(self.ex.open_orders, {})
         self.assertTrue(any(e == "skip" for e in r["events"]))
 
+    def test_live_adverse_selection_margins_and_fok_edge(self) -> None:
+        self.assertEqual(pl.SYNC_INTERVAL_SEC, 0.5)
+        # 1. Входная лимитка ставится с запасом 0.04 от p_fair (0.50 -> 0.46), а не 0.03 (0.47).
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 10.0,
+            self.w, self.q_eq, None, None, None, 0.50, "gamma_ptb", True,
+        )
+        up = next(o for o in self.book.summary()["openOrders"] if o["side"] == "up")
+        self.assertAlmostEqual(float(up["limit_px"]), 0.46, places=2)
+
+        # 2. Просадка p_fair до 0.475 (зазор 0.015 < LIVE_CANCEL_PAD 0.02) снимает лимитку сразу.
+        q_drop = {"up_bid": 0.47, "up_ask": 0.48, "down_bid": 0.51, "down_ask": 0.52}
+        r_cancel = self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 11.0,
+            self.w, q_drop, None, None, None, 0.475, "gamma_ptb", True,
+        )
+        self.assertIn(up["order_id"], self.ex.cancelled)
+        self.assertTrue(any("adverse selection" in e for e in r_cancel["events"]))
+
+        # 3. FOK-снайп не срабатывает при крае 0.04 (< 0.05) и срабатывает при крае 0.05.
+        book_snipe = pl.PFairLiveBook(self.tmp / "pfair_live_snipe.sqlite", executor=MockExecutor(balance=37.42))
+        book_snipe.refresh_wallet()
+        q_4c = {"up_bid": 0.45, "up_ask": 0.46, "down_bid": 0.53, "down_ask": 0.54}
+        book_snipe.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 10.0,
+            self.w, q_4c, None, None, None, 0.50, "gamma_ptb", True,
+        )
+        self.assertEqual(book_snipe._pending_fok, {})
+
+        q_5c = {"up_bid": 0.44, "up_ask": 0.45, "down_bid": 0.54, "down_ask": 0.55}
+        r_snipe = book_snipe.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 12.0,
+            self.w, q_5c, None, None, None, 0.50, "gamma_ptb", True,
+        )
+        self.assertIn(("1h", self.ws), book_snipe._pending_fok)
+        self.assertTrue(any("queue fok up <=0.45" in e for e in r_snipe["events"]))
+
 
 if __name__ == "__main__":
     unittest.main()

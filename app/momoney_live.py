@@ -102,6 +102,9 @@ class MoMoneyLiveBook(PFairLiveBook):
     notice_prefix = "[Реал momoney]"
     strategy_key = "momoney_live"
     strategy_label = "Реальный счёт 3 · momoney (4×1h)"
+    fair_margin = base_mm.FAIR_MARGIN
+    fair_cancel_pad = base_mm.FAIR_CANCEL_PAD
+    fok_edge = base_mm.FOK_SNIPE_EDGE
 
     def __init__(self, path: Path | None = None, executor: Any | None = None) -> None:
         self.fair_state = _LIVE_FAIR

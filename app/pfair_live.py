@@ -50,7 +50,10 @@ BUDGET_CAP = 50.0
 MAX_UNHEDGED_WINDOWS = pv2.MAX_UNHEDGED_WINDOWS
 STOP_CONFIRM_SEC = pv2.STOP_CONFIRM_SEC
 REQUOTE_COOLDOWN_SEC = 3.0  # анти-спам для неэкстренной перестановки лимитки
-SYNC_INTERVAL_SEC = 1.5     # частота сверки открытых ордеров и трейдов на бирже
+SYNC_INTERVAL_SEC = 0.5     # частота сверки открытых ордеров и трейдов на бирже
+LIVE_FAIR_MARGIN = 0.04     # запас под p_fair на adverse selection реального CLOB (бумага 0.03)
+LIVE_CANCEL_PAD = 0.02      # порог досрочного снятия лимитки при просадке p_fair (бумага 0.01)
+LIVE_FOK_EDGE = 0.05        # минимальный край для FOK-снайпа в реале (бумага 0.03)
 ORDER_MATCH_AFTER_END_SEC = 300.0  # сверять снятую лимитку до конца окна и ещё 5 минут
 MATCH_RECHECK_SEC = 20.0    # как часто перечитывать size_matched у уже снятых заявок
 WALLET_SYNC_SEC = 60.0      # частота обновления баланса USDC кошелька
@@ -174,6 +177,9 @@ class PFairLiveBook:
     notice_prefix = "[Реал p_fair+]"
     strategy_key = "pfair_live"
     strategy_label = "Реальный счёт 2 · p_fair+ (4×1h)"
+    fair_margin = LIVE_FAIR_MARGIN
+    fair_cancel_pad = LIVE_CANCEL_PAD
+    fok_edge = LIVE_FOK_EDGE
 
     def __init__(self, path: Path | None = None, executor: Any | None = None) -> None:
         self.path = Path(path) if path is not None else db_path()
@@ -1249,6 +1255,9 @@ class PFairLiveBook:
                         frame,
                         now,
                         bad_ping,
+                        fair_margin=float(self.fair_margin),
+                        fair_cancel_pad=float(self.fair_cancel_pad),
+                        fok_edge=float(self.fok_edge),
                         allow_fok=effective_allow_fok,
                         start_ts=start_ts,
                     )
