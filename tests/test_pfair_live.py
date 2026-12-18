@@ -87,15 +87,19 @@ class MockExecutor:
     def market_sell_fak(self, token_id: str, shares: float, min_px: float) -> dict:
         self.seq += 1
         oid = f"0xfaks{self.seq}"
-        proceeds = round(shares * min_px, 4)
+        sold = float(shares)
+        cap = getattr(self, "sell_fill_shares", None)
+        if cap is not None:
+            sold = min(sold, float(cap))
+        proceeds = round(sold * min_px, 4)
         self.balance += proceeds
-        self.fak_sells.append({"token_id": token_id, "shares": shares, "min_px": min_px, "order_id": oid})
+        self.fak_sells.append({"token_id": token_id, "shares": sold, "min_px": min_px, "order_id": oid})
         return {
             "ok": True,
             "status": "filled",
             "order_id": oid,
             "proceeds_usd": proceeds,
-            "shares": shares,
+            "shares": sold,
             "fill_price": min_px,
             "reason": "",
         }
@@ -537,6 +541,60 @@ class TestPFairLiveBook(unittest.TestCase):
     def test_tick_below_cent_is_raised(self) -> None:
         self.assertEqual(pl._normalize_tick(0.001), 0.01)
         self.assertEqual(pl._normalize_tick(0.01), 0.01)
+
+    def test_snipe_skips_when_resting_limit_already_filled(self) -> None:
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 10.0,
+            self.w, self.q_eq, None, None, None, 0.50, "gamma_ptb", True,
+        )
+        up = next(o for o in self.book.summary()["openOrders"] if o["side"] == "up")
+        self.ex.open_orders.pop(up["order_id"], None)
+        self.ex.fills_to_return.append({
+            "fill_key": "late-entry",
+            "trade_id": "late-entry",
+            "order_id": up["order_id"],
+            "token_id": "TU1",
+            "side": "BUY",
+            "shares": float(up["shares"]),
+            "price": float(up["limit_px"]),
+            "taker": False,
+        })
+        self.book._pending_fok[("1h", self.ws)] = {
+            "side": "up",
+            "limit_px": 0.55,
+            "p_fair": 0.60,
+            "strike_source": "gamma_ptb",
+            "arrive_at": self.ws + 20.0,
+        }
+        q = {"up_bid": 0.48, "up_ask": 0.49, "down_bid": 0.50, "down_ask": 0.51}
+        res = self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 20.0,
+            self.w, q, None, None, None, 0.60, "gamma_ptb", True,
+        )
+        self.assertEqual(self.ex.fak_buys, [])
+        self.assertTrue(any("snipe skip" in e for e in res["events"]))
+        held = next(row for row in self.book.summary()["open"] if row["side"] == "up")
+        self.assertAlmostEqual(float(held["shares"]), float(up["shares"]), places=2)
+
+    def test_partial_stop_keeps_the_unsold_shares(self) -> None:
+        self._open_main(self.q_eq, 0.50)
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update positions set opened_at = '2026-12-17T00:00:00+00:00' where token_id = 'TU1'")
+        self.ex.sell_fill_shares = 2.0
+        q_crash = {"up_bid": 0.11, "up_ask": 0.12, "down_bid": 0.87, "down_ask": 0.89}
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 100.0,
+            self.w, q_crash, None, None, None, 0.10, "gamma_ptb", True,
+        )
+        self.book.apply_tick(
+            self.ws, self.ws + 3600, "1h", 60.0, self.ws + 131.0,
+            self.w, q_crash, None, None, None, 0.10, "gamma_ptb", True,
+        )
+        self.assertEqual(len(self.ex.fak_sells), 1)
+        open_rows = [row for row in self.book.summary()["open"] if row["side"] == "up" and ":stop:" not in str(row.get("token") or row.get("token_id") or "")]
+        self.assertEqual(len(open_rows), 1)
+        self.assertAlmostEqual(float(open_rows[0]["shares"]), 3.0, places=2)
+        self.assertLess(self.book.summary()["closedPnl"], 0.0)
 
 
 if __name__ == "__main__":

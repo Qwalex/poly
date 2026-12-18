@@ -1448,6 +1448,13 @@ class PFairLiveBook:
                     lock_pnl = self._check_and_mark_lock_conn(conn, int(order["start_ts"]), order["frame"])
                     if lock_pnl is not None:
                         notices.append(f"[Реал p_fair+] {fr}: ЗАМОК собран (+{lock_pnl:.2f} $, ждёт резолва)")
+                        rest = conn.execute(
+                            "select id, order_id from live_orders where status = 'open' and frame = ? and start_ts = ?",
+                            (fr, int(order["start_ts"])),
+                        ).fetchall()
+                        for ro in rest:
+                            if ro["order_id"]:
+                                orders_to_cancel_after_fill.append((int(ro["id"]), str(ro["order_id"])))
 
             # 2. Если ордер числится open в БД, но его уже нет в стакане (и он старше 4 с).
             # Неизвестный size_matched не превращаем в «снят с нулём»: тейкер тогда купит вторую ногу.
@@ -1881,20 +1888,55 @@ class PFairLiveBook:
                 if res_s.get("ok"):
                     proceeds = float(res_s["proceeds_usd"])
                     cpx = float(res_s["fill_price"] or plan_stop_sell["price"])
-                    pnl = proceeds - float(plan_stop_sell["stake"]) - float(plan_stop_sell["fee"])
-                    conn.execute(
-                        """update positions
-                           set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?
-                           where token_id = ? and status = 'open'""",
-                        (_now(), cpx, pnl, f"стоп-продажа CLOB @{cpx:.2f}", cpx, plan_stop_sell["token_id"]),
-                    )
-                    conn.execute(
-                        """insert into entries (start_ts, frame, kind, reason, created_at)
-                           values (?, ?, 'stopped', ?, ?)
-                           on conflict(start_ts, frame) do update set kind = 'stopped', reason = excluded.reason""",
-                        (int(start_ts), frame, f"стоп-продажа {plan_stop_sell['side']} @{cpx:.2f} ({pnl:+.2f}$)", _now()),
-                    )
-                    self._log_event_conn(conn, frame, start_ts, "stop_sell", f"{plan_stop_sell['side']} @{cpx:.2f} ({pnl:+.2f}$)")
+                    book_sh = float(plan_stop_sell["shares"])
+                    sold = min(book_sh, float(res_s.get("shares") or book_sh))
+                    stake0 = float(plan_stop_sell["stake"])
+                    fee0 = float(plan_stop_sell["fee"])
+                    part = (sold / book_sh) if book_sh > 1e-9 else 1.0
+                    cost = stake0 * part
+                    fee_part = fee0 * part
+                    pnl = proceeds - cost - fee_part
+                    partial = sold + 0.05 < book_sh
+                    if partial:
+                        remain_sh = book_sh - sold
+                        remain_px = (stake0 - cost) / remain_sh if remain_sh > 1e-9 else cpx
+                        slice_id = f"{plan_stop_sell['token_id']}:stop:{res_s.get('order_id') or int(now * 1000)}"
+                        conn.execute(
+                            """insert or ignore into positions (
+                                 token_id, start_ts, frame, condition_id, slug, side, role,
+                                 price, shares, stake, fee, mark, opened_at, status,
+                                 closed_at, close_price, pnl, close_reason, order_id
+                               ) values (?, ?, ?, '', '', ?, 'stop', ?, ?, ?, ?, ?, ?, 'closed', ?, ?, ?, ?, ?)""",
+                            (
+                                slice_id, int(start_ts), frame, plan_stop_sell["side"],
+                                cpx, sold, cost, fee_part, cpx, _now(),
+                                _now(), cpx, pnl, f"стоп-продажа CLOB @{cpx:.2f} частично",
+                                str(res_s.get("order_id") or ""),
+                            ),
+                        )
+                        conn.execute(
+                            """update positions
+                               set shares = ?, stake = ?, fee = ?, price = ?, mark = ?
+                               where token_id = ? and status = 'open'""",
+                            (
+                                remain_sh, max(0.0, stake0 - cost), max(0.0, fee0 - fee_part),
+                                remain_px, cpx, plan_stop_sell["token_id"],
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """update positions
+                               set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?
+                               where token_id = ? and status = 'open'""",
+                            (_now(), cpx, pnl, f"стоп-продажа CLOB @{cpx:.2f}", cpx, plan_stop_sell["token_id"]),
+                        )
+                        conn.execute(
+                            """insert into entries (start_ts, frame, kind, reason, created_at)
+                               values (?, ?, 'stopped', ?, ?)
+                               on conflict(start_ts, frame) do update set kind = 'stopped', reason = excluded.reason""",
+                            (int(start_ts), frame, f"стоп-продажа {plan_stop_sell['side']} @{cpx:.2f} ({pnl:+.2f}$)", _now()),
+                        )
+                    self._log_event_conn(conn, frame, start_ts, "stop_sell", f"{plan_stop_sell['side']} @{cpx:.2f} ({pnl:+.2f}$)" + (" частично" if partial else ""))
                     self._snapshot_equity_conn(conn)
                     changed = True
                     events.append(f"stop-sell {plan_stop_sell['side']} @{cpx:.2f} ({pnl:+.2f}$)")
@@ -1905,7 +1947,18 @@ class PFairLiveBook:
                     self._log_event_conn(conn, frame, start_ts, "stop_err", err)
                     events.append(f"stop-sell err: {err}")
 
-        # 2c. FOK/FAK снайп (первая нога тейкером)
+        # 2c. FOK/FAK снайп (первая нога тейкером).
+        # Лимитка, снятая на прошлом тике, могла исполниться уже после решения о снайпе.
+        if plan_snipe is not None:
+            try:
+                self.sync_orders_and_fills()
+            except Exception:
+                log.warning("pfair_live: sync перед снайпом не удался", exc_info=True)
+            with self._lock, self._connect(readonly=True) as conn:
+                state_now = self._window_state_conn(conn, start_ts, frame)
+            if state_now.get("merged") or base_mm._invested(state_now) > 1e-9:
+                events.append("snipe skip: нога уже открыта")
+                plan_snipe = None
         if plan_snipe is not None:
             res_f = ex.market_buy_fak(plan_snipe["token_id"], plan_snipe["stake"], plan_snipe["limit_px"])
             with self._lock, self._connect() as conn:
