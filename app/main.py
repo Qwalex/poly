@@ -759,6 +759,8 @@ async def lifespan(app: FastAPI):
     tasks.append(asyncio.create_task(pfair_loop(resolve)))
     from app.pfair_live import run_loop as pfair_live_loop
     tasks.append(asyncio.create_task(pfair_live_loop(resolve)))
+    from app.momoney_live import run_loop as momoney_live_loop
+    tasks.append(asyncio.create_task(momoney_live_loop(resolve)))
 
     for tf in HOST.frames.values():
         market = HOST.market_for(tf)
@@ -840,7 +842,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/pfair", "/pfair-live", "/pinnacle", "/weather", "/barrier") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/weather", "/barrier") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -1112,6 +1114,42 @@ async def pfair_live_cancel_all() -> dict:
 async def pfair_live_refresh() -> dict:
     from app.pfair_live import PFairLiveBook
     book = PFairLiveBook()
+    info = await asyncio.to_thread(book.refresh_wallet)
+    await asyncio.to_thread(book.sync_orders_and_fills)
+    return {"wallet": info, "state": await asyncio.to_thread(book.summary)}
+
+
+@app.get("/momoney-live")
+def momoney_live_page() -> HTMLResponse:
+    return _html_page("momoney_live.html")
+
+
+@app.get("/api/momoney-live")
+async def momoney_live_state() -> dict:
+    from app.momoney_live import MoMoneyLiveBook
+    return await asyncio.to_thread(MoMoneyLiveBook().summary)
+
+
+@app.post("/api/momoney-live/toggle")
+async def momoney_live_toggle(request: Request) -> dict:
+    from app.momoney_live import MoMoneyLiveBook
+    body = await request.json()
+    enabled = bool(body.get("enabled")) if isinstance(body, dict) else False
+    return await asyncio.to_thread(MoMoneyLiveBook().set_enabled, enabled)
+
+
+@app.post("/api/momoney-live/cancel-all")
+async def momoney_live_cancel_all() -> dict:
+    from app.momoney_live import MoMoneyLiveBook
+    book = MoMoneyLiveBook()
+    cancelled = await asyncio.to_thread(book.cancel_all_open_orders, "ручная отмена из дашборда")
+    return {"cancelled": cancelled, "state": await asyncio.to_thread(book.summary)}
+
+
+@app.post("/api/momoney-live/refresh")
+async def momoney_live_refresh() -> dict:
+    from app.momoney_live import MoMoneyLiveBook
+    book = MoMoneyLiveBook()
     info = await asyncio.to_thread(book.refresh_wallet)
     await asyncio.to_thread(book.sync_orders_and_fills)
     return {"wallet": info, "state": await asyncio.to_thread(book.summary)}

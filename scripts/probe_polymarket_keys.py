@@ -3,17 +3,17 @@
 Читает .env в корне polyhistory. Печатает только хвост адреса, тип подписи,
 баланс и разрешение на списание. Приватный ключ и API-секреты не выводит.
 
-Какой ключ куда:
-  POLYMARKET_PRIVATE_KEY_2   приватный ключ подписанта, 64 hex, можно с 0x
-  POLYMARKET_FUNDER_2        адрес, на котором на сайте лежат деньги, 0x и 40 hex
-  POLYMARKET_SIGNATURE_TYPE_2  0 свой ключ, 1 Magic/email, 2 Gnosis Safe, 3 deposit wallet
-                             если не задан, второй счёт берёт тип первого
+Какой ключ куда (счета 2 и 3 — те же имена с суффиксом _2 / _3):
+  POLYMARKET_PRIVATE_KEY_3   приватный ключ подписанта, 64 hex, можно с 0x
+  POLYMARKET_FUNDER_3        адрес, на котором на сайте лежат деньги, 0x и 40 hex
+  POLYMARKET_SIGNATURE_TYPE_3  0 свой ключ, 1 Magic/email, 2 Gnosis Safe, 3 deposit wallet
+                             если не задан, счёт берёт тип первого
 
 Запуск из корня polyhistory:
 
   python scripts/probe_polymarket_keys.py
-  python scripts/probe_polymarket_keys.py --account 2
-  python scripts/probe_polymarket_keys.py --account 2 --types 0,1,2,3
+  python scripts/probe_polymarket_keys.py --account 3
+  python scripts/probe_polymarket_keys.py --account 3 --types 0,1,2,3
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ def probe_one(suffix: str, signature: int | None) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", default=str(ROOT / ".env"))
-    parser.add_argument("--account", default="2", choices=("1", "2"))
+    parser.add_argument("--account", default="2", choices=("1", "2", "3"))
     parser.add_argument(
         "--types",
         default="0,1,2,3",
@@ -87,22 +87,23 @@ def main() -> None:
     args = parser.parse_args()
     load_env(Path(args.env))
 
-    suffix = "" if args.account == "1" else "_2"
+    suffix = "" if args.account == "1" else f"_{args.account}"
     key_name = f"POLYMARKET_PRIVATE_KEY{suffix}"
     funder_name = f"POLYMARKET_FUNDER{suffix}"
+    sig_name = f"POLYMARKET_SIGNATURE_TYPE{suffix}"
     private_key = (os.environ.get(key_name) or "").strip()
     funder = (os.environ.get(funder_name) or "").strip()
-    current = (os.environ.get(f"POLYMARKET_SIGNATURE_TYPE{suffix}") or "").strip()
+    current = (os.environ.get(sig_name) or "").strip()
     fallback = (os.environ.get("POLYMARKET_SIGNATURE_TYPE") or "").strip()
 
     print(f"счёт {args.account}")
     print(f"  {key_name}: {'задан' if private_key else 'нет'}, длина {len(private_key)}")
     signer = signer_address(private_key) if private_key else None
     if signer:
-        print(f"  адрес из приватного ключа: {signer}")
-    print(f"  {funder_name}: {funder or 'нет'}")
+        print(f"  адрес из приватного ключа: …{tail(signer)}")
+    print(f"  {funder_name}: {'…' + tail(funder) if funder else 'нет'}")
     if suffix and not current:
-        print(f"  POLYMARKET_SIGNATURE_TYPE_2 не задан, запасной тип первого счёта: {fallback or '0'}")
+        print(f"  {sig_name} не задан, запасной тип первого счёта: {fallback or '0'}")
     else:
         print(f"  тип подписи в .env: {current or 'не задан'}")
 
@@ -133,15 +134,15 @@ def main() -> None:
     if best and best[1] > 0 and best[0] >= 0:
         print(
             f"Деньги видит тип {best[0]} ({KINDS.get(best[0], '')}). "
-            f"В .env поставьте POLYMARKET_SIGNATURE_TYPE{suffix}={best[0]}"
+            f"В .env поставьте {sig_name}={best[0]}"
         )
     elif best and best[1] > 0:
         print("Баланс виден с типом, который уже записан в .env.")
     else:
         print(
             "Ни один тип подписи не показал баланс больше нуля. "
-            "POLYMARKET_FUNDER_2 должен быть адресом со страницы Polymarket, где видно 50 $, "
-            "а POLYMARKET_PRIVATE_KEY_2 — ключом, которым этот адрес управляется."
+            f"{funder_name} должен быть адресом со страницы Polymarket, где лежит баланс, "
+            f"а {key_name} — ключом, которым этот адрес управляется."
         )
 
 

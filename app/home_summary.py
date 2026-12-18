@@ -367,6 +367,97 @@ def _read_pfair_live() -> dict[str, Any]:
         conn.close()
 
 
+def _read_momoney_live() -> dict[str, Any]:
+    """Реальный fair_maker на кошельке Счёта 3 (data/momoney_live.sqlite)."""
+    from app.momoney_live import configured_budget, db_path
+
+    budget_default = configured_budget()
+    conn = _open_ro(db_path())
+    if conn is None:
+        return _offline_card(
+            "momoney-live", "Реальный momoney (Счёт 3)", "/momoney-live", "live",
+            "BTC/ETH/SOL/XRP 1h · fair_maker", budget_default,
+        )
+    try:
+        cfg = conn.execute(
+            "SELECT enabled, budget, started_at, wallet_balance, last_error FROM config WHERE id = 1"
+        ).fetchone()
+        if not cfg:
+            return _offline_card(
+                "momoney-live", "Реальный momoney (Счёт 3)", "/momoney-live", "live",
+                "BTC/ETH/SOL/XRP 1h · fair_maker", budget_default,
+            )
+        enabled = bool(int(cfg["enabled"]))
+        budget = float(cfg["budget"] or budget_default)
+        wallet_bal = float(cfg["wallet_balance"]) if cfg["wallet_balance"] is not None else None
+        last_error = str(cfg["last_error"] or "").strip()
+        op = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(stake + COALESCE(fee, 0)), 0) AS cost,
+                      COALESCE(SUM(shares * COALESCE(mark, price)), 0) AS val
+               FROM positions WHERE status = 'open'"""
+        ).fetchone()
+        cl = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN wpnl > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(wpnl), 0) AS pnl,
+                      MAX(last_at) AS last_at
+               FROM (
+                 SELECT start_ts, frame, SUM(COALESCE(pnl, 0)) AS wpnl, MAX(closed_at) AS last_at
+                 FROM positions
+                 WHERE status = 'closed'
+                 GROUP BY start_ts, frame
+               )"""
+        ).fetchone()
+        ord_cnt = int(
+            conn.execute("SELECT COUNT(*) FROM live_orders WHERE status = 'open'").fetchone()[0] or 0
+        ) if _table_exists(conn, "live_orders") else 0
+        last_ev = conn.execute("SELECT MAX(created_at) AS ts FROM events_log").fetchone() if _table_exists(conn, "events_log") else None
+        open_cnt = int(op["cnt"] or 0)
+        open_cost = float(op["cost"] or 0.0)
+        open_val = float(op["val"] or 0.0)
+        closed_cnt = int(cl["cnt"] or 0)
+        wins = int(cl["wins"] or 0)
+        closed_pnl = float(cl["pnl"] or 0.0)
+        cash = max(0.0, budget + closed_pnl - open_cost)
+        equity = max(0.0, cash + open_val)
+        pnl = equity - budget
+        spark = _append_current(_sparkline(conn, "equity"), budget, equity)
+        note = "Счёт 3 · 4×1h fair_maker" + ("" if enabled else ", на паузе")
+        if wallet_bal is not None:
+            note += f" · кошелёк ${wallet_bal:.2f}"
+        if last_error:
+            note += " · есть ошибка"
+        return {
+            "key": "momoney-live",
+            "title": "Реальный momoney (Счёт 3)",
+            "href": "/momoney-live",
+            "mode": "live",
+            "status": "active" if enabled else "paused",
+            "available": True,
+            "subtitle": "BTC/ETH/SOL/XRP 1h · fair_maker",
+            "note": note,
+            "start": round(budget, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "locked": round(open_val, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, budget),
+            "openPositions": open_cnt,
+            "openOrders": ord_cnt,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "окон",
+            "walletBalance": round(wallet_bal, 2) if wallet_bal is not None else None,
+            "sparkline": spark,
+            "startedAt": cfg["started_at"],
+            "updatedAt": (last_ev["ts"] if last_ev else None) or cl["last_at"] or cfg["started_at"],
+        }
+    finally:
+        conn.close()
+
+
 def _read_copytrade() -> dict[str, Any]:
     from app.copytrade import START_CASH, db_path, leader_default_budget
 
@@ -836,6 +927,7 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
         ("live", lambda: _read_live_copy("1")),
         ("live-2", lambda: _read_live_copy("2")),
         ("pfair-live", _read_pfair_live),
+        ("momoney-live", _read_momoney_live),
         ("copy", _read_copytrade),
         (
             "momoney",
@@ -903,6 +995,10 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
             elif key == "pfair-live":
                 cards.append(_offline_card(
                     "pfair-live", "Реальный p_fair+ (Счёт 2)", "/pfair-live", "live", "Ошибка чтения", 0.0, str(exc)[:80],
+                ))
+            elif key == "momoney-live":
+                cards.append(_offline_card(
+                    "momoney-live", "Реальный momoney (Счёт 3)", "/momoney-live", "live", "Ошибка чтения", 0.0, str(exc)[:80],
                 ))
             else:
                 cards.append(_offline_card(key, key, f"/{key}", "paper", "Ошибка чтения", 0.0, str(exc)[:80]))
