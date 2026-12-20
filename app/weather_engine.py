@@ -65,7 +65,7 @@ PX_MAX = 0.80
 MAKER_MARGIN = 0.08
 MAKER_MAX_GAP = 0.24       # p − лимитка шире 24¢ на проверке 1/3 убыточно (подбор по нижней границе ROI)
 MAKER_CANCEL_MARGIN = 0.04
-BACKTEST_REV = 2           # смена правила бэктеста: кэш kv_cache без этой ревизии пересчитывается
+BACKTEST_REV = 3           # смена правила бэктеста: кэш kv_cache без этой ревизии пересчитывается
 ALLOW_TAKER = False      # тейкер отключён по бэктесту 2/3 -> 1/3 (-40.6% train / -22.7% test)
 TAKER_EDGE = 0.14
 MAX_EDGE_SANITY = 0.32   # >32¢ расхождение с ликвидным рынком — почти всегда смещение станции, пропускаем
@@ -79,7 +79,11 @@ MAX_TOTAL_EXPOSURE_PCT = 0.60
 POLL_INTERVAL = 300.0
 RESOLVE_INTERVAL = 900.0
 MIN_CONFIRM = 30
-SIGMA_CALIB_MULT = 1.30      # расширение разброса до фактической RMSE ансамбля (бэктест 2/3 -> 1/3)
+SIGMA_CALIB_MULT = 1.00      # множитель разброса: ens_std уже ≈ фактической RMSE (Brier подбор 0.0683->0.0620, проверка 0.0732->0.0705)
+KERNEL_SIGMA_C = 0.35        # минимальное сглаживание сетки ансамбля (°C), не раздувает σ сверх ens_std
+KERNEL_SIGMA_F = 0.63        # то же в °F (0.35 * 9/5)
+OLD_KERNEL_BASE_C = 0.95     # прежняя широкая база сглаживания (°C) — только для сравнения в бэктесте
+OLD_KERNEL_BASE_F = 1.60
 DEFAULT_BIAS_C = 0.60        # базовое смещение Open-Meteo (холоднее факта) до накопления истории станции
 DEFAULT_BIAS_F = 1.00
 MIN_BIAS_SAMPLES = 2
@@ -300,19 +304,22 @@ def ensemble_bucket_prob(
     metar_max: float | None = None,
     bias_shift: float = 0.0,
     sigma_mult: float = SIGMA_CALIB_MULT,
+    kernel_sigma: float | None = None,
 ) -> float:
-    """Калиброванная вероятность ведра по 122 ансамблевым прогонам + поправка смещения + METAR пол."""
+    """Вероятность ведра по ансамблю (чистый разброс членов) + поправка смещения + METAR пол.
+
+    Разброс ансамбля (ens_std самих членов) почти совпадает с фактической остаточной RMSE
+    (0.95°C / 1.58°F), поэтому к нему добавляется только минимальное сглаживание сетки
+    (KERNEL_SIGMA_C/F или явный kernel_sigma), без широкого ядра base_sigma * 1.3.
+    """
     if not members:
         return 0.0
     shifted = [v + bias_shift for v in members] if bias_shift else members
     # Для сегодняшнего дня фактический максимум не может быть ниже уже зафиксированного METAR/HKO
     eff = [max(v, metar_max) for v in shifted] if metar_max is not None else shifted
-    # Калиброванное сглаживание ядром (kernel sigma * sigma_mult) до фактической RMSE ансамбля
-    if unit == "F":
-        base_sigma = 1.4 if days_ahead <= 1.0 else (2.0 if days_ahead <= 2.0 else 2.6)
-    else:
-        base_sigma = 0.85 if days_ahead <= 1.0 else (1.2 if days_ahead <= 2.0 else 1.6)
-    sigma = base_sigma * max(0.5, float(sigma_mult))
+    if kernel_sigma is None:
+        kernel_sigma = KERNEL_SIGMA_F if unit == "F" else KERNEL_SIGMA_C
+    sigma = max(0.05, float(kernel_sigma)) * max(0.5, float(sigma_mult))
 
     acc = 0.0
     for val in eff:
@@ -1027,6 +1034,19 @@ class WeatherStore:
                   primary key (provider, city_key, target_date)
                 );
                 create index if not exists pf_date_idx on provider_forecasts(target_date);
+
+                create table if not exists provider_forecasts_log (
+                  id integer primary key autoincrement,
+                  provider text not null,
+                  city_key text not null,
+                  target_date text not null,
+                  unit text not null,
+                  pred_max real not null,
+                  pred_std real not null,
+                  fetched_at real not null
+                );
+                create index if not exists pfl_lookup_idx
+                  on provider_forecasts_log(provider, city_key, target_date, fetched_at);
                 """
             )
             now = _now_iso()
@@ -1165,13 +1185,20 @@ class WeatherStore:
         with self._connect() as conn:
             for (ck, td), (mu, sd) in preds.items():
                 u = unit_by_city.get(ck, "C")
+                mu_r, sd_r = round(float(mu), 2), round(float(sd), 2)
                 conn.execute(
                     """insert into provider_forecasts (provider, city_key, target_date, unit, pred_max, pred_std, fetched_at)
                        values (?, ?, ?, ?, ?, ?, ?)
                        on conflict(provider, city_key, target_date) do update set
                          unit = excluded.unit, pred_max = excluded.pred_max,
                          pred_std = excluded.pred_std, fetched_at = excluded.fetched_at""",
-                    (provider, ck, td, u, round(float(mu), 2), round(float(sd), 2), now),
+                    (provider, ck, td, u, mu_r, sd_r, now),
+                )
+                # Append-only история прогнозов по времени (для честного 2/3 -> 1/3 бэктеста бленда без lookahead)
+                conn.execute(
+                    """insert into provider_forecasts_log (provider, city_key, target_date, unit, pred_max, pred_std, fetched_at)
+                       values (?, ?, ?, ?, ?, ?, ?)""",
+                    (provider, ck, td, u, mu_r, sd_r, now),
                 )
 
     def seed_ensembles_from_snapshots(self) -> dict[tuple[str, str], list[float]]:
@@ -1781,7 +1808,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             clip = BIAS_CLIP_F if u == "F" else BIAS_CLIP_C
             train_city_bias[ck] = max(-clip, min(clip, sum(errs) / len(errs)))
 
-    def _recal_p_yes(m: dict, s: dict) -> float:
+    def _recal_p_yes(m: dict, s: dict, old_kernel: bool = False) -> float:
         b = parse_temp_bucket(str(m["bucket_label"] or ""), str(m["title"] or ""))
         if not b or s.get("ens_mean") is None or s.get("ens_std") is None:
             return float(s["p_ens_yes"])
@@ -1791,8 +1818,14 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
         mu = float(s["ens_mean"]) + bias
         if s.get("metar_max") is not None:
             mu = max(mu, float(s["metar_max"]))
-        base_sig = 1.6 if u == "F" else 0.95
-        tot_sd = math.sqrt(float(s["ens_std"]) ** 2 + base_sig * base_sig) * SIGMA_CALIB_MULT
+        if old_kernel:
+            # Прежняя база: широкое ядро base_sigma * 1.30 поверх ens_std (для сравнения «до»)
+            base_sig = OLD_KERNEL_BASE_F if u == "F" else OLD_KERNEL_BASE_C
+            tot_sd = math.sqrt(float(s["ens_std"]) ** 2 + base_sig * base_sig) * 1.30
+        else:
+            # Новая модель: чистый разброс ансамбля + минимальное сглаживание сетки
+            kernel = KERNEL_SIGMA_F if u == "F" else KERNEL_SIGMA_C
+            tot_sd = max(kernel, math.sqrt(float(s["ens_std"]) ** 2 + kernel * kernel) * SIGMA_CALIB_MULT)
         if lo is None and hi is not None:
             p = _norm_cdf((hi - mu) / tot_sd)
         elif lo is not None and hi is None:
@@ -1811,12 +1844,13 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
         use_stop: bool,
         calibrated: bool = False,
         max_gap: float | None = None,
+        old_kernel: bool = False,
     ) -> float | None:
         order = None
         pos = None
         for s in snaps:
             ts = float(s["ts"])
-            p_yes = _recal_p_yes(m, s) if calibrated else float(s["p_ens_yes"])
+            p_yes = _recal_p_yes(m, s, old_kernel=old_kernel) if calibrated else float(s["p_ens_yes"])
             if pos is not None:
                 if use_stop:
                     side, entry_px, p_entry = pos
@@ -1876,21 +1910,22 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
         return (1.0 / entry_px - 1.0) if won else -1.0
 
     rules = (
-        ("weather_maker (калибр. 8¢, потолок 24¢)", "maker", 0.08, False, True, MAKER_MAX_GAP),
-        ("weather_maker (калибр. 8¢, пробой ≥1¢)", "maker", 0.08, False, True, None),
-        ("weather_maker (калибр. 8¢ + стоп модели)", "maker", 0.08, True, True, None),
-        ("weather_maker (сырой 8¢, пробой ≥1¢)", "maker", 0.08, False, False, None),
-        ("weather_taker (калибр., ask edge >= 14¢)", "taker", 0.14, True, True, None),
+        ("weather_maker (чистый ансамбль, потолок 24¢)", "maker", 0.08, False, True, MAKER_MAX_GAP, False),
+        ("weather_maker (старое ядро 1.3x, потолок 24¢)", "maker", 0.08, False, True, MAKER_MAX_GAP, True),
+        ("weather_maker (чистый ансамбль, пробой ≥1¢)", "maker", 0.08, False, True, None, False),
+        ("weather_maker (чистый ансамбль + стоп модели)", "maker", 0.08, True, True, None, False),
+        ("weather_maker (сырой 8¢, пробой ≥1¢)", "maker", 0.08, False, False, None, False),
+        ("weather_taker (чистый ансамбль, ask edge >= 14¢)", "taker", 0.14, True, True, None, False),
     )
 
     out_strats = []
-    for name, mode, margin, use_stop, calibrated, max_gap in rules:
+    for name, mode, margin, use_stop, calibrated, max_gap, old_kernel in rules:
         tr_by: dict[str, list[float]] = {}
         te_by: dict[str, list[float]] = {}
         for m in mkts:
             ret = sim_rule(
                 m, snaps_by_cid.get(m["condition_id"], []), mode, margin, use_stop,
-                calibrated=calibrated, max_gap=max_gap,
+                calibrated=calibrated, max_gap=max_gap, old_kernel=old_kernel,
             )
             if ret is None:
                 continue
@@ -2279,9 +2314,18 @@ def _self_check() -> None:
     assert _maker_stake(100.0, 2.00, 0.71) is None
 
     p_hit = ensemble_bucket_prob([18.0] * 100, 17.5, 18.5, "C", 0.5, sigma_mult=1.0)
-    assert 0.35 < p_hit < 0.70
+    assert 0.75 < p_hit < 0.92
+    # Минимальное ядро (0.35°C) не раздувает разброс: при sigma_mult=1.0 результат не меняется
     p_hit_cal = ensemble_bucket_prob([18.0] * 100, 17.5, 18.5, "C", 0.5)
-    assert p_hit_cal < p_hit  # калиброванная sigma шире
+    assert abs(p_hit_cal - p_hit) < 1e-9
+    # Широкое ядро (прежняя база) даёт заметно меньшую вероятность узкого ведра
+    p_narrow_old = ensemble_bucket_prob([18.0] * 100, 17.5, 18.5, "C", 0.5, kernel_sigma=1.6 * 1.3)
+    assert p_narrow_old < 0.25 < p_hit_cal
+    # ens_std расширяет вероятность моды, а sigma_mult>1 её только размывает
+    wide_members = [16.0, 17.0, 18.0, 19.0, 20.0] * 20
+    p_ens = ensemble_bucket_prob(wide_members, 17.5, 18.5, "C", 0.5)
+    p_ens_wide = ensemble_bucket_prob(wide_members, 17.5, 18.5, "C", 0.5, sigma_mult=2.0)
+    assert p_ens_wide < p_ens
     p_broken = ensemble_bucket_prob([16.0] * 100, None, 17.5, "C", 0.2, metar_max=20.0)
     assert p_broken < 0.02
     assert _extract_event_icao({"description": "weather.gov/api/data/metar?ids=LFPB&hours=30"}) == "LFPB"
