@@ -10,6 +10,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY static ./static
+# Документы и правила нужны ИИ-агенту (read_doc) и не содержат секретов.
+COPY docs ./docs
+COPY rules.md README.md BACKLOG.md .env.example ./
 
 EXPOSE 8050
 

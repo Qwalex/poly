@@ -6,10 +6,15 @@
 
 from __future__ import annotations
 
+import difflib
 import math
 import os
+import re
+import shlex
+import signal
 import sqlite3
 import statistics
+import subprocess
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -24,6 +29,14 @@ def data_dir() -> Path:
     """Папка с базами. В контейнере это /app/data, локально — polyhistory/data."""
     raw = (os.environ.get("AGENT_DATA_DIR") or os.environ.get("POLY_DATA_DIR") or "").strip()
     return Path(raw) if raw else ROOT / "data"
+
+
+def work_dir() -> Path:
+    """Рабочая папка проекта для консоли и правок: AGENT_WORK_DIR или корень репозитория."""
+    raw = (os.environ.get("AGENT_WORK_DIR") or "").strip()
+    if raw:
+        return Path(raw)
+    return ROOT
 
 
 def _now_iso() -> str:
@@ -1315,7 +1328,7 @@ def copy_audit(days: float | None = None) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Документы проекта
+# Документы и файлы проекта (только чтение)
 # ---------------------------------------------------------------------------
 
 ALLOWED_DOCS = {
@@ -1323,21 +1336,400 @@ ALLOWED_DOCS = {
     "docs/analytics_workflow.md", "docs/experiments.md", "docs/for_real_maker_pfair.md",
 }
 
+_READ_BLOCK_DIRS = {".git", "data", "backups", "__pycache__", ".venv", "venv", "node_modules"}
+_READ_BLOCK_SUFFIXES = {".sqlite", ".sqlite-wal", ".sqlite-shm", ".pyc", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".zip", ".gz", ".tgz", ".pem", ".key"}
+
+
+def _is_blocked_file(path: Path, base: Path) -> str | None:
+    try:
+        rel = path.resolve().relative_to(base.resolve())
+    except ValueError:
+        return "путь вне проекта"
+    parts = rel.parts
+    if not parts:
+        return "пустой путь"
+    name = parts[-1].lower()
+    if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
+        return "доступ к .env запрещён"
+    if any(part in _READ_BLOCK_DIRS for part in parts[:-1]) or parts[0] in _READ_BLOCK_DIRS:
+        return "файл в защищённой папке"
+    if path.suffix.lower() in _READ_BLOCK_SUFFIXES:
+        return "бинарный или защищённый файл"
+    return None
+
 
 def read_doc(name: str) -> dict[str, Any]:
-    rel = str(name or "").strip().replace("\\", "/").lstrip("/")
-    if rel.startswith("../") or "/../" in rel or rel not in ALLOWED_DOCS:
-        return {"error": "документ не разрешён", "allowed": sorted(ALLOWED_DOCS)}
-    path = (ROOT / rel).resolve()
+    """Прочитать любой текстовый файл проекта (код, docs, правила). .env и бинарные файлы закрыты."""
+    raw = str(name or "").strip().replace("\\", "/").lstrip("/")
+    base = work_dir()
+    if not raw:
+        return {"error": "нужно имя файла относительно корня проекта", "docs": sorted(ALLOWED_DOCS)}
+    if raw.startswith("../") or "/../" in raw:
+        return {"error": "путь вне проекта"}
+    path = (base / raw).resolve()
     try:
-        path.relative_to(ROOT.resolve())
+        path.relative_to(base.resolve())
     except ValueError:
         return {"error": "путь вне проекта"}
+    blocked = _is_blocked_file(path, base)
+    if blocked:
+        return {"error": blocked, "path": raw}
     if not path.is_file():
-        return {"error": f"нет файла {rel}", "allowed": sorted(ALLOWED_DOCS)}
-    text = path.read_text(encoding="utf-8", errors="replace")
-    limit = 16000
-    return {"name": rel, "characters": len(text), "truncated": len(text) > limit, "text": text[:limit]}
+        return {
+            "error": f"файл не найден: {raw} (корень {base}). Не выдумывай настройки — проверь путь через run_command (find/grep).",
+            "docs": sorted(ALLOWED_DOCS),
+        }
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return {"error": f"не прочитался: {exc}"}
+    if b"\x00" in data[:4096]:
+        return {"error": "похоже на бинарный файл", "path": raw}
+    text = data.decode("utf-8", errors="replace")
+    limit = 20000
+    return {
+        "name": raw,
+        "characters": len(text),
+        "truncated": len(text) > limit,
+        "text": text[:limit],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Консоль и правки с подтверждением пользователя
+# ---------------------------------------------------------------------------
+
+_FORBIDDEN_PATH_RE = re.compile(
+    r"(?<![\w.-])(?:/opt/poly/|/app/)?\.env(?!\.example)(?![\w.-])"
+    r"|/root/\.ssh|/etc/shadow|/proc/[^/\s]+/environ|id_rsa|id_ed25519",
+    re.I,
+)
+_SECRET_KEY_RE = re.compile(r"(KEY|TOKEN|SECRET|PASS|PRIVATE|AUTH|OPENROUTER|COOKIE)", re.I)
+_SECRET_VALUE_RE = re.compile(
+    r"sk-[A-Za-z0-9_\-]{12,}|\b\d{8,12}:[A-Za-z0-9_\-]{25,}\b|0x[a-fA-F0-9]{64}\b"
+)
+_EDIT_BLOCK_SUFFIXES = {".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal", ".pyc", ".png", ".jpg", ".jpeg", ".gif", ".zip", ".gz", ".tgz"}
+
+_READ_ONLY_CMDS = {
+    "ls", "cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "find", "stat", "du", "df",
+    "pwd", "echo", "which", "file", "sha256sum", "md5sum", "ps", "uptime", "free", "cd",
+}
+_GIT_READ = {"status", "log", "diff", "show", "blame", "rev-parse", "describe", "shortlog", "ls-files", "grep"}
+_DOCKER_READ = {"ps", "logs", "inspect", "images", "port", "version", "info"}
+_SYSTEMCTL_READ = {"status", "is-active", "is-enabled", "list-units", "show"}
+
+
+def _secret_values() -> list[str]:
+    """Значения секретов из окружения и .env — для маскировки в выводе команд."""
+    values: list[str] = []
+    for key, value in os.environ.items():
+        if _SECRET_KEY_RE.search(key) and value and len(value) >= 6:
+            values.append(value.strip())
+    env_path = work_dir() / ".env"
+    if env_path.is_file():
+        try:
+            for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                value = value.strip().strip('"').strip("'")
+                if _SECRET_KEY_RE.search(key) and value and len(value) >= 6:
+                    values.append(value)
+        except OSError:
+            pass
+    return sorted(set(values), key=len, reverse=True)
+
+
+def _redact_output(text: str) -> str:
+    out = str(text or "")
+    for secret in _secret_values():
+        if secret and secret in out:
+            out = out.replace(secret, "***")
+    return _SECRET_VALUE_RE.sub("***", out)
+
+
+def _truncate_output(text: str, limit: int = 16000) -> str:
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return text[:half] + f"\n…[обрезано, всего {len(text)} символов]…\n" + text[-half:]
+
+
+def _simple_auto_command(segment: str) -> tuple[bool, str]:
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return False, "не удалось разобрать команду"
+    if not tokens:
+        return False, "пустой сегмент"
+    head = Path(tokens[0]).name
+    args = tokens[1:]
+    if head == "cd":
+        # cd с перенаправлением или в subshell — не «простая читающая», обрабатывается выше.
+        return True, "переход в папку"
+    if head in _READ_ONLY_CMDS:
+        if head == "echo" and len(args) > 0:
+            # echo без перенаправления безопасен, но позволяет наглядно проверить вывод
+            return True, "вывод строки"
+        if head == "find" and any(
+            a in {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+            or a.startswith("-exec") for a in args
+        ):
+            return False, "find с изменяющим действием"
+        return True, "читающая команда"
+    if head == "git":
+        if not args:
+            return False, "git без подкоманды"
+        sub = args[0]
+        if sub in _GIT_READ:
+            return True, "читающая команда git"
+        if sub == "branch":
+            rest = args[1:]
+            if all(a in {"-a", "-r", "-v", "-vv", "--list", "--all", "--remotes", "--no-color"} for a in rest):
+                return True, "список веток git"
+            return False, "git branch с изменением"
+        return False, f"git {sub} не входит в читающие"
+    if head == "docker":
+        if args and args[0] in _DOCKER_READ:
+            return True, "читающая команда docker"
+        return False, "docker-команда может менять состояние или долго идти"
+    if head == "systemctl":
+        if args and args[0] in _SYSTEMCTL_READ:
+            return True, "читающая команда systemctl"
+        return False, "systemctl-команда может менять состояние"
+    return False, f"команда «{head}» не входит в список простых читающих"
+
+
+def classify_command(command: str) -> tuple[bool, str]:
+    """True — простую читающую команду можно выполнить без подтверждения."""
+    cmd = str(command or "").strip()
+    if not cmd:
+        return False, "пустая команда"
+    if _FORBIDDEN_PATH_RE.search(cmd):
+        return False, "доступ к .env и секретам запрещён"
+    if "\n" in cmd or "\r" in cmd:
+        return False, "многострочная команда"
+    if any(ch in cmd for ch in (";", "&", ">", "<", "`", "$(", "${", "\x00")):
+        return False, "перенаправление или составная команда"
+    segments = [s.strip() for s in cmd.split("|")]
+    for segment in segments:
+        if not segment:
+            return False, "пустой сегмент пайпа"
+        ok, why = _simple_auto_command(segment)
+        if not ok:
+            return False, why
+    return True, "простая читающая команда"
+
+
+def _run_shell(command: str, timeout: int = 60) -> dict[str, Any]:
+    cwd = work_dir()
+    env = os.environ.copy()
+    env.setdefault("PYTHONPATH", str(cwd))
+    env["AGENT_RUN_COMMAND"] = "1"
+    started = time.time()
+    kwargs: dict[str, Any] = {
+        "shell": True,
+        "cwd": str(cwd),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+        if Path("/bin/bash").exists():
+            kwargs["executable"] = "/bin/bash"
+    # На Windows (локальная разработка) консоль агента не является боевой: на сервере Linux.
+    proc = subprocess.Popen(command, **kwargs)
+    timed_out = False
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                proc.kill()
+        else:
+            proc.kill()
+        out, err = proc.communicate()
+        code = -9
+        err = (err or "") + f"\n[таймаут {timeout} с — процесс остановлен]"
+    return {
+        "command": command,
+        "exit_code": int(code if code is not None else -1),
+        "stdout": _truncate_output(_redact_output(out or "")),
+        "stderr": _truncate_output(_redact_output(err or "")),
+        "cwd": str(cwd),
+        "duration_ms": int((time.time() - started) * 1000),
+        "timed_out": timed_out,
+    }
+
+
+def _resolve_edit_path(raw_path: Any) -> tuple[Path | None, str | None]:
+    base = work_dir()
+    raw = str(raw_path or "").strip().replace("\\", "/")
+    if not raw:
+        return None, "нужен путь файла"
+    candidate = Path(raw)
+    path = (candidate if candidate.is_absolute() else base / candidate).resolve()
+    try:
+        rel = path.relative_to(base.resolve())
+    except ValueError:
+        return None, "путь вне рабочей папки проекта"
+    parts = rel.parts
+    name = parts[-1].lower() if parts else ""
+    if not parts or any(p in _READ_BLOCK_DIRS for p in parts[:-1]) or parts[0] in _READ_BLOCK_DIRS:
+        return None, "эту папку менять нельзя (data/.git/backups/venv и т.п.)"
+    if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
+        return None, "редактировать .env запрещено"
+    if path.suffix.lower() in _EDIT_BLOCK_SUFFIXES:
+        return None, "бинарные файлы и базы редактировать через консоль нельзя"
+    return path, None
+
+
+def _diff_preview(rel: str, before: str, after: str, limit: int = 3200) -> str:
+    diff = list(difflib.unified_diff(
+        before.splitlines(), after.splitlines(),
+        fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm="", n=3,
+    ))
+    text = "\n".join(diff) if diff else "(файл не изменится)"
+    if len(text) > limit:
+        text = text[:limit] + "\n…[diff обрезан]"
+    return text
+
+
+def _prepare_edit(name: str, args: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Возвращает (request_approval, error)."""
+    path, err = _resolve_edit_path(args.get("path"))
+    if err or path is None:
+        return None, {"error": err or "неверный путь"}
+    base = work_dir().resolve()
+    rel = path.relative_to(base).as_posix()
+    purpose = str(args.get("purpose") or "").strip()[:200]
+    if name == "write_file":
+        content = args.get("content")
+        if content is None:
+            content = ""
+        if not isinstance(content, str):
+            return None, {"error": "content должен быть строкой"}
+        if len(content) > 200_000:
+            return None, {"error": "слишком большой файл (лимит 200000 символов)"}
+        before = ""
+        existed = path.is_file()
+        if existed:
+            try:
+                before = path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                return None, {"error": f"не прочитался: {exc}"}
+        action = "Изменить файл" if existed else "Создать файл"
+        title = f"{action} {rel}"
+        preview = _diff_preview(rel, before, content)
+        return {
+            "kind": "edit", "tool": name, "title": title, "path": rel,
+            "purpose": purpose, "preview": preview, "existed": existed,
+        }, None
+    # edit_file
+    old = args.get("old_string")
+    new = args.get("new_string")
+    if not isinstance(old, str) or not old:
+        return None, {"error": "old_string обязателен и не должен быть пустым"}
+    if not isinstance(new, str):
+        return None, {"error": "new_string обязателен"}
+    if not path.is_file():
+        return None, {"error": f"файл не найден: {rel}"}
+    try:
+        before = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return None, {"error": f"не прочитался: {exc}"}
+    count = before.count(old)
+    if count == 0:
+        return None, {"error": "old_string не найден в файле"}
+    replace_all = bool(args.get("replace_all"))
+    if count > 1 and not replace_all:
+        return None, {"error": f"old_string встречается {count} раз; уточни контекст или поставь replace_all=true"}
+    after = before.replace(old, new) if replace_all else before.replace(old, new, 1)
+    return {
+        "kind": "edit", "tool": name, "title": f"Изменить файл {rel}", "path": rel,
+        "purpose": purpose, "preview": _diff_preview(rel, before, after), "existed": True,
+    }, None
+
+
+def tool_requires_approval(name: str, args: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """None — можно выполнять сразу; словарь с error — запрещено; иначе запрос на подтверждение."""
+    args = args if isinstance(args, dict) else {}
+    if name == "run_command":
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return {"error": "пустая команда"}
+        if len(command) > 4000:
+            return {"error": "команда слишком длинная (лимит 4000 символов)"}
+        if _FORBIDDEN_PATH_RE.search(command):
+            return {"error": "доступ к .env, ключам и системным секретам запрещён"}
+        auto, why = classify_command(command)
+        if auto:
+            return None
+        try:
+            timeout = int(args.get("timeout") or 60)
+        except (TypeError, ValueError):
+            timeout = 60
+        timeout = max(1, min(300, timeout))
+        purpose = str(args.get("purpose") or "").strip()[:200]
+        return {
+            "kind": "command", "tool": name, "title": "Выполнить команду",
+            "purpose": purpose, "preview": command, "reason": why,
+            "detail": f"cwd: {work_dir()}, таймаут {timeout} с",
+            "timeout": timeout,
+        }
+    if name in ("write_file", "edit_file"):
+        request, error = _prepare_edit(name, args)
+        return error if error is not None else request
+    return None
+
+
+def _apply_edit(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    request, error = _prepare_edit(name, args)
+    if error is not None:
+        return error
+    assert request is not None
+    base = work_dir().resolve()
+    path = (base / request["path"]).resolve()
+    try:
+        if name == "write_file":
+            content = args.get("content") or ""
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(content), encoding="utf-8")
+        else:
+            before = path.read_text(encoding="utf-8", errors="replace")
+            old = str(args.get("old_string") or "")
+            new = str(args.get("new_string") or "")
+            after = before.replace(old, new) if args.get("replace_all") else before.replace(old, new, 1)
+            path.write_text(after, encoding="utf-8")
+    except OSError as exc:
+        return {"error": f"не записалось: {exc}", "path": request["path"]}
+    return {"ok": True, "path": request["path"], "characters": len(path.read_text(encoding="utf-8", errors="replace"))}
+
+
+def _run_approved_command(args: dict[str, Any]) -> dict[str, Any]:
+    command = str(args.get("command") or "").strip()
+    if not command:
+        return {"error": "пустая команда"}
+    if _FORBIDDEN_PATH_RE.search(command):
+        return {"error": "доступ к .env, ключам и системным секретам запрещён"}
+    try:
+        timeout = int(args.get("timeout") or 60)
+    except (TypeError, ValueError):
+        timeout = 60
+    timeout = max(1, min(300, timeout))
+    try:
+        return _run_shell(command, timeout)
+    except Exception as exc:
+        return {"error": f"команда не выполнилась: {type(exc).__name__}: {exc}"[:400]}
 
 
 # ---------------------------------------------------------------------------
@@ -1428,18 +1820,69 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_doc",
-            "description": "Прочитать документ проекта: rules.md, README.md, BACKLOG.md, docs/analytics_workflow.md, docs/experiments.md, docs/for_real_maker_pfair.md.",
+            "description": "Прочитать любой текстовый файл проекта: код (app/*.py), docs/*, rules.md, README.md, конфиги, но НЕ .env и не базы. Если файла нет — вернёт ошибку; не выдумывай значение, проверь путь.",
             "parameters": {
                 "type": "object",
-                "properties": {"name": {"type": "string", "description": "Имя файла относительно корня проекта."}},
+                "properties": {"name": {"type": "string", "description": "Путь файла относительно корня проекта, например app/weather_engine.py или rules.md."}},
                 "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Выполнить команду в консоли рабочей папки проекта (bash в контейнере/на сервере, cwd = корень репозитория; доступны python3, git, docker, grep и т.п.; PYTHONPATH уже указывает на корень). Простые читающие команды (ls/cat/find/grep/head/tail/wc/git log|status|diff|show/docker ps|logs|inspect) идут сразу. Остальные команды, изменение файлов, запуск тестов, git commit, docker — ТОЛЬКО после подтверждения пользователя в Telegram. Не печатай секреты и не читай .env (запрещено). Read-only по умолчанию: не меняй базы и торговые настройки без явной просьбы.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Команда одной строкой (пайпы допустимы; перенаправления и изменяющие сегменты потребуют подтверждения)."},
+                    "purpose": {"type": "string", "description": "Кратко: зачем команда (показывается пользователю в запросе на подтверждение)."},
+                    "timeout": {"type": "integer", "description": "Таймаут в секундах (1..300, по умолчанию 60)."},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Создать или полностью перезаписать текстовый файл проекта. ВСЕГДА требует подтверждения пользователя (показывает diff). .env, data/, .git/ и бинарные файлы менять нельзя.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Путь относительно корня проекта, например docs/experiments.md."},
+                    "content": {"type": "string", "description": "Полное новое содержимое файла."},
+                    "purpose": {"type": "string", "description": "Кратко: что и зачем меняем."},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Точечно заменить old_string на new_string в файле проекта. ВСЕГДА требует подтверждения пользователя (показывает diff). .env, data/, .git/ и бинарные файлы менять нельзя.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Путь относительно корня проекта."},
+                    "old_string": {"type": "string", "description": "Точный фрагмент, который надо заменить (уникальный, если replace_all=false)."},
+                    "new_string": {"type": "string", "description": "Чем заменить."},
+                    "replace_all": {"type": "boolean", "description": "Заменить все вхождения (по умолчанию false)."},
+                    "purpose": {"type": "string", "description": "Кратко: что и зачем меняем."},
+                },
+                "required": ["path", "old_string", "new_string"],
             },
         },
     },
 ]
 
 
-def dispatch_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+def dispatch_tool(name: str, args: dict[str, Any] | None = None, *, approved: bool = False) -> dict[str, Any]:
+    """Диспетчер инструментов. Опасные/изменяющие действия без approved=True не выполняются."""
     args = args if isinstance(args, dict) else {}
     try:
         if name == "audit_strategies":
@@ -1463,6 +1906,18 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None) -> dict[str, An
             return copy_audit(days=float(days) if days is not None else None)
         if name == "read_doc":
             return read_doc(str(args.get("name") or ""))
+        if name == "run_command":
+            if not approved:
+                auto, _why = classify_command(str(args.get("command") or ""))
+                if not auto:
+                    return {"error": "команда требует подтверждения пользователя"}
+                if _FORBIDDEN_PATH_RE.search(str(args.get("command") or "")):
+                    return {"error": "доступ к .env, ключам и системным секретам запрещён"}
+            return _run_approved_command(args)
+        if name == "write_file":
+            return _apply_edit(name, args) if approved else {"error": "изменение файла требует подтверждения пользователя"}
+        if name == "edit_file":
+            return _apply_edit(name, args) if approved else {"error": "изменение файла требует подтверждения пользователя"}
         return {"error": f"неизвестный инструмент: {name}"}
     except Exception as exc:  # инструмент не должен ронять агента
         return {"error": f"{type(exc).__name__}: {exc}"[:400]}

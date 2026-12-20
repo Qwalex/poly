@@ -12,10 +12,12 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -26,12 +28,13 @@ log = logging.getLogger("app.agent_bot")
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 DEFAULT_API_BASE = "https://openrouter.ai/api/v1"
 TOOL_RESULT_LIMIT = 24000
-MAX_TOOL_ROUNDS = 7
+MAX_TOOL_ROUNDS = 10
 MAX_HISTORY_MESSAGES = 12
 TG_LIMIT = 3900
 ENV_KEYS = (
     "AGENT_BOT_KEY", "AGENT_BOT_OPENROUTER_KEY", "USER_ID", "AGENT_MODEL",
     "AGENT_API_BASE", "AGENT_MAX_ROUNDS", "AGENT_HTTP_REFERER", "AGENT_DATA_DIR",
+    "AGENT_WORK_DIR",
 )
 
 COMMANDS = [
@@ -104,7 +107,7 @@ def api_base() -> str:
 
 def max_rounds() -> int:
     try:
-        return max(1, min(12, int(os.environ.get("AGENT_MAX_ROUNDS") or MAX_TOOL_ROUNDS)))
+        return max(1, min(16, int(os.environ.get("AGENT_MAX_ROUNDS") or MAX_TOOL_ROUNDS)))
     except ValueError:
         return MAX_TOOL_ROUNDS
 
@@ -112,7 +115,20 @@ def max_rounds() -> int:
 def system_prompt() -> str:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     return f"""Ты — ИИ-аналитик проекта polyhistory (Polymarket BTC/ETH/SOL/XRP/XAU Up/Down, бумажные и реальные книги). Сейчас {now}.
-Ты работаешь ТОЛЬКО НА ЧТЕНИЕ (read-only): не можешь ставить или снимать ордера, включать/выключать торговлю, менять настройки, БД или файлы. Об этом всегда говори пользователю прямо, если он просит действие. Твои инструменты уже читают базы в режиме read-only.
+Ты работаешь так: анализ и чтение — сам, без спроса; любые правки и изменяющие команды — ТОЛЬКО с разрешения пользователя.
+Ордера ты не ставишь и торговлю не включаешь. Автоставки, настройки торговли и реальные деньги меняются только человеком через дашборд/бота автоставок — не через тебя.
+
+ЧТО МОЖНО САМОМУ:
+- аналитические инструменты (audit_strategies, journal_analysis, live_problems, freshness, loss_autopsy, copy_audit) — всегда;
+- read_doc — любой текстовый файл проекта, включая код в app/*.py, docs/*, rules.md, README.md (но НЕ .env);
+- run_command для простых читающих команд (ls, cat, head, tail, grep, find, wc, git status/log/diff/show, docker ps/logs/inspect) — выполняется сразу;
+- если инструмент вернул ошибку «файл не найден» — не выдумывай настройки! Проверь, где лежит конфиг/код, через run_command (find, grep -n, ls), затем read_doc с правильным путём.
+
+ЧТО ТОЛЬКО С РАЗРЕШЕНИЯ ПОЛЬЗОВАТЕЛЯ:
+- run_command, который не является простой читающей командой (pytest, python-скрипты, git commit/push, docker compose, перенаправления, sed -i и т.п.), а также write_file и edit_file.
+- Порядок: объясни коротко, что хочешь сделать и зачем → вызови инструмент → система сама пришлёт пользователю запрос с кнопками «Да/Нет» и покажет команду или diff. Дождись ответа: если пользователь нажал «Нет» или не ответил — правка не применилась, не повторяй её молча. Не обещай «я уже исправил», пока не пришло исполнение.
+- Правки вноси минимальные и по одной гипотезе (docs/experiments.md по шаблону), после правки кода проверяй компиляцию/тесты (тоже с подтверждением) и сообщай, что осталось выкатить на сервер.
+- .env, ключи, data/*.sqlite, .git/, backups/ — не изменять и секреты не выводить (даже в командах). Базы и торговые настройки в проде не трогать без прямого указания.
 
 ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ОЦЕНКИ (не нарушай):
 1. Единица наблюдения — окно (start_ts) для оконных книг (pfair, momoney, pfair-live, momoney-live), не строка журнала. 30 ставок на 3 окнах — это 3 наблюдения. N, вердикт и PnL по окнам — из audit_strategies.
@@ -131,9 +147,9 @@ def system_prompt() -> str:
 
 КАК РАБОТАТЬ:
 - Не выдумывай цифры: бери их из инструментов. Сначала вызывай нужные инструменты, потом отвечай.
-- audit_strategies — светофор по книгам; journal_analysis — разбор журнала (тяжёлый, кэш; указывай конкретный рынок: 1h, 1d, eth-5m и т.д.); live_problems — реальные книги pfair/momoney против бумаги; freshness — свежесть данных и простои; loss_autopsy — вскрытие убытков; copy_audit — копирование; read_doc — правила проекта.
+- audit_strategies — светофор по книгам; journal_analysis — разбор журнала (тяжёлый, кэш; указывай конкретный рынок: 1h, 1d, eth-5m и т.д.); live_problems — реальные книги pfair/momoney против бумаги; freshness — свежесть данных и простои; loss_autopsy — вскрытие убытков; copy_audit — копирование; read_doc — любой файл проекта; run_command — консоль; write_file/edit_file — правки (только с «Да» пользователя).
 - Отвечай по-русски, кратко и по делу, с цифрами и оговорками о выборке. Простой текст, без markdown-таблиц и без HTML. До ~2500 символов. Если данных мало — так и скажи («выборка мала», «не подтверждено»).
-- Если инструмент вернул ошибку или нет базы — сообщи об этом, не подменяй выводами из воздуха.
+- Если инструмент вернул ошибку или нет базы — сообщи об этом, не подменяй выводами из воздуха и не пиши «Оговорка: read_doc снова вернул нет файла»: вместо этого найди файл через run_command (find/grep) и прочитай.
 - Для реальных книг отделяй: факт из журнала → возможная причина → что проверить дальше.
 """
 
@@ -391,7 +407,7 @@ def default_summary() -> str:
 
 
 HELP_TEXT = (
-    "ИИ-аналитик polyhistory (только чтение: ордеров не ставит, настройки и базы не меняет).\n\n"
+    "ИИ-аналитик polyhistory: анализ — сам, правки — только с вашего подтверждения.\n\n"
     "Команды:\n"
     "/audit [дней] — светофор по всем книгам (N, PnL, PF, DD, CI95, вердикт)\n"
     "/strategies [рынок] — журнал strategy_calls: подбор 2/3 и проверка 1/3, подтверждение (n>=30 и roi_lo>0)\n"
@@ -401,8 +417,14 @@ HELP_TEXT = (
     "/copy [дней] — аудит копирования (реальные счета и бумажная корзина)\n"
     "/reset — сбросить контекст диалога\n\n"
     "Любой обычный вопрос (без слеша) — ИИ сам вызовет нужные инструменты: аудит, журнал, реальные книги, "
-    "вскрытие убытков, документы проекта. Например: «разбери почему реал pfair минусит», "
+    "вскрытие убытков, документы и код проекта. Например: «разбери почему реал pfair минусит», "
     "«какие стратегии на 1h подтверждены», «что улучшить в momoney».\n\n"
+    "Консоль и правки: агент умеет запускать команды и менять код/документы. Простые читающие команды "
+    "(ls, cat, grep, find, git status/log/diff, docker ps/logs) идут сразу. Изменяющие команды "
+    "(pytest, python-скрипты, git commit/push, sed -i) и правки файлов (write_file/edit_file) "
+    "сначала присылают вам кнопки «Да/Нет» — без «Да» ничего не выполняется. Исполнение — в консоли "
+    "рабочей папки на сервере (/opt/poly). .env, ключи, data/*.sqlite и .git менять нельзя; "
+    "ордера агент не ставит.\n\n"
     "Важно: положительный бумажный PnL не подтверждает стратегию; подтверждение — только лидер подбора "
     "с n>=30 и roi_lo>0 на проверке 1/3. Модель по умолчанию: deepseek/deepseek-v4.1-flash-1214."
 )
@@ -455,19 +477,57 @@ async def chat_completion(
     raise AgentError(f"OpenRouter недоступен: {type(last_error).__name__}: {str(last_error)[:200]}")
 
 
+class ApprovalRequired(Exception):
+    """Инструмент не выполнен: нужно «Да» пользователя в Telegram."""
+
+    def __init__(self, tool: str, args: dict) -> None:
+        super().__init__("требуется подтверждение пользователя")
+        self.tool = tool
+        self.args = args
+
+
+def _approval_prompt(request: dict, token: str) -> str:
+    kind = request.get("kind")
+    title = request.get("title") or "Подтвердите действие"
+    purpose = request.get("purpose") or ""
+    lines = [f"🔐 {title}", f"ID: {token}"]
+    if kind == "command":
+        lines.append(f"Команда:\n{request.get('preview', '')}")
+        if request.get("detail"):
+            lines.append(str(request["detail"]))
+        if request.get("reason"):
+            lines.append(f"Причина запроса: {request['reason']}")
+    else:
+        lines.append(f"Файл: {request.get('path', '')}")
+        lines.append(f"Изменение:\n{request.get('preview', '')}")
+    if purpose:
+        lines.append(f"Зачем: {purpose}")
+    lines.append("Нажмите «Да» — выполнить один раз или «Нет» — отменить.")
+    return "\n".join(lines)[:3800]
+
+
 async def run_agent_turn(
     http: httpx.AsyncClient,
     api_key: str,
     model: str,
     history: list[dict],
     user_text: str,
+    *,
+    approver: Any = None,
+    approved: dict[str, bool] | None = None,
 ) -> str:
-    """Один вопрос пользователя: цикл tool-calling до финального текста."""
+    """Один вопрос пользователя: цикл tool-calling до финального текста.
+
+    Простые читающие инструменты выполняются сразу. Всё, что меняет состояние (непростая
+    команда, write_file, edit_file), сначала уходит на подтверждение через approver;
+    без approver такое действие не выполняется.
+    """
     messages: list[dict] = [{"role": "system", "content": system_prompt()}]
     messages.extend(history[-MAX_HISTORY_MESSAGES:])
     messages.append({"role": "user", "content": user_text})
     final = ""
     rounds = max_rounds()
+    decisions = approved or {}
     for _ in range(rounds):
         message = await chat_completion(http, api_key, model, messages, agent_tools.TOOL_SCHEMAS)
         tool_calls = message.get("tool_calls") or []
@@ -485,8 +545,34 @@ async def run_agent_turn(
                     args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                 except (TypeError, ValueError):
                     args = {}
+                if not isinstance(args, dict):
+                    args = {}
                 log.info("agent: tool %s %s", name, str(args)[:160])
-                result = await asyncio.to_thread(agent_tools.dispatch_tool, name, args)
+                approval = agent_tools.tool_requires_approval(name, args)
+                if approval is None:
+                    result = await asyncio.to_thread(agent_tools.dispatch_tool, name, args)
+                    result["_executed"] = True
+                elif "error" in approval:
+                    result = {"error": approval["error"], "_executed": False}
+                else:
+                    token = f"{name}:{secrets.token_hex(6)}"
+                    allowed = bool(decisions.get(token))
+                    if not allowed and approver is not None:
+                        ok = await approver(approval, token)
+                        allowed = bool(ok)
+                        decisions[token] = allowed
+                    if allowed:
+                        result = await asyncio.to_thread(
+                            agent_tools.dispatch_tool, name, args, approved=True)
+                        result["_executed"] = True
+                        result["_approved"] = True
+                    else:
+                        reason = ("пользователь отклонил действие кнопкой «Нет»" if token in decisions
+                                  else "подтверждение пользователя не получено")
+                        result = {
+                            "error": f"действие НЕ выполнено: {reason}. Не говори, что правка применена.",
+                            "_executed": False, "_approval": "declined",
+                        }
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call.get("id") or "",
@@ -524,6 +610,9 @@ class AgentBot:
         self._jobs: set[asyncio.Task] = set()
         self._hinted: set[int] = set()
         self.http: httpx.AsyncClient | None = None
+        self.pending_approvals: dict[str, dict[str, Any]] = {}
+        self._approval_waiters: dict[str, asyncio.Future] = {}
+        self._approval_ttl = 300.0
 
     def _lock(self, chat: int) -> asyncio.Lock:
         return self._chat_locks.setdefault(chat, asyncio.Lock())
@@ -571,7 +660,8 @@ class AgentBot:
         while True:
             try:
                 updates = await self.api(
-                    "getUpdates", timeout=25, offset=self.offset, allowed_updates=["message"])
+                    "getUpdates", timeout=25, offset=self.offset,
+                    allowed_updates=["message", "callback_query"])
             except asyncio.CancelledError:
                 raise
             except AgentError as exc:
@@ -610,6 +700,16 @@ class AgentBot:
         return False
 
     async def _handle(self, update: dict) -> None:
+        if "callback_query" in update:
+            query = update["callback_query"]
+            message = query.get("message") or {}
+            chat = (message.get("chat") or {}).get("id")
+            if chat is None or not await self._admit(chat):
+                return
+            await self.answer_callback(query.get("id"))
+            async with self._lock(chat):
+                await self.on_callback(chat, str(query.get("data") or ""), message.get("message_id"))
+            return
         message = update.get("message") or {}
         chat = (message.get("chat") or {}).get("id")
         if chat is None or not await self._admit(chat):
@@ -623,10 +723,26 @@ class AgentBot:
         async with self._lock(chat):
             await self.on_text(chat, text)
 
-    async def _send(self, chat: int, text: str) -> None:
-        for part in chunk_text(text):
+    async def answer_callback(self, qid: str | None, text: str | None = None) -> None:
+        if not qid:
+            return
+        payload: dict[str, Any] = {"callback_query_id": qid}
+        if text:
+            payload["text"] = text[:180]
+        try:
+            await self.api("answerCallbackQuery", **payload)
+        except AgentError:
+            pass
+
+    async def _send(self, chat: int, text: str, markup: dict | None = None) -> None:
+        for index, part in enumerate(chunk_text(text)):
+            payload: dict[str, Any] = {
+                "chat_id": chat, "text": part, "disable_web_page_preview": True,
+            }
+            if markup and index == len(chunk_text(text)) - 1:
+                payload["reply_markup"] = markup
             try:
-                await self.api("sendMessage", chat_id=chat, text=part, disable_web_page_preview=True)
+                await self.api("sendMessage", **payload)
             except AgentError as exc:
                 if exc.retry_after:
                     await asyncio.sleep(exc.retry_after)
@@ -636,6 +752,67 @@ class AgentBot:
     async def _typing(self, chat: int) -> None:
         try:
             await self.api("sendChatAction", chat_id=chat, action="typing")
+        except Exception:
+            pass
+
+    # --- подтверждение изменяющих действий ---------------------------------
+
+    async def _request_approval(self, approval: dict[str, Any], token: str) -> bool:
+        """Шлёт пользователю команду/правку и ждёт кнопку «Да» или «Нет» (до 5 минут)."""
+        if not self.allowed:
+            return False
+        chat = sorted(self.allowed)[0]
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+        expires = time.time() + self._approval_ttl
+        self.pending_approvals[token] = {
+            "chat": chat, "approval": approval, "expires": expires, "decision": None,
+        }
+        self._approval_waiters[token] = future
+        markup = {"inline_keyboard": [[
+            {"text": "✅ Да, выполнить", "callback_data": f"ap:yes:{token}"},
+            {"text": "❌ Нет, отменить", "callback_data": f"ap:no:{token}"},
+        ]]}
+        cleaned = _redact(_approval_prompt(approval, token), self.token, self.api_key)
+        log.info("agent: запрос подтверждения %s (%s)", token, approval.get("title"))
+        await self._send(chat, cleaned, markup=markup)
+        try:
+            return bool(await asyncio.wait_for(future, timeout=self._approval_ttl))
+        except asyncio.TimeoutError:
+            record = self.pending_approvals.get(token)
+            if record and record.get("decision") is None:
+                log.info("agent: подтверждение %s истекло", token)
+                try:
+                    await self._send(chat, f"⌛ Подтверждение истекло ({token}). Команда не выполнена. "
+                                           "Дайте задачу заново, если нужно.")
+                except Exception:
+                    pass
+            return False
+        finally:
+            self.pending_approvals.pop(token, None)
+            self._approval_waiters.pop(token, None)
+
+    async def on_callback(self, chat: int, data: str, message_id: int | None) -> None:
+        if not data.startswith("ap:"):
+            return
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return
+        decision = parts[1].lower()
+        token = parts[2]
+        record = self.pending_approvals.get(token)
+        if not record or record.get("chat") != chat or record.get("decision") is not None:
+            return
+        if time.time() > float(record.get("expires") or 0):
+            return
+        allowed = decision == "yes"
+        record["decision"] = "yes" if allowed else "no"
+        future = self._approval_waiters.get(token)
+        if future is not None and not future.done():
+            future.set_result(allowed)
+        label = "Выполняю (разрешено)." if allowed else "Отменено (запрещено)."
+        try:
+            await self._send(chat, f"{label} {token}")
         except Exception:
             pass
 
@@ -700,9 +877,14 @@ class AgentBot:
         note = ""
         try:
             answer = await asyncio.wait_for(
-                run_agent_turn(self.http, self.api_key, self.model, history, text), timeout=240)
+                run_agent_turn(
+                    self.http, self.api_key, self.model, history, text,
+                    approver=self._request_approval,
+                ),
+                timeout=600,
+            )
         except asyncio.TimeoutError:
-            answer = "Модель не успела ответить за 240 с. Попробуй более узкий вопрос или команду /audit, /strategies, /live."
+            answer = "Модель не успела ответить за 600 с. Попробуй более узкий вопрос или команду /audit, /strategies, /live."
             await self._send(chat, answer)
             return
         except Exception as exc:
@@ -717,6 +899,7 @@ class AgentBot:
             history.append({"role": "user", "content": text})
             history.append({"role": "assistant", "content": answer})
             del history[:-MAX_HISTORY_MESSAGES]
+
 
 
 def _parse_days(args: str) -> float | None:

@@ -80,9 +80,13 @@ docker compose up -d --build
 
 ### ИИ-аналитик в Telegram
 
-Отдельный бот (`AGENT_BOT_KEY`) только для чтения: ордеров не ставит, настройки и базы не меняет. Пускает только `USER_ID`. Отвечает через OpenRouter (`AGENT_BOT_OPENROUTER_KEY`, модель `AGENT_MODEL`, по умолчанию `deepseek/deepseek-v4.1-flash-1214`). Запускается вместе с сервером; отдельно — `python -m app.agent_run` (или в контейнере `docker exec -d poly-app-1 python -m app.agent_run --also-bot`, если сервер уже работает и не пересобирался).
+Отдельный бот (`AGENT_BOT_KEY`), доступ только `USER_ID`, ордеров не ставит. Отвечает через OpenRouter (`AGENT_BOT_OPENROUTER_KEY`, модель `AGENT_MODEL`, по умолчанию `deepseek/deepseek-v4.1-flash-1214`). **Анализ и чтение — сам; правки и изменяющие команды — только с подтверждения пользователя.**
 
-Команды без модели: `/audit [дней]` — светофор стратегий, `/strategies [рынок]` — журнал `strategy_calls` (подбор 2/3, проверка 1/3, подтверждение `n ≥ 30` и `roi_lo > 0`), `/live [pfair|momoney]` — реальные книги против бумаги на одних окнах, `/fresh` — свежесть данных, `/copy` — аудит копирования. Обычный вопрос — ИИ сам вызывает read-only инструменты (`app/agent_tools.py`): аудит, журнал, реальные книги, вскрытие убытков, свежесть, документы проекта. Правила оценки стратегий зашиты в системный промпт (`app/agent_bot.py`).
+Инструменты (`app/agent_tools.py`): `audit_strategies`, `journal_analysis` (подбор 2/3, проверка 1/3, подтверждение только при `n ≥ 30` и `roi_lo > 0`), `live_problems` (реальные книги против бумаги на одних окнах), `freshness`, `loss_autopsy`, `copy_audit` — читают базы в `mode=ro` без спроса; `read_doc` читает любой текстовый файл проекта (код, docs, правила; `.env` и базы закрыты); `run_command` — консоль в рабочей папке проекта (`cwd` = корень репозитория, доступны `python3`, `git`, `docker`, `grep`; `PYTHONPATH` уже на корень). Простые читающие команды (`ls`, `cat`, `head`, `tail`, `grep`, `find`, `wc`, `git status/log/diff/show`, `docker ps/logs/inspect`) выполняются сразу. Всё остальное (`pytest`, python-скрипты, `git commit/push`, `docker compose`, перенаправления, `sed -i`, `write_file`, `edit_file`) присылает в Telegram команду или diff с кнопками «✅ Да, выполнить» / «❌ Нет, отменить»; без «Да» действие не выполняется (таймаут 5 мин). `.env`, ключи, `data/*.sqlite`, `.git/`, `backups/` менять и читать секреты запрещено; вывод команд маскирует значения ключей.
+
+На сервере агент работает отдельным сервисом на хосте (`scripts/poly-agent.service`, `/opt/poly-agent-venv`), где есть `git`/`docker`/консоль; данные — том Docker `poly_polyhistory-data`. Внутри `app.main` агент запускается только при `AGENT_IN_SERVER=1` (без git/docker). Локально отдельно — `python -m app.agent_run`. После правок кода на сервере агент может предложить коммит/рестарт — тоже через подтверждение.
+
+Команды без модели: `/audit [дней]`, `/strategies [рынок]`, `/live [pfair|momoney]`, `/fresh`, `/copy [дней]`, `/reset`. Правила оценки стратегий зашиты в системный промпт (`app/agent_bot.py`).
 
 ## Структура
 

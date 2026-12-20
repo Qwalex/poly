@@ -798,9 +798,12 @@ async def lifespan(app: FastAPI):
         tasks.append(asyncio.create_task(run_telegram()))
     else:
         log.info("активы без телеграма: %s", ", ".join(HOST.frames))
-    # ИИ-аналитик в Telegram (только чтение). Без AGENT_BOT_KEY сразу выходит.
-    from app.agent_bot import run_agent_bot
-    tasks.append(asyncio.create_task(run_agent_bot()))
+    # ИИ-аналитик в Telegram. По умолчанию работает отдельным процессом на хосте
+    # (systemd poly-agent.service), где доступны git/docker/консоль для правок с подтверждением.
+    # Внутри сервера включается только явно: AGENT_IN_SERVER=1.
+    if os.environ.get("AGENT_IN_SERVER", "").strip() == "1":
+        from app.agent_bot import run_agent_bot
+        tasks.append(asyncio.create_task(run_agent_bot()))
     try:
         yield
     finally:

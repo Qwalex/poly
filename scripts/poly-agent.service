@@ -1,0 +1,28 @@
+# ИИ-аналитик polyhistory на хосте (доступны консоль, git, docker; правки — только с подтверждения в Telegram).
+# Установка на сервере poly:
+#   python3 -m venv /opt/poly-agent-venv && /opt/poly-agent-venv/bin/pip install httpx
+#   cp /opt/poly/scripts/poly-agent.service /etc/systemd/system/poly-agent.service
+#   systemctl daemon-reload && systemctl enable --now poly-agent
+# Данные — том Docker (poly_polyhistory-data), код — /opt/poly (git-репозиторий).
+[Unit]
+Description=polyhistory AI agent (Telegram, approval for edits)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/poly
+Environment=PYTHONPATH=/opt/poly
+Environment=AGENT_WORK_DIR=/opt/poly
+Environment=AGENT_DATA_DIR=/var/lib/docker/volumes/poly_polyhistory-data/_data
+Environment=APP_LANG=ru
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/opt/poly/.env
+ExecStart=/opt/poly-agent-venv/bin/python -m app.agent_bot
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -206,19 +206,65 @@ class TestAgentTools(unittest.TestCase):
         self.assertIn("1h (", ", ".join(data["stale_frames"]))
 
     def test_tools_are_read_only(self) -> None:
-        # В TOOL_SCHEMAS нет инструментов записи/ордеров
+        # В TOOL_SCHEMAS нет инструментов для ордеров; правки и консоль — через подтверждение
         names = {t["function"]["name"] for t in agent_tools.TOOL_SCHEMAS}
         self.assertEqual(names, {
             "audit_strategies", "journal_analysis", "live_problems", "freshness",
-            "loss_autopsy", "copy_audit", "read_doc",
+            "loss_autopsy", "copy_audit", "read_doc", "run_command", "write_file", "edit_file",
         })
-        self.assertIn("не можешь ставить", agent_bot.system_prompt().lower())
-        self.assertIn("только на чтение", agent_bot.system_prompt().lower())
+        self.assertIn("ордера ты не ставишь", agent_bot.system_prompt().lower())
+        self.assertIn("только с разрешения", agent_bot.system_prompt().lower())
 
-    def test_read_doc_blocks_traversal(self) -> None:
+    def test_read_doc_allows_code_blocks_secrets(self) -> None:
         self.assertIn("error", agent_tools.read_doc("../.env"))
-        self.assertIn("error", agent_tools.read_doc("app/main.py"))
+        self.assertIn("error", agent_tools.read_doc(".env"))
+        self.assertIn("error", agent_tools.read_doc("data/polyhistory.sqlite"))
+        self.assertNotIn("error", agent_tools.read_doc("app/agent_bot.py"))
         self.assertNotIn("error", agent_tools.read_doc("rules.md"))
+        self.assertIn("error", agent_tools.read_doc("app/does_not_exist.py"))
+
+    def test_command_classification(self) -> None:
+        auto, _ = agent_tools.classify_command("grep -RIn COUNTRY app/weather_engine.py | head -20")
+        self.assertTrue(auto)
+        auto, _ = agent_tools.classify_command("git log --oneline -3")
+        self.assertTrue(auto)
+        auto, _ = agent_tools.classify_command("docker logs poly-app-1 --tail 20")
+        self.assertTrue(auto)
+        auto, _ = agent_tools.classify_command("cd /opt/poly && git log --oneline -3")
+        self.assertFalse(auto)  # составная команда — с подтверждением
+        for cmd in (
+            "pytest tests -q",
+            "git commit -m x",
+            "git push origin master",
+            "python -m pytest tests -q 2>&1 | tail -5",
+            "sed -i 's/a/b/' app/x.py",
+            "echo x > app/x.py",
+            "docker compose up -d app",
+            "find . -name '*.py' -delete",
+            "cat .env",
+        ):
+            auto, why = agent_tools.classify_command(cmd)
+            self.assertFalse(auto, f"должна требовать подтверждения: {cmd} ({why})")
+
+    def test_approval_gate_for_command_and_edit(self) -> None:
+        # Простая читающая команда — без подтверждения
+        self.assertIsNone(agent_tools.tool_requires_approval("run_command", {"command": "ls app"}))
+        # Непростая — запрос на подтверждение
+        req = agent_tools.tool_requires_approval("run_command", {"command": "pytest tests -q", "purpose": "проверка"})
+        self.assertEqual(req.get("kind"), "command")
+        # .env запрещён
+        bad = agent_tools.tool_requires_approval("run_command", {"command": "cat /opt/poly/.env"})
+        self.assertIn("error", bad)
+        # Без approved=True правка не выполняется
+        res = agent_tools.dispatch_tool("edit_file", {"path": "README.md", "old_string": "a", "new_string": "b"})
+        self.assertIn("error", res)
+        # Вне воркспейса — запрет
+        bad_edit = agent_tools.tool_requires_approval("write_file", {"path": "../../tmp/x.py", "content": "x"})
+        self.assertIn("error", bad_edit)
+        bad_env = agent_tools.tool_requires_approval("write_file", {"path": ".env", "content": "x"})
+        self.assertIn("error", bad_env)
+        bad_db = agent_tools.tool_requires_approval("edit_file", {"path": "data/x.sqlite", "old_string": "a", "new_string": "b"})
+        self.assertIn("error", bad_db)
 
 
 class _FakeResponse:
@@ -261,6 +307,85 @@ class TestAgentLoop(unittest.TestCase):
         self.assertEqual(http.calls[0]["json"]["model"], "deepseek/deepseek-v4.1-flash-1214")
         self.assertTrue(http.calls[0]["json"]["tools"])
 
+    def test_approval_flow_denied_and_allowed(self) -> None:
+        def run(decision: bool, args: dict):
+            replies = [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call1", "type": "function",
+                     "function": {"name": "run_command", "arguments": json.dumps(args)}}
+                ]},
+                {"role": "assistant", "content": "Готово."},
+            ]
+            http = _FakeHttp(replies)
+            asked: list[tuple] = []
+
+            async def approver(request, token):
+                asked.append((request, token))
+                return decision
+
+            with mock.patch.object(agent_tools, "dispatch_tool", return_value={"ok": True}) as disp:
+                asyncio.run(agent_bot.run_agent_turn(http, "k", "m", [], "сделай", approver=approver))
+            return http, asked, disp
+
+        # Отклонено: инструмент не вызван с approved=True, модель видит отказ
+        http, asked, disp = run(False, {"command": "pytest tests -q"})
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(asked[0][0]["kind"], "command")
+        self.assertFalse(disp.called)
+        tool_msg = http.calls[1]["json"]["messages"][-1]["content"]
+        self.assertIn("НЕ выполнено", tool_msg)
+        # Разрешено: вызов с approved=True
+        http, asked, disp = run(True, {"command": "pytest tests -q"})
+        self.assertEqual(len(asked), 1)
+        disp.assert_called_once()
+        self.assertTrue(disp.call_args.kwargs.get("approved"))
+
+    def test_read_only_command_needs_no_approval(self) -> None:
+        replies = [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "run_command", "arguments": '{"command": "ls app"}'}}
+            ]},
+            {"role": "assistant", "content": "Список получен."},
+        ]
+        http = _FakeHttp(replies)
+        called = []
+
+        async def approver(request, token):
+            called.append(request)
+            return False
+
+        with mock.patch.object(agent_tools, "dispatch_tool", return_value={"stdout": "agent_bot.py"}) as disp:
+            text = asyncio.run(agent_bot.run_agent_turn(http, "k", "m", [], "список", approver=approver))
+        self.assertEqual(text, "Список получен.")
+        self.assertEqual(called, [])
+        disp.assert_called_once()
+
+    def test_approval_callback_resolution(self) -> None:
+        bot = agent_bot.AgentBot("token", "key", {123}, "m")
+        with mock.patch.object(bot, "_send", new=mock.AsyncMock()) as send:
+
+            async def scenario():
+                future = asyncio.get_running_loop().create_future()
+                token = "run_command:abc123"
+                bot.pending_approvals[token] = {"chat": 123, "approval": {}, "expires": time.time() + 60, "decision": None}
+                bot._approval_waiters[token] = future
+                await bot.on_callback(123, f"ap:yes:{token}", None)
+                self.assertEqual(bot.pending_approvals[token]["decision"], "yes")
+                self.assertTrue(future.done() and future.result() is True)
+                # повторный callback игнорируется
+                await bot.on_callback(123, f"ap:no:{token}", None)
+                self.assertEqual(bot.pending_approvals[token]["decision"], "yes")
+                # чужой чат игнорируется
+                token2 = "run_command:def456"
+                bot.pending_approvals[token2] = {"chat": 123, "approval": {}, "expires": time.time() + 60, "decision": None}
+                await bot.on_callback(999, f"ap:no:{token2}", None)
+                self.assertIsNone(bot.pending_approvals[token2]["decision"])
+                # нет такого токена — молча
+                await bot.on_callback(123, "ap:yes:nonexistent", None)
+
+            asyncio.run(scenario())
+            self.assertGreaterEqual(send.await_count, 1)
+
     def test_no_final_answer_after_round_limit(self) -> None:
         tool_reply = {"role": "assistant", "content": "", "tool_calls": [
             {"id": "c", "type": "function", "function": {"name": "freshness", "arguments": "{}"}}
@@ -293,7 +418,7 @@ class TestAgentLoop(unittest.TestCase):
         self.assertEqual(agent_bot.command_name("/pause@QPolyAgentBot 3"), "pause")
         self.assertIsNone(agent_bot.command_name("просто вопрос"))
         self.assertIn("/audit", agent_bot.HELP_TEXT)
-        self.assertIn("только чтение", agent_bot.HELP_TEXT)
+        self.assertIn("только с вашего подтверждения", agent_bot.HELP_TEXT)
 
 
 if __name__ == "__main__":
