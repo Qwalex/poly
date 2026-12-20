@@ -108,11 +108,12 @@ docker compose up -d --build
 - `app/agent_run.py` — запуск ИИ-аналитика отдельным процессом (`python -m app.agent_run`)
 - `app/main.py` — API и фоновые задачи, один процесс на все активы
 - `app/weather_live.py` — реальный погодный ансамбль на Счёте 3 (`/weather-live`, `weather_live.sqlite`); сигналы и правила — из `weather.sqlite`
+- `app/pinnacle_live.py` — реальный Pinnacle CLV на Счёте 4 (`/pinnacle-live`, `pinnacle_live.sqlite`); сигналы — из `pinnacle_clv.sqlite`, FAK BUY с комиссией тейкера
 - `app/asset_server.py` — прежний вход, тот же процесс
 - `docker-compose.yml` — запуск сервера и том с базами
 - `static/` — дашборд
 - `data/polyhistory*.sqlite` — базы (в git не попадают)
 
-API: `/api/timeframes`, `/api/watch`, `/api/live`, `/api/forecast`, `/api/windows`, `/api/aggregates`, `/api/windows/{slug}/ticks`, `/api/winner-min`, `/api/patterns`, `/api/calibration`, `/api/accuracy`, `/api/strategies`, `/api/effectiveness` (все режимы сразу: журнал ставок, ROI, выводы), `/api/alerts`, `/api/alerts/active`, `/api/alerts/history`, `/api/autotrade`, `/api/weather-live` (реальный погодный ансамбль на Счёте 3: статус, ордера, тумблер, снятие ордеров). У эндпоинтов с данными режима параметр `tf`. Уведомления: стратегия «модель за 10 с» на каждом режиме; сигнал сразу пишется в `alert_history` (исход и ROI после резолва) и не удаляется; `/api/alerts/history?tf=all&limit=0` — все режимы за всё время; SSE + опрос `/api/alerts/active` каждые 2 с; баннер показывает все активные режимы сразу. Автоставки опрашиваются отдельно и по умолчанию выключены.
+API: `/api/timeframes`, `/api/watch`, `/api/live`, `/api/forecast`, `/api/windows`, `/api/aggregates`, `/api/windows/{slug}/ticks`, `/api/winner-min`, `/api/patterns`, `/api/calibration`, `/api/accuracy`, `/api/strategies`, `/api/effectiveness` (все режимы сразу: журнал ставок, ROI, выводы), `/api/alerts`, `/api/alerts/active`, `/api/alerts/history`, `/api/autotrade`, `/api/weather-live` (реальный погодный ансамбль на Счёте 3: статус, ордера, тумблер, снятие ордеров), `/api/pinnacle-live` (реальный Pinnacle CLV на Счёте 4: статус, позиции, ордера, тумблер). У эндпоинтов с данными режима параметр `tf`. Уведомления: стратегия «модель за 10 с» на каждом режиме; сигнал сразу пишется в `alert_history` (исход и ROI после резолва) и не удаляется; `/api/alerts/history?tf=all&limit=0` — все режимы за всё время; SSE + опрос `/api/alerts/active` каждые 2 с; баннер показывает все активные режимы сразу. Автоставки опрашиваются отдельно и по умолчанию выключены.
 
 Что ещё можно улучшить — в [BACKLOG.md](BACKLOG.md).

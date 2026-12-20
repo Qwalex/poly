@@ -44,6 +44,12 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "start": 40.0,
         "dims": ["city", "close_reason", "side"],
     },
+    "pinnacle-live": {
+        "title": "Pinnacle (реал, Счёт 4)", "db": "pinnacle_live.sqlite", "table": "positions", "unit": "row",
+        "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
+        "opened": "opened_at", "closed": "closed_at", "start": 40.0,
+        "dims": ["sport", "market_type", "close_reason"],
+    },
     "copy": {
         "title": "Paper copy", "db": "copytrade.sqlite", "table": "positions", "unit": "row",
         "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
@@ -147,6 +153,10 @@ def start_cash(key: str, conn: sqlite3.Connection, override: float | None) -> fl
             from app.pinnacle_clv import START_CASH  # type: ignore
 
             return float(START_CASH)
+        if key == "pinnacle-live":
+            from app.pinnacle_live import configured_budget  # type: ignore
+
+            return float(configured_budget())
     except Exception:
         pass
     return float(STRATEGIES[key]["start"]) or 100.0

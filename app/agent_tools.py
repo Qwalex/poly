@@ -172,6 +172,11 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "dims": ["sport", "market_type", "trigger"],
         "cost": "stake", "value": "shares * COALESCE(mark, entry_px)", "start": 50.0,
     },
+    "pinnacle-live": {
+        "title": "Pinnacle CLV (реал, Счёт 4)", "db": "pinnacle_live.sqlite", "table": "positions", "unit": "row",
+        "opened": "opened_at", "closed": "closed_at", "dims": ["sport", "market_type", "close_reason"],
+        "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)", "start": 40.0,
+    },
     "weather": {
         "title": "Weather", "db": "weather.sqlite", "table": "paper_bets", "unit": "row",
         "opened": "opened_at", "closed": "closed_at", "dims": ["city", "trigger", "close_reason", "side"],
@@ -312,7 +317,7 @@ def _open_state(conn: sqlite3.Connection, spec: dict[str, Any]) -> dict[str, Any
 
 
 def _strategy_title(conn: sqlite3.Connection, key: str, spec: dict[str, Any]) -> str:
-    if key.startswith("live") or key in ("pfair-live", "momoney-live"):
+    if key.startswith("live") or key in ("pfair-live", "momoney-live", "pinnacle-live"):
         try:
             cols = _columns(conn, "config")
             if "leader_name" in cols:
@@ -517,6 +522,7 @@ def freshness() -> dict[str, Any]:
         ("live_copy_2 (архив justdance)", "live_copy_2.sqlite"),
         ("live_copy_3 (Счёт 2)", "live_copy_3.sqlite"),
         ("weather-live (реал, Счёт 3)", "weather_live.sqlite"),
+        ("pinnacle-live (реал, Счёт 4)", "pinnacle_live.sqlite"),
         ("copytrade (бумага)", "copytrade.sqlite"),
         ("weather (бумага)", "weather.sqlite"),
         ("barrier (бумага)", "barrier.sqlite"),
@@ -1817,7 +1823,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "strategy": {"type": "string", "description": "Ключ из audit_strategies: live, live-2, live-3, weather-live, copy, momoney, pfair, pfair-live, momoney-live, pinnacle, weather, barrier."},
+                    "strategy": {"type": "string", "description": "Ключ из audit_strategies: live, live-2, live-3, weather-live, pinnacle-live, copy, momoney, pfair, pfair-live, momoney-live, pinnacle, weather, barrier."},
                     "days": {"type": "number", "description": "Необязательно: последние N дней."},
                     "limit": {"type": "integer", "description": "Сколько худших групп показать (по умолчанию 5)."},
                 },

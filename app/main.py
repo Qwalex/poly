@@ -765,6 +765,10 @@ async def lifespan(app: FastAPI):
     # и momoney_live (оба на паузе/отключены). Своя база weather_live.sqlite.
     from app.weather_live import run_loop as weather_live_loop
     tasks.append(asyncio.create_task(weather_live_loop(resolve)))
+    # Счёт 4 (_4): реальный Pinnacle CLV по сигналам бумажного pinnacle_clv.sqlite.
+    # Своя база pinnacle_live.sqlite, тумблер по умолчанию выключен.
+    from app.pinnacle_live import run_loop as pinnacle_live_loop
+    tasks.append(asyncio.create_task(pinnacle_live_loop(resolve)))
 
     for tf in HOST.frames.values():
         market = HOST.market_for(tf)
@@ -852,7 +856,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/weather", "/weather-live", "/barrier") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/barrier") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -1062,6 +1066,38 @@ def pinnacle_page() -> HTMLResponse:
 @app.get("/api/pinnacle")
 async def pinnacle_state() -> dict:
     return await _dashboard_get("pinnacle")
+
+
+@app.get("/pinnacle-live")
+def pinnacle_live_page() -> HTMLResponse:
+    return _html_page("pinnacle_live.html")
+
+
+@app.get("/api/pinnacle-live")
+async def pinnacle_live_state() -> dict:
+    from app.pinnacle_live import PinnacleLiveBook
+    return await asyncio.to_thread(PinnacleLiveBook().summary)
+
+
+@app.post("/api/pinnacle-live/toggle")
+async def pinnacle_live_toggle(request: Request) -> dict:
+    from app.pinnacle_live import PinnacleLiveBook
+    body = await request.json()
+    enabled = bool(body.get("enabled")) if isinstance(body, dict) else False
+    return await asyncio.to_thread(PinnacleLiveBook().set_enabled, enabled)
+
+
+@app.post("/api/pinnacle-live/refresh")
+async def pinnacle_live_refresh() -> dict:
+    from app.pinnacle_live import PinnacleLiveBook, SNAPSHOT_STALE_SEC, load_latest_snapshot_rows
+    book = PinnacleLiveBook()
+    info = await asyncio.to_thread(book.refresh_wallet)
+    await asyncio.to_thread(book.reconcile_orders)
+    ts, rows = await asyncio.to_thread(load_latest_snapshot_rows, book.source_path)
+    book.note_snapshot(ts)
+    if ts is not None and time.time() - ts <= SNAPSHOT_STALE_SEC:
+        await asyncio.to_thread(book.apply_snapshot_cycle, rows, time.time(), ts)
+    return {"wallet": info, "state": await asyncio.to_thread(book.summary)}
 
 
 @app.get("/weather")

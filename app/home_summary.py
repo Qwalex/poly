@@ -544,6 +544,92 @@ def _read_weather_live() -> dict[str, Any]:
         conn.close()
 
 
+def _read_pinnacle_live() -> dict[str, Any]:
+    """Реальный Pinnacle CLV на кошельке Счёта 4 (data/pinnacle_live.sqlite)."""
+    from app.pinnacle_live import configured_budget, db_path
+
+    budget_default = configured_budget()
+    conn = _open_ro(db_path())
+    if conn is None:
+        return _offline_card(
+            "pinnacle-live", "Реальный Pinnacle CLV (Счёт 4)", "/pinnacle-live", "live",
+            "Pre-game CLV · FAK BUY по steam ≥ 2,5¢ и edge ≥ 2¢", budget_default,
+        )
+    try:
+        cfg = conn.execute(
+            "SELECT enabled, budget, started_at, wallet_balance, last_error FROM config WHERE id = 1"
+        ).fetchone()
+        if not cfg:
+            return _offline_card(
+                "pinnacle-live", "Реальный Pinnacle CLV (Счёт 4)", "/pinnacle-live", "live",
+                "Pre-game CLV · FAK BUY по steam ≥ 2,5¢ и edge ≥ 2¢", budget_default,
+            )
+        enabled = bool(int(cfg["enabled"]))
+        budget = float(cfg["budget"] or budget_default)
+        wallet_bal = float(cfg["wallet_balance"]) if cfg["wallet_balance"] is not None else None
+        last_error = str(cfg["last_error"] or "").strip()
+        op = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(stake + COALESCE(fee, 0)), 0) AS cost,
+                      COALESCE(SUM(shares * COALESCE(mark, price)), 0) AS val
+               FROM positions WHERE status = 'open'"""
+        ).fetchone()
+        cl = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN COALESCE(pnl, 0) > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                      MAX(closed_at) AS last_at
+               FROM positions WHERE status = 'closed'"""
+        ).fetchone()
+        ord_cnt = int(
+            conn.execute("SELECT COUNT(*) FROM orders WHERE decision = 'sending'").fetchone()[0] or 0
+        ) if _table_exists(conn, "orders") else 0
+        last_ev = conn.execute("SELECT MAX(created_at) AS ts FROM events_log").fetchone() if _table_exists(conn, "events_log") else None
+        open_cnt = int(op["cnt"] or 0)
+        open_cost = float(op["cost"] or 0.0)
+        open_val = float(op["val"] or 0.0)
+        closed_cnt = int(cl["cnt"] or 0)
+        wins = int(cl["wins"] or 0)
+        closed_pnl = float(cl["pnl"] or 0.0)
+        cash = max(0.0, budget + closed_pnl - open_cost)
+        equity = max(0.0, cash + open_val)
+        pnl = equity - budget
+        spark = _append_current(_sparkline(conn, "equity"), budget, equity)
+        note = "Счёт 4 · Pinnacle CLV (реал)" + ("" if enabled else ", на паузе")
+        if wallet_bal is not None:
+            note += f" · кошелёк ${wallet_bal:.2f}"
+        if last_error:
+            note += " · есть ошибка"
+        return {
+            "key": "pinnacle-live",
+            "title": "Реальный Pinnacle CLV (Счёт 4)",
+            "href": "/pinnacle-live",
+            "mode": "live",
+            "status": "active" if enabled else "paused",
+            "available": True,
+            "subtitle": "Pre-game CLV · FAK BUY",
+            "note": note,
+            "start": round(budget, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "locked": round(open_val, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, budget),
+            "openPositions": open_cnt,
+            "openOrders": ord_cnt,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "ставок",
+            "walletBalance": round(wallet_bal, 2) if wallet_bal is not None else None,
+            "sparkline": spark,
+            "startedAt": cfg["started_at"],
+            "updatedAt": (last_ev["ts"] if last_ev else None) or cl["last_at"] or cfg["started_at"],
+        }
+    finally:
+        conn.close()
+
+
 def _read_copytrade() -> dict[str, Any]:
     from app.copytrade import START_CASH, db_path, leader_default_budget
 
@@ -1013,6 +1099,7 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
         ("live", lambda: _read_live_copy("1")),
         ("live-3", lambda: _read_live_copy("3")),
         ("weather-live", _read_weather_live),
+        ("pinnacle-live", _read_pinnacle_live),
         ("momoney-live", _read_momoney_live),
         # live-2 (justdance) отключён с 20.12.2026: кошелёк _3 ведёт weather-live.
         # Архив остаётся в live_copy_2.sqlite и в /api/live-copy?account=2 не торгует.
@@ -1084,6 +1171,10 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
                 cards.append(_offline_card(
                     "weather-live", "Реальный погодный ансамбль (Счёт 3)", "/weather-live", "live", "Ошибка чтения", 0.0, str(exc)[:80],
                 ))
+            elif key == "pinnacle-live":
+                cards.append(_offline_card(
+                    "pinnacle-live", "Реальный Pinnacle CLV (Счёт 4)", "/pinnacle-live", "live", "Ошибка чтения", 0.0, str(exc)[:80],
+                ))
             elif key == "momoney-live":
                 cards.append(_offline_card(
                     "momoney-live", "Реальный momoney (Счёт 3)", "/momoney-live", "live", "Ошибка чтения", 0.0, str(exc)[:80],
@@ -1128,6 +1219,8 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
             slot_key = "2"
         elif key in ("weather-live", "momoney-live"):
             slot_key = "3"
+        elif key == "pinnacle-live":
+            slot_key = "4"
         else:
             slot_key = str(key or "")
         if slot_key not in wallet_by_slot or c.get("status") == "active":
