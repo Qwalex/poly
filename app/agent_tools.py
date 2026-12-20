@@ -128,13 +128,18 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
     },
     "live-2": {
-        "title": "Live copy (Счёт 3)", "db": "live_copy_2.sqlite", "table": "positions", "unit": "row",
+        "title": "Live copy justdance (архив)", "db": "live_copy_2.sqlite", "table": "positions", "unit": "row",
         "opened": "opened_at", "closed": "closed_at", "dims": ["close_reason", "outcome"],
         "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
     },
     "live-3": {
         "title": "Live copy (Счёт 2)", "db": "live_copy_3.sqlite", "table": "positions", "unit": "row",
         "opened": "opened_at", "closed": "closed_at", "dims": ["close_reason", "outcome"],
+        "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
+    },
+    "weather-live": {
+        "title": "Weather (реал, Счёт 3)", "db": "weather_live.sqlite", "table": "positions", "unit": "row",
+        "opened": "opened_at", "closed": "closed_at", "dims": ["city", "close_reason", "side"],
         "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
     },
     "copy": {
@@ -509,8 +514,9 @@ def freshness() -> dict[str, Any]:
         ("pfair-live (реал)", "pfair_live.sqlite"),
         ("momoney-live (реал)", "momoney_live.sqlite"),
         ("live_copy (Счёт 1)", "live_copy.sqlite"),
-        ("live_copy_2 (Счёт 3)", "live_copy_2.sqlite"),
+        ("live_copy_2 (архив justdance)", "live_copy_2.sqlite"),
         ("live_copy_3 (Счёт 2)", "live_copy_3.sqlite"),
+        ("weather-live (реал, Счёт 3)", "weather_live.sqlite"),
         ("copytrade (бумага)", "copytrade.sqlite"),
         ("weather (бумага)", "weather.sqlite"),
         ("barrier (бумага)", "barrier.sqlite"),
@@ -1192,7 +1198,7 @@ def copy_audit(days: float | None = None) -> dict[str, Any]:
     cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat() if cutoff else "1970-01-01T00:00:00+00:00"
     base = data_dir()
     live_accounts = []
-    for db, account in (("live_copy.sqlite", "Счёт 1"), ("live_copy_2.sqlite", "Счёт 3"), ("live_copy_3.sqlite", "Счёт 2")):
+    for db, account in (("live_copy.sqlite", "Счёт 1"), ("live_copy_2.sqlite", "Счёт 3 (архив justdance)"), ("live_copy_3.sqlite", "Счёт 2")):
         conn = _open_ro(base / db)
         if conn is None:
             live_accounts.append({"db": db, "error": "нет базы"})
@@ -1811,7 +1817,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "strategy": {"type": "string", "description": "Ключ из audit_strategies: live, live-2, live-3, copy, momoney, pfair, pfair-live, momoney-live, pinnacle, weather, barrier."},
+                    "strategy": {"type": "string", "description": "Ключ из audit_strategies: live, live-2, live-3, weather-live, copy, momoney, pfair, pfair-live, momoney-live, pinnacle, weather, barrier."},
                     "days": {"type": "number", "description": "Необязательно: последние N дней."},
                     "limit": {"type": "integer", "description": "Сколько худших групп показать (по умолчанию 5)."},
                 },

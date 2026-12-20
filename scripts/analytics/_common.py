@@ -33,10 +33,16 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "dims": ["close_reason", "outcome"],
     },
     "live2": {
-        "title": "Live copy #2", "db": "live_copy_2.sqlite", "table": "positions", "unit": "row",
+        "title": "Live copy justdance (архив)", "db": "live_copy_2.sqlite", "table": "positions", "unit": "row",
         "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
         "opened": "opened_at", "closed": "closed_at", "start": 0.0,
         "dims": ["close_reason", "outcome"],
+    },
+    "weather-live": {
+        "title": "Weather (реал, Счёт 3)", "db": "weather_live.sqlite", "table": "positions", "unit": "row",
+        "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
+        "opened": "opened_at", "closed": "closed_at", "start": 40.0,
+        "dims": ["city", "close_reason", "side"],
     },
     "copy": {
         "title": "Paper copy", "db": "copytrade.sqlite", "table": "positions", "unit": "row",

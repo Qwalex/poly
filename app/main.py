@@ -761,6 +761,10 @@ async def lifespan(app: FastAPI):
     # PFairLiveBook оставлен для истории/дашборда и не торгует на _2.
     from app.momoney_live import run_loop as momoney_live_loop
     tasks.append(asyncio.create_task(momoney_live_loop(resolve)))
+    # Счёт 3 (_3): с 20.12.2026 реальный погодный ансамбль вместо live copy justdance
+    # и momoney_live (оба на паузе/отключены). Своя база weather_live.sqlite.
+    from app.weather_live import run_loop as weather_live_loop
+    tasks.append(asyncio.create_task(weather_live_loop(resolve)))
 
     for tf in HOST.frames.values():
         market = HOST.market_for(tf)
@@ -848,7 +852,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/weather", "/barrier") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/weather", "/weather-live", "/barrier") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -935,8 +939,9 @@ def live_copy_page() -> HTMLResponse:
 
 
 def _live_account_id(raw: str | None) -> str:
+    from app.live_copy import live_accounts
     key = str(raw or "1").strip() or "1"
-    return key if key in ("1", "2", "3") else "1"
+    return key if key in live_accounts() else "1"
 
 
 @app.get("/api/live-copy")
@@ -1067,6 +1072,42 @@ def weather_page() -> HTMLResponse:
 @app.get("/api/weather")
 async def weather_state() -> dict:
     return await _dashboard_get("weather")
+
+
+@app.get("/weather-live")
+def weather_live_page() -> HTMLResponse:
+    return _html_page("weather_live.html")
+
+
+@app.get("/api/weather-live")
+async def weather_live_state() -> dict:
+    from app.weather_live import WeatherLiveBook
+    return await asyncio.to_thread(WeatherLiveBook().summary)
+
+
+@app.post("/api/weather-live/toggle")
+async def weather_live_toggle(request: Request) -> dict:
+    from app.weather_live import WeatherLiveBook
+    body = await request.json()
+    enabled = bool(body.get("enabled")) if isinstance(body, dict) else False
+    return await asyncio.to_thread(WeatherLiveBook().set_enabled, enabled)
+
+
+@app.post("/api/weather-live/cancel-all")
+async def weather_live_cancel_all() -> dict:
+    from app.weather_live import WeatherLiveBook
+    book = WeatherLiveBook()
+    cancelled = await asyncio.to_thread(book.cancel_all_open_orders, "ручная отмена из дашборда")
+    return {"cancelled": cancelled, "state": await asyncio.to_thread(book.summary)}
+
+
+@app.post("/api/weather-live/refresh")
+async def weather_live_refresh() -> dict:
+    from app.weather_live import WeatherLiveBook
+    book = WeatherLiveBook()
+    info = await asyncio.to_thread(book.refresh_wallet)
+    await asyncio.to_thread(book.sync_orders_and_fills)
+    return {"wallet": info, "state": await asyncio.to_thread(book.summary)}
 
 
 @app.get("/barrier")
