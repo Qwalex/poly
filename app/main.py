@@ -1103,10 +1103,14 @@ async def weather_live_cancel_all() -> dict:
 
 @app.post("/api/weather-live/refresh")
 async def weather_live_refresh() -> dict:
-    from app.weather_live import WeatherLiveBook
+    from app.weather_live import WeatherLiveBook, load_latest_snapshot_rows
     book = WeatherLiveBook()
     info = await asyncio.to_thread(book.refresh_wallet)
     await asyncio.to_thread(book.sync_orders_and_fills)
+    ts, rows = await asyncio.to_thread(load_latest_snapshot_rows, book.source_path)
+    book.note_snapshot(ts)
+    if ts is not None and time.time() - ts <= 900.0:
+        await asyncio.to_thread(book.apply_snapshot_cycle, rows, time.time())
     return {"wallet": info, "state": await asyncio.to_thread(book.summary)}
 
 

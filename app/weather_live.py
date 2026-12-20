@@ -150,6 +150,11 @@ def _row_hours_left(row: dict, now: float) -> float:
     return (target_end - local_now).total_seconds() / 3600.0
 
 
+def row_hours_left(row: dict, now: float) -> float:
+    """Публичный доступ к расчёту часов до конца локального дня."""
+    return _row_hours_left(row, now)
+
+
 def load_latest_snapshot_rows(source_path: Path | None = None) -> tuple[float | None, list[dict]]:
     """Последний снимок бумажного погодного движка: строки по вёдрам с ценами и P_ens."""
     path = Path(source_path) if source_path is not None else source_db_path()
@@ -467,6 +472,12 @@ class WeatherLiveBook:
             cancelled = self.cancel_all_open_orders("пауза реальной торговли")
         with self._lock, self._connect() as conn:
             conn.execute("update config set enabled = ? where id = 1", (1 if enabled else 0,))
+            if enabled and conn.execute("select 1 from equity limit 1 offset 1").fetchone() is None:
+                # «Сброс статистики»: первая запись новой сессии начинается с текущего момента,
+                # стартовая кривая остаётся одна точка равенства бюджета.
+                now_iso = _now_iso()
+                conn.execute("update config set started_at = ? where id = 1", (now_iso,))
+                conn.execute("update equity set observed_at = ? where id = (select min(id) from equity)", (now_iso,))
             self._log_event_conn(conn, "toggle", "включена" if enabled else "поставлена на паузу")
         _ping(f"[Реал погода] {'включена' if enabled else 'на паузе'}")
         out = self.summary()
@@ -1363,6 +1374,18 @@ class WeatherLiveBook:
                 dict(r) for r in conn.execute("select * from events_log order by id desc limit 50").fetchall()
             ]
             eq_rows = conn.execute("select observed_at, equity from equity order by id asc").fetchall()
+        source_ts = self._latest_snapshot_ts
+        if source_ts is None and self.source_path.exists():
+            try:
+                sconn = sqlite3.connect(
+                    f"file:{self.source_path.resolve().as_posix()}?mode=ro", uri=True, timeout=5
+                )
+                row = sconn.execute("select max(ts) from snapshots").fetchone()
+                sconn.close()
+                if row and row[0] is not None:
+                    source_ts = float(row[0])
+            except Exception:
+                source_ts = None
 
         open_rows = []
         open_pnl = 0.0
@@ -1462,6 +1485,7 @@ async def run_loop(resolve) -> None:
     equity_at = 0.0
     snap_at = 0.0
     last_snap_ts: float | None = None
+    last_applied_enabled = False
     last_stale_log = 0.0
 
     while True:
@@ -1509,8 +1533,13 @@ async def run_loop(resolve) -> None:
             try:
                 ts, rows = await asyncio.to_thread(load_latest_snapshot_rows, book.source_path)
                 book.note_snapshot(ts)
-                if ts is not None and ts != last_snap_ts:
+                enabled_now = await asyncio.to_thread(book.is_enabled)
+                due = ts is not None and (
+                    ts != last_snap_ts or (enabled_now and not last_applied_enabled)
+                )
+                if due:
                     last_snap_ts = ts
+                    last_applied_enabled = enabled_now
                     age = max(0.0, now - ts)
                     if age > SNAPSHOT_STALE_SEC:
                         if now - last_stale_log >= 300.0:

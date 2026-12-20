@@ -282,6 +282,39 @@ class TestWeatherLiveBook(unittest.TestCase):
         book2.apply_snapshot_cycle(self.rows, self.now + 10)
         self.assertEqual(len(book2.summary()["openOrders"]), 1)
 
+    def test_hours_left_uses_local_day(self) -> None:
+        from app.weather_live import row_hours_left
+        # 10:00 UTC 11 декабря в Лондоне (=10:00) -> до 23:59 осталось ~13.98 ч
+        hl = row_hours_left({"city_key": "london", "target_date": "2026-12-11"}, self.now)
+        self.assertGreater(hl, 13.5)
+        self.assertLess(hl, 14.5)
+
+    def test_repeat_cycle_keeps_single_order(self) -> None:
+        self.book.set_enabled(True)
+        first = self.book.apply_snapshot_cycle(self.rows, self.now)
+        self.assertEqual(first["placed"], 1)
+        second = self.book.apply_snapshot_cycle(self.rows, self.now + 300)
+        self.assertEqual(second["placed"], 0)
+        self.assertEqual(len(self.ex.open_orders), 1)
+        self.assertEqual(len(self.book.summary()["openOrders"]), 1)
+
+    def test_first_enable_starts_stats_from_now(self) -> None:
+        # Старт до включения — время создания базы; включение переносит старт на «сейчас»,
+        # а после первых записей кривой повторное включение старт не двигает.
+        old_start = self.book.summary()["startedAt"]
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update config set started_at = '2020-01-01T00:00:00+00:00' where id = 1")
+            conn.execute("update equity set observed_at = '2020-01-01T00:00:00+00:00'")
+        out = self.book.set_enabled(True)
+        self.assertNotEqual(out["startedAt"], "2020-01-01T00:00:00+00:00")
+        self.assertEqual(out["closedCount"], 0)
+        self.assertEqual(out["totalPnl"], 0.0)
+        self.book.record_equity()
+        before = self.book.summary()["startedAt"]
+        self.book.set_enabled(False)
+        after = self.book.set_enabled(True)["startedAt"]
+        self.assertEqual(after, before)
+
     def test_pause_cancels_all(self) -> None:
         self.book.set_enabled(True)
         self.book.apply_snapshot_cycle(self.rows, self.now)
