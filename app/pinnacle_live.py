@@ -1195,8 +1195,8 @@ class PinnacleLiveBook:
         curve.append({"observed_at": _now_iso(), "equity": round(equity, 2)})
 
         source_age = None
-        if self._latest_snapshot_ts is not None:
-            source_age = round(max(0.0, time.time() - self._latest_snapshot_ts), 1)
+        if source_ts is not None:
+            source_age = round(max(0.0, time.time() - float(source_ts)), 1)
 
         return {
             "strategy": "pinnacle_live",
