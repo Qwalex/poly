@@ -798,6 +798,9 @@ async def lifespan(app: FastAPI):
         tasks.append(asyncio.create_task(run_telegram()))
     else:
         log.info("активы без телеграма: %s", ", ".join(HOST.frames))
+    # ИИ-аналитик в Telegram (только чтение). Без AGENT_BOT_KEY сразу выходит.
+    from app.agent_bot import run_agent_bot
+    tasks.append(asyncio.create_task(run_agent_bot()))
     try:
         yield
     finally:
