@@ -222,6 +222,14 @@ class TestAgentTools(unittest.TestCase):
         self.assertNotIn("error", agent_tools.read_doc("app/agent_bot.py"))
         self.assertNotIn("error", agent_tools.read_doc("rules.md"))
         self.assertIn("error", agent_tools.read_doc("app/does_not_exist.py"))
+        # чтение кусками
+        whole = agent_tools.read_doc("rules.md")
+        first = agent_tools.read_doc("rules.md", limit=1500)
+        self.assertTrue(first["truncated"])
+        self.assertEqual(len(first["text"]), 1500)
+        second = agent_tools.read_doc("rules.md", start=1500, limit=1500)
+        self.assertEqual(first["text"] + second["text"], whole["text"][:3000])
+        self.assertIn("start=3000", second["hint"])
 
     def test_command_classification(self) -> None:
         auto, _ = agent_tools.classify_command("grep -RIn COUNTRY app/weather_engine.py | head -20")

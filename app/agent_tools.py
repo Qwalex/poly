@@ -1358,8 +1358,12 @@ def _is_blocked_file(path: Path, base: Path) -> str | None:
     return None
 
 
-def read_doc(name: str) -> dict[str, Any]:
-    """Прочитать любой текстовый файл проекта (код, docs, правила). .env и бинарные файлы закрыты."""
+def read_doc(name: str, start: int | None = None, limit: int | None = None) -> dict[str, Any]:
+    """Прочитать любой текстовый файл проекта (код, docs, правила) или его часть.
+
+    start — с какого символа (0), limit — сколько символов (по умолчанию 20000, максимум 60000).
+    .env, data/, .git/ и бинарные файлы закрыты.
+    """
     raw = str(name or "").strip().replace("\\", "/").lstrip("/")
     base = work_dir()
     if not raw:
@@ -1386,12 +1390,24 @@ def read_doc(name: str) -> dict[str, Any]:
     if b"\x00" in data[:4096]:
         return {"error": "похоже на бинарный файл", "path": raw}
     text = data.decode("utf-8", errors="replace")
-    limit = 20000
+    try:
+        offset = max(0, int(start or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        cap = max(1000, min(60000, int(limit or 20000)))
+    except (TypeError, ValueError):
+        cap = 20000
+    end = min(len(text), offset + cap)
     return {
         "name": raw,
         "characters": len(text),
-        "truncated": len(text) > limit,
-        "text": text[:limit],
+        "lines": text.count("\n") + 1,
+        "start": offset,
+        "end": end,
+        "truncated": end < len(text),
+        "text": text[offset:end],
+        "hint": ("продолжение — read_doc с start=%d" % end) if end < len(text) else "файл прочитан целиком",
     }
 
 
@@ -1820,10 +1836,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_doc",
-            "description": "Прочитать любой текстовый файл проекта: код (app/*.py), docs/*, rules.md, README.md, конфиги, но НЕ .env и не базы. Если файла нет — вернёт ошибку; не выдумывай значение, проверь путь.",
+            "description": "Прочитать любой текстовый файл проекта (код app/*.py, docs/*, rules.md, README.md, конфиги, но НЕ .env и не базы). Большой файл читается кусками: start — номер символа, limit — размер куска (по умолчанию 20000, максимум 60000); в ответе есть hint для продолжения. Можно читать только нужные фрагменты после grep.",
             "parameters": {
                 "type": "object",
-                "properties": {"name": {"type": "string", "description": "Путь файла относительно корня проекта, например app/weather_engine.py или rules.md."}},
+                "properties": {
+                    "name": {"type": "string", "description": "Путь файла относительно корня проекта, например app/weather_engine.py или rules.md."},
+                    "start": {"type": "integer", "description": "Необязательно: с какого символа начать чтение (по умолчанию 0)."},
+                    "limit": {"type": "integer", "description": "Необязательно: сколько символов прочитать (1000..60000, по умолчанию 20000)."},
+                },
                 "required": ["name"],
             },
         },
@@ -1905,7 +1925,11 @@ def dispatch_tool(name: str, args: dict[str, Any] | None = None, *, approved: bo
             days = args.get("days")
             return copy_audit(days=float(days) if days is not None else None)
         if name == "read_doc":
-            return read_doc(str(args.get("name") or ""))
+            return read_doc(
+                str(args.get("name") or ""),
+                start=args.get("start") if args.get("start") is not None else None,
+                limit=args.get("limit") if args.get("limit") is not None else None,
+            )
         if name == "run_command":
             if not approved:
                 auto, _why = classify_command(str(args.get("command") or ""))
