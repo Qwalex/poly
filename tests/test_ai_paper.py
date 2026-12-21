@@ -79,7 +79,11 @@ class FakeHttp:
             reply = self.llm_replies.pop(0) if self.llm_replies else "{}"
             if isinstance(reply, Exception):
                 raise reply
-            return FakeResp(200, {"choices": [{"message": {"content": reply}}]})
+            finish = "stop"
+            if isinstance(reply, dict):
+                finish = reply.get("finish_reason", "stop")
+                reply = reply.get("content", "")
+            return FakeResp(200, {"choices": [{"message": {"content": reply}, "finish_reason": finish}]})
         return FakeResp(404, None, "")
 
 
@@ -220,6 +224,28 @@ class TestRunOnce(unittest.TestCase):
         res2 = ap.run_once(self.conn, http2, now=self.now, api_key="k", model="m")
         self.assertEqual(res2["eligible"], 0)
         self.assertEqual(res2["assessed"], 0)
+
+    def test_llm_empty_length_response_retries_with_more_tokens(self):
+        # Первый ответ обрезан по max_tokens (finish_reason=length, reasoning съел бюджет) -> повтор с большим лимитом.
+        ev = self._events()
+        http = FakeHttp(
+            events=ev,
+            quotes={"yt-0x1": {"BUY": 0.59, "SELL": 0.61}, "nt-0x1": {"BUY": 0.39, "SELL": 0.41}},
+            llm_replies=[
+                {"content": "", "finish_reason": "length"},
+                json.dumps({"p_yes": 0.80, "confidence": "medium", "rationale": "ok", "used_news": []}),
+            ],
+        )
+        msgs = [{"role": "user", "content": "q"}]
+        out = ap.llm_assess(http, "k", "m", msgs, base="https://openrouter.ai/api/v1")
+        self.assertEqual(out["p_yes"], 0.8)
+        self.assertEqual([c["max_tokens"] for c in http.llm_calls], [ap.LLM_MAX_TOKENS, ap.LLM_MAX_TOKENS_RETRY])
+
+    def test_llm_empty_without_length_fails_once(self):
+        http = FakeHttp(llm_replies=[{"content": "", "finish_reason": "stop"}])
+        with self.assertRaises(ap.LLMError):
+            ap.llm_assess(http, "k", "m", [{"role": "user", "content": "q"}])
+        self.assertEqual(len(http.llm_calls), 1)
 
     def test_decision_goes_to_large_edge_side(self):
         http = FakeHttp(

@@ -90,7 +90,12 @@ PROMPT_VERSION = "ai-paper-v1"
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 MIN_CONFIRM = 30
 HTTP_TIMEOUT = 20.0
-LLM_TIMEOUT = 90.0
+LLM_TIMEOUT = 120.0
+# Модель reasoning-типа: "max_tokens" включает скрытые reasoning_tokens. При 700 ответ часто
+# обрывается с finish_reason="length" и пустым content ("в ответе нет JSON").
+LLM_MAX_TOKENS = 4000
+LLM_MAX_TOKENS_RETRY = 6000
+MAX_LLM_ERRORS_PER_CYCLE = 4
 
 SCAN_TAGS = (
     "politics", "geopolitics", "world", "trump", "congress",
@@ -640,25 +645,41 @@ def llm_assess(http: Any, api_key: str, model: str, messages: list[dict[str, str
         "HTTP-Referer": "https://github.com/Qwalex/poly",
         "X-Title": "polyhistory ai-paper",
     }
-    payload = {"model": model, "messages": messages, "temperature": 0.0, "max_tokens": 700}
-    try:
-        endpoint = (base.rstrip("/") if base else api_base()) + "/chat/completions"
-        r = http.post(endpoint, headers=headers, json=payload, timeout=LLM_TIMEOUT)
-    except Exception as exc:
-        raise LLMError(f"ИИ недоступен: {type(exc).__name__}: {str(exc)[:150]}") from exc
-    if getattr(r, "status_code", 0) >= 400:
+    endpoint = (base.rstrip("/") if base else api_base()) + "/chat/completions"
+    last_err: LLMError | None = None
+    for attempt, max_tokens in enumerate((LLM_MAX_TOKENS, LLM_MAX_TOKENS_RETRY)):
+        payload = {"model": model, "messages": messages, "temperature": 0.0, "max_tokens": max_tokens}
         try:
-            err = r.json().get("error")
-            msg = err.get("message") if isinstance(err, dict) else (err or r.text)
-        except Exception:
-            msg = getattr(r, "text", "")[:200]
-        raise LLMError(f"ИИ {getattr(r, 'status_code', '?')}: {str(msg)[:200]}")
-    try:
-        data = r.json()
-        content = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-    except Exception as exc:
-        raise LLMError(f"ответ ИИ не разобран: {exc}") from exc
-    return parse_llm_json(content)
+            r = http.post(endpoint, headers=headers, json=payload, timeout=LLM_TIMEOUT)
+        except Exception as exc:
+            raise LLMError(f"ИИ недоступен: {type(exc).__name__}: {str(exc)[:150]}") from exc
+        if getattr(r, "status_code", 0) >= 400:
+            try:
+                err = r.json().get("error")
+                msg = err.get("message") if isinstance(err, dict) else (err or r.text)
+            except Exception:
+                msg = getattr(r, "text", "")[:200]
+            raise LLMError(f"ИИ {getattr(r, 'status_code', '?')}: {str(msg)[:200]}")
+        try:
+            data = r.json()
+            choice = (data.get("choices") or [{}])[0]
+            content = (choice.get("message") or {}).get("content") or ""
+            finish = str(choice.get("finish_reason") or "")
+        except Exception as exc:
+            raise LLMError(f"ответ ИИ не разобран: {exc}") from exc
+        if not content.strip():
+            last_err = LLMError(f"пустой ответ ИИ (finish_reason={finish or '?'}, max_tokens={max_tokens})")
+            if finish == "length" and attempt == 0:
+                continue
+            raise last_err
+        try:
+            return parse_llm_json(content)
+        except LLMError as exc:
+            last_err = exc
+            if finish == "length" and attempt == 0:
+                continue
+            raise
+    raise last_err or LLMError("ИИ не вернул ответ")
 
 
 # ---------------------------------------------------------------------------
@@ -943,8 +964,8 @@ def run_once(
                 set_meta(conn, "last_llm_error", str(exc)[:500], now_iso)
                 set_meta(conn, "last_cycle_at", now_iso, now_iso)
             log.warning("ai_paper ИИ: %s", exc)
-            # Без оценки ИИ ставка не выдумывается — только пропуск.
-            if stats["llm_errors"] >= 2:
+            # Без оценки ИИ ставка не выдумывается — только пропуск; после серии ошибок цикл останавливается.
+            if stats["llm_errors"] >= MAX_LLM_ERRORS_PER_CYCLE:
                 break
             continue
 
