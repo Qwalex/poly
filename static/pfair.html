@@ -56,7 +56,7 @@
     <a class="overview-link" href="/weather">погода</a>
     <a class="overview-link" href="/barrier">барьеры</a>
   </div>
-  <div class="muted small">Изолированный A/B-тест идей из <code>p_fair_ideas.md</code> (своя БД <code>pfair.sqlite</code>, банк <strong>35 $</strong>, рынки <strong>BTC/ETH/SOL/XRP 1h</strong>; базовый <code>/momoney</code> не затронут): страйк только официальный Gamma <code>price_to_beat</code> (<code>spot_at_start</code> отключён), кросс-импульс BTC → альты, анти-корреляция <code>≤ 2</code> нехеджированных ног, симуляция on-chain <code>MERGE</code> (газ 0,002 $) и толстые хвосты <code>Student-t (df=5, T+30с)</code>. Живые ордера не отправляются.</div>
+  <div class="muted small">Изолированный A/B-тест идей из <code>p_fair_ideas.md</code> (своя БД <code>pfair.sqlite</code>, банк <strong>35 $</strong>, рынки <strong>BTC/ETH/SOL/XRP 1h</strong>; базовый <code>/momoney</code> не затронут): страйк только официальный Gamma <code>price_to_beat</code> (<code>spot_at_start</code> отключён), кросс-импульс BTC → альты, анти-корреляция <code>≤ 2</code> нехеджированных ног, <code>MERGE</code> без возврата кэша до резолва (как в реале) и толстые хвосты <code>Student-t (df=5, T+30с)</code>. Живые ордера не отправляются.</div>
 </header>
 <main>
   <div class="feed-bar" id="feeds"></div>

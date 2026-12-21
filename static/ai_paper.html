@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ИИ на политике — бумажная стратегия (100 $)</title>
+  <link rel="stylesheet" href="/static/style.css?v=19">
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/perf.js?v=1"></script>
+  <style>
+    .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 16px 0; }
+    .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .copy-stats strong { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+    .feed-bar { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; align-items: center; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); font-size: 13px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--down); }
+    .dot.ok { background: var(--up); }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .up { color: var(--up); }
+    .down { color: var(--down); }
+    main { padding: 8px 24px 40px; }
+    .tv-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .tv-group { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .tv-btn { background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+    .tv-btn.active { background: #263042; color: #e6e8ec; border-color: var(--accent); }
+    .tv-wrap { position: relative; width: 100%; height: 280px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #131722; }
+    .tv-hud { position: absolute; top: 10px; left: 12px; z-index: 5; pointer-events: none; display: flex; gap: 10px; align-items: baseline; background: rgba(19,23,34,0.78); padding: 4px 10px; border-radius: 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
+    .tv-hud strong { font-size: 18px; }
+    .warn { color: #f59e0b; }
+  </style>
+</head>
+<body>
+<header>
+  <div class="header-main">
+    <h1>ИИ на политике (100 $)</h1>
+    <a class="overview-link" href="/">главная</a>
+    <a class="overview-link" href="/markets">к рынкам</a>
+    <a class="overview-link" href="/overview">сводка</a>
+    <a class="overview-link" href="/weather">погода</a>
+    <a class="overview-link" href="/barrier">барьеры</a>
+    <a class="overview-link" href="/pinnacle">pinnacle</a>
+  </div>
+  <div class="muted small">Изолированный бумажный счёт 100 $ (ai_paper.sqlite). Живые ордера выключены. Пилот: политические рынки с дешёвой комиссией 0,00–0,01, бинарные без negRisk, горизонт 12 ч … 14 сут, ликвидность ≥ 2 000 $, спред ≤ 6 ¢. Слепая оценка ИИ (правила рынка + свежие новости с датами, цена рынка в промпт не передаётся); вход тейкером по ask, если чистый перевес против ask после комиссии ≥ 5 ¢. Подтверждение — только 2/3 подбор → 1/3 проверка по событиям, n ≥ 30 и roi_lo &gt; 0. До этого статус — ЭКСПЕРИМЕНТАЛЬНАЯ.</div>
+</header>
+<main>
+  <div class="feed-bar" id="status-bar"></div>
+
+  <article class="card">
+    <div class="card-head"><h2>Бумажный баланс (старт 100 $)</h2><span class="muted small" id="equity-now"></span></div>
+    <div class="tv-toolbar">
+      <div class="tv-group" id="tv-ranges">
+        <button class="tv-btn" data-range="6h">6ч</button>
+        <button class="tv-btn" data-range="24h">24ч</button>
+        <button class="tv-btn" data-range="7d">7д</button>
+        <button class="tv-btn active" data-range="all">Всё</button>
+      </div>
+      <div class="tv-group"><button class="tv-btn" id="tv-fit">Сброс зума</button></div>
+    </div>
+    <div class="tv-wrap"><div class="tv-hud" id="tv-hud"></div><div id="equity-chart" style="width:100%;height:100%"></div></div>
+  </article>
+
+  <section class="copy-stats" id="paper-stats"></section>
+  <section class="copy-stats" id="perf-stats"></section>
+
+  <article class="card">
+    <div class="card-head"><h2>Открытые бумажные позиции</h2><span class="muted small" id="open-meta"></span></div>
+    <div id="open-bets"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Закрытые бумажные ставки</h2><span class="muted small" id="closed-meta"></span></div>
+    <div id="closed-bets"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Оценка: калибровка ИИ против рынка и 2/3 → 1/3 (единица = событие)</h2><span class="muted small" id="bt-label"></span></div>
+    <div id="calibration"></div>
+    <div id="backtest"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Последние слепые оценки ИИ и решения</h2><span class="muted small" id="assess-meta"></span></div>
+    <div id="assessments"></div>
+  </article>
+</main>
+<script>
+const tone = (v) => v > 0 ? "up" : v < 0 ? "down" : "";
+const money = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " $";
+const signed = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $</span>`;
+};
+const pct = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v) * 100;
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toFixed(1)}%</span>`;
+};
+const px = (v) => v == null ? "—" : Number(v).toFixed(3);
+const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+const dts = (ts) => ts ? new Date(ts * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
+
+function moscowDate(time) {
+  const sec = typeof time === "number" ? time : Math.floor(Date.UTC(time.year, (time.month || 1) - 1, time.day || 1) / 1000);
+  return new Date(sec * 1000);
+}
+function moscowFmt(time, opts) {
+  return new Intl.DateTimeFormat("ru-RU", Object.assign({ timeZone: "Europe/Moscow" }, opts)).format(moscowDate(time));
+}
+function moscowTick(time, tickMarkType) {
+  if (tickMarkType <= 0) return moscowFmt(time, { year: "numeric" });
+  if (tickMarkType === 1) return moscowFmt(time, { month: "short" });
+  if (tickMarkType === 2) return moscowFmt(time, { day: "2-digit", month: "short" });
+  return moscowFmt(time, { hour: "2-digit", minute: "2-digit" });
+}
+function moscowTime(time) {
+  return moscowFmt(time, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+const tv = { chart: null, series: null, fittedOnce: false, points: [], start: 100 };
+
+function initTv() {
+  if (tv.chart || !window.LightweightCharts) return;
+  const el = document.getElementById("equity-chart");
+  tv.chart = LightweightCharts.createChart(el, {
+    width: el.clientWidth, height: el.clientHeight,
+    layout: { background: { color: "#131722" }, textColor: "#9aa4b2" },
+    grid: { vertLines: { color: "#1f2633" }, horzLines: { color: "#1f2633" } },
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: "#263042", tickMarkFormatter: moscowTick },
+    localization: { timeFormatter: moscowTime },
+    rightPriceScale: { borderColor: "#263042" },
+  });
+  tv.series = tv.chart.addBaselineSeries({
+    baseValue: { type: "price", price: tv.start },
+    topLineColor: "#26a69a", topFillColor1: "rgba(38,166,154,0.28)", topFillColor2: "rgba(38,166,154,0.02)",
+    bottomLineColor: "#ef5350", bottomFillColor1: "rgba(239,83,80,0.02)", bottomFillColor2: "rgba(239,83,80,0.28)",
+    lineWidth: 2,
+  });
+  window.addEventListener("resize", () => { if (tv.chart) tv.chart.applyOptions({ width: el.clientWidth, height: el.clientHeight }); });
+}
+function setRange(r) {
+  document.querySelectorAll("#tv-ranges button").forEach((b) => b.classList.toggle("active", b.dataset.range === r));
+  if (!tv.chart || !tv.points.length) return;
+  if (r === "all") { tv.chart.timeScale().fitContent(); return; }
+  const sec = r === "6h" ? 21600 : r === "24h" ? 86400 : 604800;
+  const last = tv.points[tv.points.length - 1].time;
+  tv.chart.timeScale().setVisibleRange({ from: Math.max(tv.points[0].time, last - sec), to: last });
+}
+document.querySelectorAll("#tv-ranges button").forEach((b) => { b.onclick = () => setRange(b.dataset.range); });
+document.getElementById("tv-fit").onclick = () => setRange("all");
+
+function updateTv(raw, equity, startCash) {
+  if (startCash != null && Number.isFinite(Number(startCash))) tv.start = Number(startCash);
+  initTv();
+  if (tv.series) tv.series.applyOptions({ baseValue: { type: "price", price: tv.start } });
+  const m = new Map();
+  for (const r of raw || []) {
+    const ms = new Date(r.observed_at).getTime();
+    const v = Number(r.equity);
+    if (Number.isFinite(ms) && Number.isFinite(v)) m.set(Math.floor(ms / 1000), v);
+  }
+  tv.points = Array.from(m.entries()).sort((a, b) => a[0] - b[0]).map(([time, value]) => ({ time, value }));
+  if (tv.series && tv.points.length) {
+    tv.series.setData(tv.points);
+    if (!tv.fittedOnce) { tv.chart.timeScale().fitContent(); tv.fittedOnce = true; }
+  }
+  document.getElementById("tv-hud").innerHTML = `<strong>${money(equity)}</strong><span>${signed(Number(equity ?? tv.start) - tv.start)}</span>`;
+}
+
+function table(columns, rows, empty = "Пока пусто.") {
+  if (!rows.length) return `<p class="muted">${empty}</p>`;
+  const head = "<tr>" + columns.map((c) => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("") + "</tr>";
+  const body = rows.map((r) => "<tr>" + columns.map((c) => `<td class="${c.num ? "num" : ""}">${c.cell(r)}</td>`).join("") + "</tr>").join("");
+  return "<div style='overflow-x:auto'><table>" + head + body + "</table></div>";
+}
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const decisionLabel = (d) => {
+  const d2 = String(d || "");
+  if (d2 === "bet_yes") return "<strong class='up'>ставка Yes</strong>";
+  if (d2 === "bet_no") return "<strong class='up'>ставка No</strong>";
+  if (d2 === "skip_low_confidence") return "<span class='muted'>пропуск: низкая уверенность</span>";
+  if (d2 === "skip_low_edge") return "<span class='muted'>пропуск: край &lt; 5¢</span>";
+  if (d2 === "skip_risk_limit") return "<span class='muted'>пропуск: лимит риска/кэша</span>";
+  return esc(d2 || "—");
+};
+
+let painting = false;
+async function paint() {
+  if (painting) return;
+  painting = true;
+  try {
+    const res = await fetch("/api/ai-paper", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (data.pending) return;
+    const p = data.paper || {};
+    const ageText = data.ageSec == null ? "нет данных" : `${data.ageSec} с назад (${hms(data.lastTs)})`;
+    const llmErr = data.lastLlmError ? `<span class="badge warn">ИИ: ${esc(data.lastLlmError).slice(0, 120)}</span>` : "";
+    document.getElementById("status-bar").innerHTML = `
+      <span class="badge"><span class="dot ${data.online ? "ok" : ""}"></span>Сканер: ${data.online ? "онлайн" : "офлайн"} · ${ageText}</span>
+      <span class="badge">Рынков: ${data.markets || 0} · Оценок ИИ: ${data.assessments || 0} · Источников: ${data.sources || 0}</span>
+      <span class="badge">Последний ответ ИИ: ${data.lastLlmOkAt ? esc(data.lastLlmOkAt.slice(0, 16).replace("T", " ")) : "—"}</span>
+      <span class="badge">Статус: <strong>${esc(((data.evaluation || {}).bets || {}).status || "ЭКСПЕРИМЕНТАЛЬНАЯ")}</strong></span>
+      ${llmErr}
+    `;
+    document.getElementById("equity-now").textContent = money(p.equity);
+    updateTv(p.curve || [], p.equity, p.start);
+
+    const decided = data.decisions || {};
+    const stats = [
+      ["Свободно", money(p.cash)],
+      ["Оценка счёта", money(p.equity)],
+      ["Итоговый PnL", signed(Number(p.equity || 100) - Number(p.start || 100))],
+      ["Закрыто / открыто", `${signed(p.closedPnl)} / ${signed(p.openPnl)}`],
+      ["Комиссии Polymarket", money(p.feesPaid || 0)],
+      ["Победы / поражения", `${p.wins || 0} / ${p.losses || 0}`],
+      ["Решения ИИ", `ставок ${(decided.bet_yes || 0) + (decided.bet_no || 0)} · пропусков ${((decided.skip_low_confidence || 0) + (decided.skip_low_edge || 0) + (decided.skip_risk_limit || 0))}`],
+    ];
+    document.getElementById("paper-stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
+    if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", p.perf);
+
+    document.getElementById("open-meta").textContent = `открыто ${(p.open || []).length}`;
+    document.getElementById("open-bets").innerHTML = table([
+      { label: "Вопрос / событие", cell: (r) => `<strong>${esc(r.question || r.title)}</strong><div class="muted small">${esc(r.event_slug || "")}</div>` },
+      { label: "Сторона", cell: (r) => `<strong>${esc(r.side)}</strong> <span class="muted small">${esc(r.trigger || "")}</span>` },
+      { label: "Вход", num: true, cell: (r) => px(r.entry_px) },
+      { label: "P_AI (вход → тек.)", num: true, cell: (r) => `${px(r.p_ai_entry)} → ${px(r.p_ai_now)}` },
+      { label: "Ставка", num: true, cell: (r) => money(r.stake) },
+      { label: "Сейчас", num: true, cell: (r) => `${px(r.mark)} · ${signed((Number(r.mark || r.entry_px) - Number(r.entry_px)) * Number(r.shares))}` },
+    ], p.open || [], "Открытых позиций пока нет.");
+
+    document.getElementById("closed-meta").textContent = `закрыто ${(p.closed || []).length}`;
+    document.getElementById("closed-bets").innerHTML = table([
+      { label: "Вопрос", cell: (r) => `<strong>${esc(r.question || r.title)}</strong>` },
+      { label: "Сторона", cell: (r) => `${esc(r.side)}` },
+      { label: "Вход / исход", num: true, cell: (r) => `${px(r.entry_px)} / ${esc(r.outcome || r.close_px)}` },
+      { label: "P_AI", num: true, cell: (r) => px(r.p_ai_entry) },
+      { label: "Причина", cell: (r) => esc(r.close_reason || "—") },
+      { label: "Итог", num: true, cell: (r) => signed(r.pnl) },
+    ], p.closed || [], "Закрытых позиций ещё нет.");
+
+    const ev = data.evaluation || {};
+    const cal = ev.calibration || {};
+    const bt = ev.bets || {};
+    const mb = bt.min_confirm || 30;
+    document.getElementById("bt-label").textContent = `событий закрыто: ${bt.total_events || 0}, на проверке нужно ≥ ${mb}`;
+    document.getElementById("calibration").innerHTML = `
+      <p class="muted small">Слепые оценки на разрешённых рынках (n = ${cal.n || 0}): Brier ИИ <strong>${cal.brier_ai == null ? "—" : Number(cal.brier_ai).toFixed(4)}</strong> против Brier рынка по середине стакана <strong>${cal.brier_market == null ? "—" : Number(cal.brier_market).toFixed(4)}</strong>. Если ИИ не лучше рынка по Brier — торговать нечего.</p>` +
+      table([
+        { label: "Оценка ИИ P(Yes)", cell: (r) => r.bucket },
+        { label: "n", num: true, cell: (r) => String(r.n) },
+        { label: "Среднее P", num: true, cell: (r) => Number(r.avg_p).toFixed(3) },
+        { label: "Факт. доля Yes", num: true, cell: (r) => Number(r.freq_yes).toFixed(3) },
+      ], cal.buckets || [], "Калибровка появится после первых разрешённых оценок.");
+    document.getElementById("backtest").innerHTML = table([
+      { label: "Период", cell: (r) => r.name },
+      { label: "Событий (n) · побед", num: true, cell: (r) => `${r.n} · ${r.wins}` },
+      { label: "ROI (lo 95%)", num: true, cell: (r) => `${pct(r.roi)} (${pct(r.roi_lo)})` },
+    ], [
+      { name: "Подбор (2/3)", ...(bt.train || {}) },
+      { name: "Проверка (1/3)", ...(bt.test || {}) },
+      { name: "Всё", ...(bt.all || {}) },
+    ], "Ставок ещё нет.");
+
+    const assessments = data.recentAssessments || [];
+    document.getElementById("assess-meta").textContent = `последние ${assessments.length}`;
+    document.getElementById("assessments").innerHTML = table([
+      { label: "Время", cell: (r) => new Date(r.ts * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) },
+      { label: "Рынок", cell: (r) => `<strong>${esc(r.market_question || r.market_title)}</strong>` },
+      { label: "P_AI / увер.", num: true, cell: (r) => `${px(r.p_yes)} · ${esc(r.confidence || "")}` },
+      { label: "Ask Yes / No", num: true, cell: (r) => `${px(r.yes_ask)} / ${px(r.no_ask)}` },
+      { label: "Край Yes / No", num: true, cell: (r) => `${px(r.edge_yes)} / ${px(r.edge_no)}` },
+      { label: "Решение", cell: (r) => decisionLabel(r.decision) },
+      { label: "Обоснование", cell: (r) => `<span class="muted small">${esc(String(r.rationale || "").slice(0, 240))}</span>` },
+    ], assessments, "Оценок ИИ ещё нет. Нужен доступный ключ ИИ: AI_PAPER_DEEPSEEK_KEY / DEEPSEEK_API_KEY (напрямую) или AI_PAPER_OPENROUTER_KEY / AGENT_BOT_OPENROUTER_KEY.");
+  } catch (err) {
+    document.getElementById("status-bar").innerHTML = `<span class="badge warn">Ошибка: ${esc(String(err).slice(0, 160))}</span>`;
+  } finally {
+    painting = false;
+  }
+}
+paint();
+setInterval(paint, 15000);
+</script>
+</body>
+</html>

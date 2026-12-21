@@ -88,6 +88,9 @@ def _load_env(override: bool = False) -> None:
 
 _load_env()
 
+# ИИ-сканер и бумажная ИИ-стратегия читают свои ключи (AI_PAPER_*, AGENT_*) из файла сами;
+# здесь их в окружение не тянем, чтобы не смешивать с ключами Polymarket.
+
 state: dict = {}
 HOST: Host = current_host()
 _OVERVIEW_FRAMES_RAW = os.environ.get("POLY_OVERVIEW_FRAMES", "1d,eth-1d,sol-1d,xrp-1d").strip()
@@ -769,6 +772,9 @@ async def lifespan(app: FastAPI):
     # Своя база pinnacle_live.sqlite, тумблер по умолчанию выключен.
     from app.pinnacle_live import run_loop as pinnacle_live_loop
     tasks.append(asyncio.create_task(pinnacle_live_loop(resolve)))
+    # Бумажная ИИ-стратегия по политическим рынкам: своя база ai_paper.sqlite, без ордеров.
+    from app.ai_paper import run_loop as ai_paper_loop
+    tasks.append(asyncio.create_task(ai_paper_loop(resolve)))
 
     for tf in HOST.frames.values():
         market = HOST.market_for(tf)
@@ -856,7 +862,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/barrier") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/barrier", "/ai-paper") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -987,6 +993,7 @@ _DASHBOARD_TTL = {
     "barrier": 15.0,
     "weather": 15.0,
     "pinnacle": 15.0,
+    "ai-paper": 15.0,
 }
 _dashboard_cache: dict[str, tuple[float, dict]] = {}
 _dashboard_locks: dict[str, asyncio.Lock] = {}
@@ -1010,6 +1017,9 @@ def _dashboard_compute(name: str) -> dict:
         return PFairV2Book().summary()
     if name == "copy":
         return CopyBook().summary()
+    if name == "ai-paper":
+        from app.ai_paper import dashboard_summary
+        return dashboard_summary()
     raise KeyError(name)
 
 
@@ -1158,6 +1168,16 @@ def barrier_page() -> HTMLResponse:
 @app.get("/api/barrier")
 async def barrier_state() -> dict:
     return await _dashboard_get("barrier")
+
+
+@app.get("/ai-paper")
+def ai_paper_page() -> HTMLResponse:
+    return _html_page("ai_paper.html")
+
+
+@app.get("/api/ai-paper")
+async def ai_paper_state() -> dict:
+    return await _dashboard_get("ai-paper")
 
 
 @app.get("/pfair")

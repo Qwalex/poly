@@ -7,7 +7,8 @@
 1.1. Мгновенный страйк spot_at_start в :00:00 (до прихода price_to_beat от Gamma, базис ~0 bps).
 1.2. Кросс-импульс BTC -> альты в ToxicFlowGuard (снимает входные лимитки на ETH/SOL/XRP при импульсе BTC).
 1.3. Анти-корреляция 1h (максимум 2 одновременных нехеджированных окна) + жёсткий резерв кэша под хедж.
-1.4. Симуляция on-chain CTF.mergePositions (мгновенный возврат кэша и слота после замка, учёт газа 0,002 $).
+1.4. Симуляция on-chain CTF.mergePositions: по умолчанию выключена (INSTANT_MERGE_ENABLED=False),
+    как в реале кэш заперт до резолва; опциональный возврат кэша/слота — только для A/B.
 2.1. Опциональные толстые хвосты Student-t (df=5) + T_eff = T + 30 с (учёт 60с Chainlink TWAP).
 """
 
@@ -61,7 +62,8 @@ SPOT_STRIKE_MAX_AGE_SEC = 30.0     # Идея 1.1 (если включить): �
 SPOT_STRIKE_WARMUP_SEC = 10.0      # Идея 1.1 (если включить): пауза на старте часа
 SPOT_STRIKE_ALLOW_FOK = False      # Идея 1.1 (если включить): FOK-снайп разрешён только при официальном Gamma price_to_beat
 MAX_UNHEDGED_WINDOWS = 2           # Идея 1.3: не более 2 одновременных неперекрытых первых ног
-INSTANT_MERGE_ENABLED = True       # Идея 1.4: мгновенный симулированный on-chain MERGE после замка
+INSTANT_MERGE_ENABLED = False      # Идея 1.4: реал НЕ возвращает кэш из MERGE до резолва (средства заперты до конца часа).
+                                   # Включённый мгновенный MERGE был оптимистичен: открывал больше окон на 35 $, чем реальный счёт.
 ONCHAIN_MERGE_GAS_USD = 0.002      # Идея 1.4: консервативный газ Polygon за CTF.mergePositions
 USE_STUDENT_T = True               # Идея 2.1: толстые хвосты Student-t (df=5) + T_eff = T + 30 с
 STUDENT_T_DF = 5.0
@@ -682,7 +684,7 @@ class PFairV2Book:
         return pnl
 
     def _merge_conn(self, conn: sqlite3.Connection, start_ts: int, frame: str, now: float) -> float | None:
-        """Идея 1.4: мгновенный симулированный on-chain CTF.mergePositions (возвращает кэш и слот сразу)."""
+        """Идея 1.4: MERGE после замка. instant_merge=False (по умолчанию, как у реала) — кэш заперт до резолва."""
         rows = conn.execute(
             "select * from positions where start_ts = ? and frame = ? and status = 'open'",
             (int(start_ts), frame),

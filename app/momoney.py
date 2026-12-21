@@ -376,17 +376,17 @@ def hedge_plan(
 
 
 def order_filled(order: dict, bid, ask, now: float) -> bool:
-    """Консервативное исполнение BUY-лимитки: только на тике t > t0 при ask <= L или bid < L."""
+    """Исполнение BUY-лимитки на CLOB: только на тике t > t0 при пересечении ask <= L.
+
+    Правило bid < L (кто-то ударил наш bid ниже лимитки) давало фантомные филлы:
+    заявка в стакане не обязана исполниться, а на CLOB исполняется только сторона,
+    которую реально ударили. Поэтому для входа и хеджа считаем филл только по ask.
+    """
     if float(now) <= float(order["placed_at"]) + 1e-9:
         return False
     limit_px = float(order["limit_px"])
-    b = _price(bid)
     a = _price(ask)
-    if a is not None and a <= limit_px + 1e-9:
-        return True
-    if b is not None and b < limit_px - 1e-9:
-        return True
-    return False
+    return a is not None and a <= limit_px + 1e-9
 
 
 def _imbalance(state: dict) -> tuple[str | None, str | None, float]:
@@ -2787,11 +2787,11 @@ def _self_check() -> None:
     assert feeds.toxic_side(-20.0, 5.0) == "up"    # BTC резко вниз -> падает Up
     assert feeds.toxic_side(5.0, 5.0) is None      # спокойный рынок
 
-    # 2. Консервативное исполнение лимитки (без касания bid == L и без t == t0).
+    # 2. Строгое исполнение лимитки: только ask <= L на тике t > t0 (без bid < L и без t == t0).
     lim = {"id": 1, "side": "up", "limit_px": 0.48, "shares": 4.0, "role": "entry", "placed_at": 100.0}
     assert not order_filled(lim, 0.47, 0.48, 100.0)   # тот же тик t == t0
+    assert not order_filled(lim, 0.47, 0.49, 101.0)   # bid < L без пересечения ask не исполняет
     assert not order_filled(lim, 0.48, 0.49, 101.0)   # касание bid == L не исполняет
-    assert order_filled(lim, 0.47, 0.49, 101.0)       # bid < L пробит -> исполнение
     assert order_filled(lim, 0.48, 0.48, 101.0)       # ask <= L -> исполнение
 
     # 3. Вход только в сбалансированном стакане 0,42–0,58, выбирается более сильная сторона (max bid) и >= 5 шаров!

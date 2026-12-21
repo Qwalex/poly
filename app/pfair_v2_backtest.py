@@ -260,6 +260,7 @@ class Params:
     hedgeable_check: bool = True          # pv2.is_entry_hedgeable для лимиток и FOK
     latency_ms: int = 60
     merge_gas: float = pv2.ONCHAIN_MERGE_GAS_USD
+    instant_merge: bool = False           # False = как реал: кэш заперт до резолва (optimistic True давал больше окон)
     ptb_delay_sec: float = 0.0            # задержка появления Gamma price_to_beat после :00:00 (вживую ~180 с)
     allow_fok: bool = True
     fok_edge: float = base_mm.FOK_SNIPE_EDGE
@@ -404,11 +405,12 @@ class WindowSim:
         return self.p.pair_late if age >= self.p.late_sec - 1e-9 else self.p.pair_early
 
     def _do_merge(self) -> None:
-        """Мгновенный MERGE: paired USDC - газ возвращается в банк; остаток тяжёлой ноги — «хвост» до резолва."""
+        """MERGE после замка. instant_merge=False (как реал) — кэш не возвращается до резолва."""
         st = self.state
         su, sd = base_mm._shares(st, "up"), base_mm._shares(st, "down")
         paired = min(su, sd)
-        self.bank.cash += max(0.0, paired - self.p.merge_gas)
+        if self.p.instant_merge:
+            self.bank.cash += max(0.0, paired - self.p.merge_gas)
         if abs(su - sd) > 1e-9:
             self.tail_side = "up" if su > sd else "down"
             self.tail_shares = abs(su - sd)
@@ -634,9 +636,15 @@ class WindowSim:
             pnl = float(st.get("_stop_proceeds") or 0.0) - cost - self.fees
             paired = False
         elif self.merged:
-            if self.tail_side == self.outcome:
-                self.bank.cash += self.tail_shares
-            pnl = payout - self.p.merge_gas - cost - self.fees
+            if self.p.instant_merge:
+                # optimistic: paired вернулось в кэш при MERGE; платим газ и добавляем хвост на резолве
+                if self.tail_side == self.outcome:
+                    self.bank.cash += self.tail_shares
+                pnl = payout - self.p.merge_gas - cost - self.fees
+            else:
+                # как реал: кэш не возвращался, на резолве выигравшая нога платит 1 $ за шар
+                self.bank.cash += payout
+                pnl = payout - cost - self.fees
             paired = True
         else:
             self.bank.cash += payout
@@ -794,6 +802,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stop-px", type=float, default=Params.stop_px)
     parser.add_argument("--max-unhedged", type=int, default=Params.max_unhedged)
     parser.add_argument("--sigma-realized-floor", action="store_true")
+    parser.add_argument("--instant-merge", action="store_true", help="оптимистичный возврат кэша из MERGE (по умолчанию выкл, как реал)")
     return parser
 
 
@@ -804,6 +813,7 @@ def _params_from_args(args) -> Params:
         allow_fok=not args.no_fok, fok_edge=args.fok_edge, fair_margin=args.fair_margin,
         pair_early=args.pair_early, pair_late=args.pair_late, late_sec=args.late_sec, stop_px=args.stop_px,
         max_unhedged=args.max_unhedged, sigma_realized_floor=args.sigma_realized_floor,
+        instant_merge=args.instant_merge,
     )
 
 

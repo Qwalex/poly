@@ -86,6 +86,12 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "start": 100.0,
         "dims": ["asset", "horizon", "trigger", "close_reason", "side"],
     },
+    "ai-paper": {
+        "title": "AI Politics (paper)", "db": "ai_paper.sqlite", "table": "paper_bets", "unit": "row",
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+        "opened": "opened_at", "closed": "closed_at", "start": 100.0,
+        "dims": ["side", "trigger", "close_reason", "outcome"],
+    },
 }
 
 
@@ -157,6 +163,10 @@ def start_cash(key: str, conn: sqlite3.Connection, override: float | None) -> fl
             from app.pinnacle_live import configured_budget  # type: ignore
 
             return float(configured_budget())
+        if key == "ai-paper":
+            from app.ai_paper import START_CASH  # type: ignore
+
+            return float(START_CASH)
     except Exception:
         pass
     return float(STRATEGIES[key]["start"]) or 100.0
