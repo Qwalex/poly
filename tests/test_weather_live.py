@@ -452,6 +452,49 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(res["placed"], 0)
         self.assertIn("другая книга", self.book.summary()["lastError"])
 
+    def test_summary_uses_source_ts_fallback(self) -> None:
+        # Свежий экземпляр книги (как в /api/weather-live) не имеет _latest_snapshot_ts,
+        # но summary обязан отдать sourceTs из weather.sqlite и не считать снимок старым.
+        source = self.tmp / "weather.sqlite"
+        store = we.WeatherStore(source)
+        sample = {
+            "condition_id": "wc1", "event_key": "london:2026-12-11", "city": "London", "city_key": "london",
+            "target_date": "2026-12-11", "unit": "C", "bucket_label": "12°C",
+            "title": "London 12°C Dec 11?", "yes_token": "ty1", "no_token": "tn1", "liq": 3000.0,
+            "hours_left": 24.0, "p_ens_yes": 0.65, "ens_mean": 12.0, "ens_std": 0.8, "ens_n": 120,
+            "metar_max": None, "yes_bid": 0.54, "yes_ask": 0.57, "no_bid": 0.43, "no_ask": 0.46,
+            "edge_yes": 0.08, "edge_no": -0.11,
+        }
+        store.process_cycle([sample], time.time())
+        book = wl.WeatherLiveBook(self.tmp / "wl2.sqlite", executor=self.ex, source_path=source)
+        s = book.summary()
+        self.assertIsNotNone(s["sourceTs"])
+        self.assertIsNotNone(s["sourceAgeSec"])
+        self.assertFalse(s["stale"])
+
+    def test_conditional_zero_does_not_abort_stop(self) -> None:
+        # get_balance_allowance(CONDITIONAL) на _3 отдаёт 0 даже при открытой позиции:
+        # стоп не должен падать в «на кошельке нет акций», а продавать по книге.
+        self.ex.token_balances["ty1"] = 0.0
+        self.book.set_enabled(1)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]),
+            "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        self.rows[0] = self.make_row(p_ens_yes=0.30, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.12, edge_no=0.18)
+        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        res = self.book.apply_snapshot_cycle(self.rows, self.now + 300)
+        self.assertEqual(res["stops"], 1)
+        self.assertEqual(len(self.ex.fak_sells), 1)
+        # Сверка токенов не шумит нулевым CONDITIONAL-балансом.
+        self.assertNotIn("расхождение токенов", self.book.summary()["lastError"])
+
     def test_stop_fee_and_wallet_balance_cap(self) -> None:
         self.book.set_enabled(1)
         self.book.apply_snapshot_cycle(self.rows, self.now)
@@ -528,7 +571,7 @@ class TestWeatherLiveBook(unittest.TestCase):
 
     def test_redeemable_recheck_keeps_list_when_exchange_unreachable(self) -> None:
         # После рестарта список в БД не должен пропасть, если CLOB не ответил (None).
-        self.ex.token_balances["ty_win"] = 5.0
+        recent = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 3600))
         with self.book._lock, self.book._connect() as conn:
             conn.execute("update config set redeemable = 'wc_old' where id = 1")
             conn.execute(
@@ -537,23 +580,27 @@ class TestWeatherLiveBook(unittest.TestCase):
                      opened_at, status, closed_at, close_price, pnl, close_reason, order_id)
                    values ('ty_win', 'wc_old', 'london:2026-12-10', 'London', 'london', '2026-12-10',
                      '12°C', 't', 'Yes', 0.6, 1.0, 0.4, 5.0, 2.0, 0, 1, '2026-12-10T10:00:00+00:00',
-                     'closed', '2026-12-10T23:00:00+00:00', 1, 3.0, 'resolved_win', 'oid')"""
+                     'closed', ?, 1, 3.0, 'resolved_win', 'oid')""",
+                (recent,),
             )
         saved_fetch = wl._market_redeemable
         try:
-            # 1) Биржа не ответила: список сохраняется, входы остаются заблокированы.
+            # 1) Биржа не ответила: список сохраняется, рынок ещё в grace-периоде.
             wl._market_redeemable = lambda cid: None
             self.book._redeem_checked.clear()
             out = self.book.check_redeemable()
             self.assertEqual(out, ["wc_old"])
             self.assertEqual(self.book.summary()["redeemable"], ["wc_old"])
-            # 2) Рынок resolved, шары на кошельке: остаётся в списке.
+            # 2) Рынок resolved, шары могли ещё лежать на кошельке: остаётся в списке.
             wl._market_redeemable = lambda cid: True
             self.book._redeem_checked.clear()
             out2 = self.book.check_redeemable()
             self.assertEqual(out2, ["wc_old"])
-            # 3) Шары выкуплены вручную: рынок уходит из списка, входы разблокированы.
-            self.ex.token_balances["ty_win"] = 0.0
+            # 3) Прошёл grace-период (платформенный Auto-Redeem должен был выкупить) —
+            #    рынок уходит из диагностического списка.
+            old = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - wl.REDEEM_SETTLE_GRACE_SEC - 3600))
+            with self.book._lock, self.book._connect() as conn:
+                conn.execute("update positions set closed_at = ? where token_id = 'ty_win'", (old,))
             self.book._redeem_checked.clear()
             out3 = self.book.check_redeemable()
             self.assertEqual(out3, [])

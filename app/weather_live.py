@@ -71,6 +71,7 @@ SNAPSHOT_STALE_SEC = 600.0        # 2 × POLL_INTERVAL бумаги: стары�
 ORDER_MATCH_AFTER_CANCEL_SEC = 1800.0
 MATCH_RECHECK_SEC = 20.0
 REDEEM_INTERVAL_SEC = 120.0
+REDEEM_SETTLE_GRACE_SEC = 48 * 3600.0  # после резолва даём платформенному Auto-Redeem время на выкуп
 CANCEL_ALERT_EVERY = 3             # после стольких неподтверждённых отмен подряд — Telegram-алерт
 STOP_MAX_FAILURES = 5              # после N подряд неудач FAK-стопа по токену — алерт и пауза стопа
 STOP_PRICE_REVIEW_GAP = 0.20       # просадка живого bid от p_ens_entry между снимками — событие price_review
@@ -718,51 +719,35 @@ class WeatherLiveBook:
             return {**info, "guard": guard, "walletBalance": info.get("balance"), "message": guard}
         return info
 
-    def _redeem_tokens_for_cid(self, cid: str) -> list[str]:
+    def _redeem_grace_expired(self, cid: str) -> bool:
+        """Прошло ли REDEEM_SETTLE_GRACE_SEC с закрытия winning-позиции этого рынка."""
         with self._lock, self._connect(readonly=True) as conn:
-            return [
-                str(r["token_id"])
-                for r in conn.execute(
-                    """select token_id from positions
-                       where condition_id = ? and status = 'closed'
-                         and close_reason = 'resolved_win'""",
-                    (str(cid),),
-                ).fetchall()
-            ]
-
-    def _redeem_holding_shares(self, cid: str) -> float | None:
-        """Сколько выигравших шаров этого рынка реально ещё на кошельке. None — не проверить."""
-        ex = self._exec()
-        if not hasattr(ex, "conditional_balance"):
-            return None
-        tokens = self._redeem_tokens_for_cid(cid)
-        if not tokens:
-            return None
-        held = 0.0
-        readable = False
-        for token in tokens:
-            try:
-                bal = ex.conditional_balance(token)
-            except Exception:
-                bal = None
-            if bal is None:
-                continue
-            readable = True
-            held += max(0.0, float(bal))
-        return held if readable else None
+            row = conn.execute(
+                """select max(closed_at) as closed_at from positions
+                   where condition_id = ? and status = 'closed' and close_reason = 'resolved_win'""",
+                (str(cid),),
+            ).fetchone()
+        raw = str(row["closed_at"] or "") if row else ""
+        if not raw:
+            return False
+        try:
+            ts = datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return False
+        return (time.time() - ts) >= REDEEM_SETTLE_GRACE_SEC
 
     def prune_redeemable(self) -> list[str]:
-        """Убирает из списка выкупа рынки, где шары уже не на кошельке (выкуплены вручную)."""
+        """Убирает из диагностического списка рынки, которые Auto-Redeem платформы уже закрыл.
+
+        Баланс CONDITIONAL через CLOB у _3 ненадёжен (0 и при открытых позициях),
+        поэтому основной критерий — истекший grace-период после резолва.
+        """
         with self._lock, self._connect(readonly=True) as conn:
             stored = [c for c in str(self._cfg(conn).get("redeemable") or "").split(",") if c]
         if not stored:
             return []
-        keep: list[str] = []
-        for cid in stored:
-            held = self._redeem_holding_shares(cid)
-            if held is None or held > 0.05:
-                keep.append(cid)
-        dropped = [c for c in stored if c not in keep]
+        keep: list[str] = [cid for cid in stored if not self._redeem_grace_expired(cid)]
+        dropped = [cid for cid in stored if cid not in keep]
         for cid in dropped:
             self._redeem_state.pop(cid, None)
         if keep != stored:
@@ -912,13 +897,13 @@ class WeatherLiveBook:
                     (float(mk_now), round(p_now, 4), token),
                 )
         fail_key = token
-        # Перед FAK SELL продаём min(книга, баланс токена на кошельке): остаток книги не теряем.
-        # Баланс читает сам market_sell_fak; если он недоступен — продаём по книге.
+        # Перед FAK SELL продаём min(книга, баланс токена на кошельке), но только если баланс
+        # правдоподобен: CLOB get_balance_allowance(CONDITIONAL) у кошельков _3 отдаёт 0 даже
+        # при открытых позициях. Ноль считаем «не прочитано» и продаём по книге — реальный
+        # остаток токена ограничит market_sell_fak на стороне биржи.
         if hasattr(ex, "conditional_balance"):
             bal = ex.conditional_balance(token)
-            if bal is not None:
-                if float(bal) <= 0.05:
-                    return {"stopped": False, "err": f"на кошельке нет акций ({float(bal):.4f})"}
+            if bal is not None and float(bal) > 0.05:
                 book_sh = round(min(book_sh, float(bal)), 4)
                 if book_sh <= 0.01:
                     return {"stopped": False}
@@ -1413,12 +1398,13 @@ class WeatherLiveBook:
                         **pos, "bid": float(bid), "p_now": round(p_now, 4),
                         "since": round(self._price_review_since[token], 1),
                     })
-            # Сверка позиций книги с балансом токенов на кошельке.
+            # Сверка позиций книги с балансом токенов на кошельке. Нулевой ответ
+            # get_balance_allowance(CONDITIONAL) у кошельков _3 ненадёжен — не шумим по нему.
             if hasattr(ex, "conditional_balance"):
                 for pos in opens:
                     token = str(pos["token_id"])
                     bal = ex.conditional_balance(token)
-                    if bal is None:
+                    if bal is None or float(bal) <= 0.05:
                         continue
                     diff = float(bal) - float(pos["shares"])
                     if abs(diff) > 0.05:
@@ -2084,11 +2070,10 @@ class WeatherLiveBook:
             if state is None:
                 # Ответа биржи нет — статус рынка не меняем.
                 continue
-            if state is True:
-                held = self._redeem_holding_shares(cid)
-                if held is not None and held <= 0.05:
-                    # Auto-Redeem платформы (или ручной выкуп) уже забрал шары: рынок не ждёт выкупа.
-                    state = False
+            if state is True and self._redeem_grace_expired(cid):
+                # Рынок resolved, а Auto-Redeem платформы уже должен был выкупить шары
+                # в пределах grace-периода — снимаем из диагностического списка.
+                state = False
             self._redeem_state[cid] = state is not False
             if state is True:
                 cids.append(cid)
@@ -2113,8 +2098,9 @@ class WeatherLiveBook:
                 )
                 if len(cur) > len(stored):
                     _ping(
-                        f"[Реал погода] Auto-Redeem не выкупил шары: рынков {len(cur)}. "
-                        f"Проверьте Settings → Trading → Auto redeem your wins или выкупите вручную"
+                        f"[Реал погода] Auto-Redeem не выкупил шары за "
+                        f"{REDEEM_SETTLE_GRACE_SEC / 3600:.0f} ч после резолва: рынков {len(cur)}. "
+                        f"Проверьте Settings → Trading → Auto redeem your wins"
                     )
             elif now - self._redeem_checked.get("__last_write__", 0.0) >= REDEEM_INTERVAL_SEC:
                 self._redeem_checked["__last_write__"] = now
@@ -2209,9 +2195,11 @@ class WeatherLiveBook:
             curve = [{"observed_at": started, "equity": round(budget, 2)}]
         curve.append({"observed_at": _now_iso(), "equity": round(equity, 2)})
 
+        # source_ts берём с fallback из weather.sqlite: summary создаётся новым экземпляром
+        # книги, у которого _latest_snapshot_ts ещё None до цикла run_loop.
         source_age = None
-        if self._latest_snapshot_ts is not None:
-            source_age = round(max(0.0, time.time() - self._latest_snapshot_ts), 1)
+        if source_ts is not None:
+            source_age = round(max(0.0, time.time() - float(source_ts)), 1)
 
         return {
             "strategy": "weather_live",
@@ -2240,7 +2228,7 @@ class WeatherLiveBook:
             "budgetSynced": abs(configured_budget() - budget) < 1e-9,
             "lastError": cfg.get("last_error") or "",
             "startedAt": started,
-            "sourceTs": self._latest_snapshot_ts,
+            "sourceTs": source_ts,
             "sourceAgeSec": source_age,
             "stale": bool(source_age is None or source_age > SNAPSHOT_STALE_SEC),
             "riskMode": bool(int(cfg.get("risk_mode") or 0)) or bool(self.risk_mode),
