@@ -557,6 +557,28 @@ class TestWeatherLiveBook(unittest.TestCase):
             else:
                 os.environ["WEATHER_LIVE_BUDGET"] = saved
 
+    def test_sync_budget_shifts_equity_curve_without_jump(self) -> None:
+        # При смене лимита исторические точки equity сдвигаются на дельту,
+        # чтобы график шёл без скачка: 40 -> 30 сдвигает 40 на 30.
+        self.book.record_equity()
+        self.book.record_equity()
+        saved = os.environ.get("WEATHER_LIVE_BUDGET")
+        os.environ["WEATHER_LIVE_BUDGET"] = "30"
+        try:
+            out = self.book.sync_budget()
+            self.assertTrue(out["changed"])
+            self.assertAlmostEqual(out["equityShift"], -10.0)
+            s = self.book.summary()
+            pts = s["curve"]
+            self.assertAlmostEqual(float(pts[0]["equity"]), 30.0)
+            self.assertAlmostEqual(float(pts[-1]["equity"]), 30.0)
+            self.assertAlmostEqual(float(s["totalPnl"]), 0.0)
+        finally:
+            if saved is None:
+                os.environ.pop("WEATHER_LIVE_BUDGET", None)
+            else:
+                os.environ["WEATHER_LIVE_BUDGET"] = saved
+
     def test_redeemable_diagnostic_does_not_block_entries(self) -> None:
         # Auto-Redeem включён на платформе: список redeemable — только диагностика
         # (платформа могла не выкупить шары), входы не блокируются.

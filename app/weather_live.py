@@ -473,18 +473,31 @@ class WeatherLiveBook:
         return dict(conn.execute("select * from config where id = 1").fetchone())
 
     def sync_budget(self) -> dict:
-        """Подтягивает config.budget из WEATHER_LIVE_BUDGET, не трогая позиции и статистику."""
+        """Подтягивает config.budget из WEATHER_LIVE_BUDGET, не трогая позиции и статистику.
+
+        При изменении лимита кривая equity НЕ должна рваться скачком: накопленная
+        история до изменения (equity относительно старого лимита) сдвигается на
+        `want - old`, чтобы график остался непрерывным, а PnL считался от нового
+        `start = budget`. Балансы cash/equity в позициях и closed PnL не меняются.
+        """
         want = configured_budget()
         changed = False
         old = None
+        shift = 0.0
         with self._lock, self._connect() as conn:
             cfg = self._cfg(conn)
             old = float(cfg["budget"])
             if abs(want - old) > 1e-9:
+                shift = want - old
                 conn.execute("update config set budget = ? where id = 1", (want,))
+                # Кривая equity хранит абсолютный капитал; при смене лимита
+                # сдвигаем старые точки на разницу, чтобы график шёл без разрыва.
+                if abs(shift) > 1e-9 and conn.execute("select 1 from equity limit 1 offset 1").fetchone() is not None:
+                    conn.execute("update equity set equity = equity + ?", (shift,))
                 self._log_event_conn(
                     conn, "budget",
-                    f"лимит стратегии изменён {old:.2f} -> {want:.2f} $ (WEATHER_LIVE_BUDGET)",
+                    f"лимит стратегии изменён {old:.2f} -> {want:.2f} $ (WEATHER_LIVE_BUDGET); "
+                    f"кривая equity сдвинута на {shift:+.2f} $",
                 )
                 changed = True
             open_cost = float(
@@ -504,6 +517,7 @@ class WeatherLiveBook:
             "budget": round(want, 2),
             "changed": changed,
             "configured": round(want, 2),
+            "equityShift": round(shift, 2),
             "openCost": round(open_cost, 2),
             "closedPnl": round(closed_pnl, 2),
         }
