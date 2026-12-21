@@ -710,6 +710,141 @@ class TestWeatherLiveBook(unittest.TestCase):
         res2 = self.book.refresh_marks_and_risk(self.now + 60)
         self.assertEqual(res2["priceReviews"], 0)
 
+    def test_clob_fallback_resolution_handles_no_side_correctly(self) -> None:
+        # Позиция No: при fallback-резолве через CLOB, если токен No выиграл (1.0),
+        # позиция обязана закрыться как resolved_win, а не resolved_loss.
+        row_no = self.make_row(
+            p_ens_yes=0.35, yes_bid=0.43, yes_ask=0.46,
+            no_bid=0.54, no_ask=0.57, edge_yes=-0.11, edge_no=0.08,
+        )
+        self.ex.quotes["tn1"] = {"bid": 0.54, "ask": 0.57}
+        self.book.set_enabled(True)
+        res = self.book.apply_snapshot_cycle([row_no], self.now)
+        self.assertEqual(res["placed"], 1)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        self.assertEqual(order["side"], "No")
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
+            "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        saved_fetch = wl._fetch_resolution
+        try:
+            # 1) Токен No победил -> resolved_win.
+            wl._fetch_resolution = lambda cid: {"ty1": 0.0, "tn1": 1.0}
+            n = self.book.settle_open_positions(self.now + 60)
+            self.assertEqual(n, 1)
+            closed = self.book.summary()["closed"][0]
+            self.assertEqual(closed["side"], "No")
+            self.assertEqual(closed["close_reason"], "resolved_win")
+            self.assertAlmostEqual(float(closed["close_price"]), 1.0)
+            self.assertGreater(float(closed["pnl"]), 0.0)
+        finally:
+            wl._fetch_resolution = saved_fetch
+
+    def test_clob_fallback_resolution_no_side_loss(self) -> None:
+        # Токен No проиграл (0.0) -> resolved_loss.
+        row_no = self.make_row(
+            p_ens_yes=0.35, yes_bid=0.43, yes_ask=0.46,
+            no_bid=0.54, no_ask=0.57, edge_yes=-0.11, edge_no=0.08,
+        )
+        self.ex.quotes["tn1"] = {"bid": 0.54, "ask": 0.57}
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle([row_no], self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
+            "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        saved_fetch = wl._fetch_resolution
+        try:
+            wl._fetch_resolution = lambda cid: {"ty1": 1.0, "tn1": 0.0}
+            n = self.book.settle_open_positions(self.now + 60)
+            self.assertEqual(n, 1)
+            closed = self.book.summary()["closed"][0]
+            self.assertEqual(closed["close_reason"], "resolved_loss")
+            self.assertAlmostEqual(float(closed["close_price"]), 0.0)
+            self.assertLess(float(closed["pnl"]), 0.0)
+        finally:
+            wl._fetch_resolution = saved_fetch
+
+    def test_fresh_book_recalculates_shares_and_stake(self) -> None:
+        # Снимок дал bid=0.54, но живой bid упал до 0.48: shares и stake пересчитываются под 0.48.
+        # На цене 0.18 (снимок 0.25) 5 шаров стоят 0.90 < MIN_STAKE_REAL=1.05, поэтому
+        # пересчёт обязан поднять shares >= 5.84, чтобы order_stake >= 1.05 и не нарушить минимум CLOB.
+        cheap = self.make_row(
+            p_ens_yes=0.35, yes_bid=0.25, yes_ask=0.27,
+            no_bid=0.73, no_ask=0.75, edge_yes=0.08, edge_no=-0.10,
+        )
+        self.ex.quotes["ty1"] = {"bid": 0.18, "ask": 0.20}
+        self.book.set_enabled(True)
+        res = self.book.apply_snapshot_cycle([cheap], self.now)
+        self.assertEqual(res["placed"], 1)
+        oid, order = next(iter(self.ex.open_orders.items()))
+        self.assertAlmostEqual(order["price"], 0.18)
+        self.assertGreaterEqual(order["shares"] * order["price"], wl.MIN_STAKE_REAL - 1e-9)
+        db_order = self.book.summary()["openOrders"][0]
+        self.assertAlmostEqual(float(db_order["stake"]), round(order["shares"] * 0.18, 2))
+        self.assertAlmostEqual(float(db_order["shares"]), order["shares"])
+
+    def test_partial_stop_preserves_entry_price_in_closed_slice(self) -> None:
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]),
+            "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        self.ex.token_balances["ty1"] = float(order["shares"])
+        self.ex.sell_fill_shares = 2.0
+        self.rows[0] = self.make_row(p_ens_yes=0.30, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.12, edge_no=0.18)
+        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        self.book.apply_snapshot_cycle(self.rows, self.now + 300)
+        closed = self.book.summary()["closed"][0]
+        self.assertAlmostEqual(float(closed["price"]), 0.54, places=2)
+        self.assertAlmostEqual(float(closed["close_price"]), 0.40, places=2)
+
+    def test_size_matched_full_fill_closes_live_order_and_sets_fill_px(self) -> None:
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        # Лента сделок ещё пуста, но get_order уже вернул полный size_matched.
+        self.ex.matched[oid.lower()] = {"shares": shares, "price": 0.54, "token_id": "ty1", "status": "MATCHED"}
+        self.book.sync_orders_and_fills()
+        s = self.book.summary()
+        self.assertEqual(s["openOrders"], [])
+        self.assertEqual(s["orders"][0]["status"], "filled")
+        self.assertAlmostEqual(float(s["orders"][0]["fill_px"]), 0.54)
+        self.assertIsNotNone(s["orders"][0]["filled_at"])
+
+    def test_sync_budget_shifts_single_initial_equity_point(self) -> None:
+        # Даже если в equity всего 1 стартовая точка (до первого record_equity), смена лимита сдвигает её.
+        saved = os.environ.get("WEATHER_LIVE_BUDGET")
+        os.environ["WEATHER_LIVE_BUDGET"] = "30"
+        try:
+            self.book.sync_budget()
+            s = self.book.summary()
+            self.assertAlmostEqual(float(s["curve"][0]["equity"]), 30.0)
+            self.assertAlmostEqual(float(s["curve"][-1]["equity"]), 30.0)
+        finally:
+            if saved is None:
+                os.environ.pop("WEATHER_LIVE_BUDGET", None)
+            else:
+                os.environ["WEATHER_LIVE_BUDGET"] = saved
+
 
 if __name__ == "__main__":
     unittest.main()

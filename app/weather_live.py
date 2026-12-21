@@ -108,8 +108,30 @@ def source_db_path() -> Path:
     return we.db_path()
 
 
-def configured_budget() -> float:
+def _read_env_budget() -> str:
+    """Читает WEATHER_LIVE_BUDGET из os.environ или файла .env (если есть на диске)."""
     raw = (os.environ.get("WEATHER_LIVE_BUDGET") or "").strip()
+    if raw:
+        return raw
+    env_file = Path(__file__).resolve().parent.parent / ".env"
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip() == "WEATHER_LIVE_BUDGET":
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except Exception:
+            pass
+    return ""
+
+
+def configured_budget() -> float:
+    raw = _read_env_budget()
     try:
         value = float(raw) if raw else DEFAULT_BUDGET
     except ValueError:
@@ -491,9 +513,10 @@ class WeatherLiveBook:
                 shift = want - old
                 conn.execute("update config set budget = ? where id = 1", (want,))
                 # Кривая equity хранит абсолютный капитал; при смене лимита
-                # сдвигаем старые точки на разницу, чтобы график шёл без разрыва.
-                if abs(shift) > 1e-9 and conn.execute("select 1 from equity limit 1 offset 1").fetchone() is not None:
-                    conn.execute("update equity set equity = equity + ?", (shift,))
+                # сдвигаем старые точки (включая одиночную стартовую) на разницу,
+                # чтобы график шёл без разрыва.
+                if abs(shift) > 1e-9 and conn.execute("select 1 from equity limit 1").fetchone() is not None:
+                    conn.execute("update equity set equity = equity + ?, cash = cash + ?", (shift, shift))
                 self._log_event_conn(
                     conn, "budget",
                     f"лимит стратегии изменён {old:.2f} -> {want:.2f} $ (WEATHER_LIVE_BUDGET); "
@@ -981,7 +1004,7 @@ class WeatherLiveBook:
                         cur["side"],
                         cur["p_ens_entry"],
                         cur["p_ens_now"],
-                        cpx,
+                        float(cur["price"]),
                         sold,
                         cost,
                         fee_part + sell_fee,
@@ -1125,18 +1148,36 @@ class WeatherLiveBook:
             or 0.0
         )
         delta = matched - known
-        conn.execute(
-            "update live_orders set filled_shares = ?, updated_at = ? where id = ? and filled_shares < ?",
-            (matched, _now_iso(), order["id"], matched),
-        )
-        if delta <= 0.05:
-            return False
         try:
             px = float(snap.get("price") or 0.0)
         except (TypeError, ValueError):
             px = 0.0
         if not (0.0 < px < 1.0):
             px = float(order["limit_px"])
+        fully = cap > 0 and matched >= cap - 0.05
+        conn.execute(
+            """update live_orders
+               set filled_shares = case when filled_shares < ? then ? else filled_shares end,
+                   fill_px = case when fill_px is null then ? else fill_px end,
+                   filled_at = case when filled_at is null then ? else filled_at end,
+                   status = case when status = 'open' and ? then 'filled' else status end,
+                   reason = case when status = 'open' and ? then ? else reason end,
+                   updated_at = ?
+               where id = ?""",
+            (
+                matched,
+                matched,
+                px,
+                time.time(),
+                1 if fully else 0,
+                1 if fully else 0,
+                f"исполнено {matched:.2f} шар. @{px:.2f}",
+                _now_iso(),
+                order["id"],
+            ),
+        )
+        if delta <= 0.05:
+            return False
         stake = delta * px
         fill_key = f"order-matched:{oid}:{matched:.4f}"
         if conn.execute("select 1 from clob_fills where fill_key = ?", (fill_key,)).fetchone():
@@ -1705,7 +1746,7 @@ class WeatherLiveBook:
                     )
                     if stake is None:
                         continue
-                    shares = round(max(MIN_SHARES, stake / px_val), 2)
+                    shares = math.ceil(max(MIN_SHARES, stake / px_val) * 100.0 - 1e-9) / 100.0
                     order_stake = round(shares * px_val, 2)
                     if order_stake + 1e-9 < MIN_STAKE_REAL or order_stake > avail_left + 1e-9:
                         continue
@@ -1899,12 +1940,25 @@ class WeatherLiveBook:
                     events.append(f"place-skip {p['side']}: post_only пересечёт ask")
                     continue
                 with self._lock, self._connect() as conn:
+                    equity_now = self._risk_equity_conn(conn)
                     avail = self._available_cash_conn(conn)
-                    if avail + 1e-9 < float(p["stake"]):
-                        events.append(f"place-skip {p['side']}: свободно {avail:.2f} $ < {float(p['stake']):.2f} $")
-                        continue
+                stake_live = we._maker_stake(
+                    equity_now, avail, lim, min_stake=MIN_STAKE_REAL, min_shares=MIN_SHARES
+                )
+                if stake_live is None:
+                    events.append(f"place-skip {p['side']}: свободно {avail:.2f} $ недостаточно для @{lim:.2f}")
+                    continue
+                shares_live = math.ceil(max(MIN_SHARES, stake_live / lim) * 100.0 - 1e-9) / 100.0
+                order_stake_live = round(shares_live * lim, 2)
+                if order_stake_live + 1e-9 < MIN_STAKE_REAL or order_stake_live > avail + 1e-9:
+                    events.append(
+                        f"place-skip {p['side']}: ставка {order_stake_live:.2f} $ вне лимита (свободно {avail:.2f} $)"
+                    )
+                    continue
                 p["limit_px"] = lim
-                res_p = ex.place_limit_buy(p["token_id"], float(lim), float(p["shares"]))
+                p["shares"] = shares_live
+                p["stake"] = order_stake_live
+                res_p = ex.place_limit_buy(p["token_id"], float(lim), float(shares_live))
                 with self._lock, self._connect() as conn:
                     if res_p.get("ok") and res_p.get("order_id"):
                         conn.execute(
@@ -1985,7 +2039,13 @@ class WeatherLiveBook:
                 resolutions[cid] = _fetch_resolution(cid)
             res = resolutions.get(cid)
             if res and pos["token_id"] in res:
-                settled.append((pos, "Yes" if float(res[pos["token_id"]]) >= 0.5 else "No"))
+                side_pos = str(pos.get("side") or "Yes")
+                token_won = float(res[pos["token_id"]]) >= 0.5
+                if token_won:
+                    resolved_outcome = side_pos
+                else:
+                    resolved_outcome = "No" if side_pos == "Yes" else "Yes"
+                settled.append((pos, resolved_outcome))
         if not settled:
             return 0
         count = 0
@@ -2112,9 +2172,8 @@ class WeatherLiveBook:
                 )
                 if len(cur) > len(stored):
                     _ping(
-                        f"[Реал погода] Auto-Redeem не выкупил шары за "
-                        f"{REDEEM_SETTLE_GRACE_SEC / 3600:.0f} ч после резолва: рынков {len(cur)}. "
-                        f"Проверьте Settings → Trading → Auto redeem your wins"
+                        f"[Реал погода] решён выигрышный рынок (ждёт Auto-Redeem, всего {len(cur)}). "
+                        f"Если баланс не пополнится — проверьте Settings → Trading → Auto redeem your wins"
                     )
             elif now - self._redeem_checked.get("__last_write__", 0.0) >= REDEEM_INTERVAL_SEC:
                 self._redeem_checked["__last_write__"] = now
@@ -2366,7 +2425,7 @@ async def run_loop(resolve) -> None:
 
         # Между снимками модели (раз в ~5 мин): живой mark/стоп по котировкам CLOB.
         # В risk-only то же самое делает risk-only цикл; без него position mark не обновляется.
-        if now - book_at >= BOOK_REFRESH_SEC and not book.risk_since:
+        if now - book_at >= BOOK_REFRESH_SEC and not book.risk_mode:
             book_at = now
             try:
                 await asyncio.to_thread(book.refresh_marks_and_risk, now)
