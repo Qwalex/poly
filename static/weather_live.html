@@ -61,6 +61,7 @@
     <strong id="live-status-text">Загрузка…</strong>
     <span class="badge" id="wallet-badge"></span>
     <span class="badge" id="source-badge"></span>
+    <span class="badge" id="risk-badge"></span>
     <span style="flex:1"></span>
     <button class="live-btn" id="btn-refresh">Обновить баланс</button>
     <button class="live-btn danger" id="btn-cancel-all">Снять все ордера</button>
@@ -278,15 +279,34 @@ async function paint() {
   document.getElementById("wallet-badge").innerHTML = `Кошелёк Счёта 3: <strong>${wb}</strong>` + (data.walletCheckedAt ? ` <span class="muted small">(${whenIso(data.walletCheckedAt)})</span>` : "");
   const src = data.sourceTs ? `${whenTs(data.sourceTs)} (${data.sourceAgeSec == null ? "—" : Math.round(data.sourceAgeSec) + " с назад"})` : "нет снимка";
   document.getElementById("source-badge").textContent = `Снимок модели: ${src}`;
+  const riskBadge = document.getElementById("risk-badge");
+  if (data.riskMode) {
+    riskBadge.style.display = "inline-block";
+    riskBadge.textContent = `RISK-ONLY${data.riskSince ? " с " + whenIso(data.riskSince) : ""}: новые входы запрещены, лимитки сняты`;
+    riskBadge.style.color = "#ff8a7a";
+  } else if (data.stale) {
+    riskBadge.style.display = "inline-block";
+    riskBadge.textContent = "Снимок устарел";
+    riskBadge.style.color = "#ff8a7a";
+  } else {
+    riskBadge.style.display = "none";
+  }
 
   const toggleBtn = document.getElementById("btn-toggle");
   toggleBtn.textContent = currentEnabled ? "Поставить на паузу" : "Включить торговлю";
   toggleBtn.className = `live-btn ${currentEnabled ? "danger" : "primary"}`;
 
   const errBox = document.getElementById("err-box");
-  if (data.lastError) {
+  const notices = [];
+  if (data.lastError) notices.push(`Последнее сообщение биржи: ${data.lastError}`);
+  if (data.budgetSynced === false) notices.push(`Лимит стратегии в базе ${money(data.budget)} расходится с .env ${money(data.configuredBudget)}; после refresh будет применён ${money(data.configuredBudget)}.`);
+  if (data.walletShortfall > 0) notices.push(`Нехватка бюджета: свободно ${money(data.walletBalance)} при лимите ${money(data.budget)} (${money(data.walletShortfall)}); новые входы заблокированы.`);
+  if ((data.cancelErrors || 0) > 0) notices.push(`Отмен не подтверждено биржей: ${data.cancelErrors}. Такие заявки оставлены открытыми, повторная заявка не ставится.`);
+  if ((data.redeemable || []).length) notices.push(`Auto-Redeem не выкупил шары: ${data.redeemable.length} рынков. Проверьте Settings → Trading → Auto redeem your wins или выкупите вручную.`);
+  if (data.riskMode) notices.push(`Риск-режим: снимок модели устарел или пропал, новые входы запрещены, открытые лимитки сняты.`);
+  if (notices.length) {
     errBox.style.display = "block";
-    errBox.textContent = `Последнее сообщение биржи: ${data.lastError}`;
+    errBox.innerHTML = notices.map((t) => `<div>${t}</div>`).join("");
   } else {
     errBox.style.display = "none";
   }
@@ -298,10 +318,12 @@ async function paint() {
   const stats = [
     ["Кошелёк Счёта 3 (USDC)", money(data.walletBalance)],
     ["Лимит стратегии", money(data.budget)],
+    ["Фактически доступно", money(data.effectiveBudget)],
     ["Equity стратегии", money(data.equity)],
     ["Свободно / в позициях", `${money(data.availCash)} / ${money(data.openStake)}`],
     ["Итоговый PnL (Realized)", `${signed(data.totalPnl)} (${signed(data.closedPnl)})`],
     ["Закрыто сделок (W/L)", `${data.closedCount || 0} (${data.wins || 0}/${data.losses || 0})`],
+    ["Ждут выкупа (Auto-Redeem)", `${(data.redeemable || []).length}`],
   ];
   document.getElementById("stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
   if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", data.perf);

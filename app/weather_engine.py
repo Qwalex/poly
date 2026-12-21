@@ -56,7 +56,7 @@ PROVIDER_META = [
 ]
 
 START_CASH = 75.0
-MIN_STAKE = 1.0
+MIN_STAKE = 1.05           # единый минимум бумаги и реала (CLOB V2: $1.00 + буфер $0.05)
 MIN_SHARES = 5.0
 STAKE_PCT = 0.02
 MIN_LIQ = 1000.0
@@ -65,7 +65,7 @@ PX_MAX = 0.80
 MAKER_MARGIN = 0.08
 MAKER_MAX_GAP = 0.24       # p − лимитка шире 24¢ на проверке 1/3 убыточно (подбор по нижней границе ROI)
 MAKER_CANCEL_MARGIN = 0.04
-BACKTEST_REV = 3           # смена правила бэктеста: кэш kv_cache без этой ревизии пересчитывается
+BACKTEST_REV = 4           # смена правила бэктеста: ask-only филл, кэш без этой ревизии пересчитывается
 ALLOW_TAKER = False      # тейкер отключён по бэктесту 2/3 -> 1/3 (-40.6% train / -22.7% test)
 TAKER_EDGE = 0.14
 MAX_EDGE_SANITY = 0.32   # >32¢ расхождение с ликвидным рынком — почти всегда смещение станции, пропускаем
@@ -197,11 +197,17 @@ def _cents(v: float) -> float:
     return int(float(v) * 100 + 1e-6) / 100.0
 
 
-def _maker_stake(equity: float, cash: float, limit_px: float) -> float | None:
-    """Ставка мейкер-лимитки: max(2% equity, $1, минимум 5 шаров CLOB)."""
-    base = max(MIN_STAKE, _cents(equity * STAKE_PCT))
-    min_usd = _cents(MIN_SHARES * limit_px)
-    if min_usd / limit_px + 1e-9 < MIN_SHARES:
+def _maker_stake(
+    equity: float,
+    cash: float,
+    limit_px: float,
+    min_stake: float = MIN_STAKE,
+    min_shares: float = MIN_SHARES,
+) -> float | None:
+    """Ставка мейкер-лимитки: max(min_stake, 2% equity, минимум 5 шаров CLOB)."""
+    base = max(float(min_stake), _cents(equity * STAKE_PCT))
+    min_usd = _cents(float(min_shares) * limit_px)
+    if min_usd / limit_px + 1e-9 < float(min_shares):
         min_usd = _cents(min_usd + 0.01)
     need = max(base, min_usd)
     if cash + 1e-9 < need:
@@ -1312,11 +1318,11 @@ class WeatherStore:
                 ask = snap["yes_ask"] if side == "Yes" else snap["no_ask"]
                 lim = float(ord_row["limit_px"])
                 fill_reason = ""
+                # Строго ask-only (с 2026-12-21): на CLOB исполняется только сторона,
+                # которую реально ударили. Падение bid без пересечения ask филлом не считается.
                 if now > float(ord_row["placed_at"]) + 1e-6:
                     if ask is not None and ask <= lim - MAKER_FILL_PENETRATION + 1e-9:
                         fill_reason = "ask_through"
-                    elif bid is not None and bid <= lim - MAKER_FILL_PENETRATION + 1e-9:
-                        fill_reason = "bid_through"
                 if fill_reason:
                     cash, _eq = self._balances(conn)
                     stake = min(float(ord_row["stake"]), _cents(cash))
@@ -1866,9 +1872,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                 bid = s["yes_bid"] if side == "Yes" else s["no_bid"]
                 ask = s["yes_ask"] if side == "Yes" else s["no_ask"]
                 p_now = p_yes if side == "Yes" else (1.0 - p_yes)
-                if (ask is not None and ask <= lim - MAKER_FILL_PENETRATION + 1e-9) or (
-                    bid is not None and bid <= lim - MAKER_FILL_PENETRATION + 1e-9
-                ):
+                if ask is not None and ask <= lim - MAKER_FILL_PENETRATION + 1e-9:
                     pos = (side, lim, p_now)
                     continue
                 if p_now < lim + MAKER_CANCEL_MARGIN - 1e-9:
@@ -2312,6 +2316,9 @@ def _self_check() -> None:
     assert _maker_stake(100.0, 100.0, 0.71) == 3.55
     assert _maker_stake(200.0, 200.0, 0.50) == 4.00
     assert _maker_stake(100.0, 2.00, 0.71) is None
+    # Лимитка 0.20 (5 шаров = $1.00): единый минимум $1.05 проходит как 5.25 шара.
+    assert _maker_stake(40.0, 40.0, 0.20) == 1.05
+    assert _maker_stake(100.0, 100.0, 0.20, min_stake=1.05, min_shares=5.0) == 2.00
 
     p_hit = ensemble_bucket_prob([18.0] * 100, 17.5, 18.5, "C", 0.5, sigma_mult=1.0)
     assert 0.75 < p_hit < 0.92
@@ -2349,9 +2356,14 @@ def _self_check() -> None:
     sample_touch = {**sample, "yes_bid": 0.535, "yes_ask": 0.54}
     r_touch = store.process_cycle([sample_touch], t0 + 150)
     assert r_touch["filled"] == 0
+    # Падение bid без пересечения ask больше не исполняет лимитку (ask-only)
+    sample_bid = {**sample, "yes_bid": 0.52, "yes_ask": 0.56}
+    r_bid = store.process_cycle([sample_bid], t0 + 200)
+    assert r_bid["filled"] == 0
     # Пробой на 1¢ (ask <= 0.53) исполняет лимитку и записывает fill_reason
     sample2 = {**sample, "yes_bid": 0.52, "yes_ask": 0.53}
     r2 = store.process_cycle([sample2], t0 + 300)
+    assert r2["filled"] == 1 and r2["placed"] == 0
     assert r2["filled"] == 1
     # Стоп по смене прогона модели: P_ens рухнул с 0.65 до 0.30, bid = 0.40 -> продажа в bid
     sample3 = {**sample, "p_ens_yes": 0.30, "yes_bid": 0.40, "yes_ask": 0.42}

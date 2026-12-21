@@ -163,6 +163,10 @@ def start_cash(key: str, conn: sqlite3.Connection, override: float | None) -> fl
             from app.pinnacle_live import configured_budget  # type: ignore
 
             return float(configured_budget())
+        if key == "weather-live":
+            from app.weather_live import configured_budget  # type: ignore
+
+            return float(configured_budget())
         if key == "ai-paper":
             from app.ai_paper import START_CASH  # type: ignore
 

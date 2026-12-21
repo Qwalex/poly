@@ -41,7 +41,7 @@ try:
         keep_open_despite_missing,
     )
     from app.perf_metrics import compute_perf
-    from app.poly_fees import FEE_RATE_WEATHER, calc_taker_fee
+    from app.poly_fees import FEE_RATE_WEATHER, calc_taker_fee, taker_sell_net_proceeds
 except ImportError:  # pragma: no cover
     import weather_engine as we
     from live_clob import (
@@ -54,7 +54,7 @@ except ImportError:  # pragma: no cover
         keep_open_despite_missing,
     )
     from perf_metrics import compute_perf
-    from poly_fees import FEE_RATE_WEATHER, calc_taker_fee
+    from poly_fees import FEE_RATE_WEATHER, calc_taker_fee, taker_sell_net_proceeds
 
 log = logging.getLogger("app.weather_live")
 
@@ -65,10 +65,17 @@ SYNC_INTERVAL_SEC = 1.0
 WALLET_SYNC_SEC = 60.0
 EQUITY_INTERVAL_SEC = 30.0
 SETTLE_INTERVAL_SEC = 30.0
+BOOK_REFRESH_SEC = 15.0
 SNAPSHOT_POLL_SEC = 2.0
-SNAPSHOT_STALE_SEC = 900.0
+SNAPSHOT_STALE_SEC = 600.0        # 2 × POLL_INTERVAL бумаги: старый снимок -> risk-only
 ORDER_MATCH_AFTER_CANCEL_SEC = 1800.0
 MATCH_RECHECK_SEC = 20.0
+REDEEM_INTERVAL_SEC = 120.0
+CANCEL_ALERT_EVERY = 3             # после стольких неподтверждённых отмен подряд — Telegram-алерт
+STOP_MAX_FAILURES = 5              # после N подряд неудач FAK-стопа по токену — алерт и пауза стопа
+STOP_PRICE_REVIEW_GAP = 0.20       # просадка живого bid от p_ens_entry между снимками — событие price_review
+WALLET_IDLE_TOLERANCE = 0.50      # свободный USDC сверх суммы открытых лимиток считается неиспользованным
+MIN_STAKE_REAL = max(float(MIN_STAKE), float(we.MIN_STAKE))
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED: set[str] = set()
@@ -207,6 +214,36 @@ def _source_outcomes(source_path: Path, condition_ids: list[str]) -> dict[str, s
         conn.close()
 
 
+def _market_redeemable(condition_id: str) -> bool | None:
+    """Доступен ли выкуп по resolved-рынку Polymarket (CLOB). None — ответ не получен.
+
+    Проверено на живом CLOB 2026-12-21: поля `redeemable` в ответе нет, но есть
+    `closed` и `tokens[].winner`. Если поле появится — используем его, иначе
+    считаем рынок готовым к выкупу при closed + наличии победителя.
+    """
+    if not condition_id:
+        return None
+    try:
+        r = httpx.get(
+            f"https://clob.polymarket.com/markets/{condition_id}",
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            timeout=8.0,
+            trust_env=False,
+        )
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        if not isinstance(data, dict):
+            return None
+        if "redeemable" in data:
+            return bool(data.get("redeemable"))
+        if not data.get("closed"):
+            return False
+        return any(bool(t.get("winner")) for t in (data.get("tokens") or []) if isinstance(t, dict))
+    except Exception:
+        return None
+
+
 def _fetch_resolution(condition_id: str) -> dict[str, float] | None:
     """Запасной резолв по CLOB (если бумажный сборщик ещё не записал outcome)."""
     if not condition_id:
@@ -252,10 +289,24 @@ class WeatherLiveBook:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = _lock_for(self.path)
         self._executor = executor
+        self._use_wallet_budget = executor is None
         self.sync_healthy = True
+        self.risk_mode = False
+        self.risk_since: str | None = None
         self._latest_rows: dict[str, dict] = {}
         self._latest_snapshot_ts: float | None = None
         self._match_checked: dict[str, float] = {}
+        self._redeem_checked: dict[str, float] = {}
+        self._redeem_state: dict[str, bool] = {}
+        self._risk_at = 0.0
+        self._risk_armed_at = 0.0
+        self._stop_attempt_at: dict[str, float] = {}
+        self._stop_cooldown_sec = 10.0
+        self._stop_failures: dict[str, int] = {}
+        self._stop_alerted: set[str] = set()
+        self._price_review_at: dict[str, float] = {}
+        self._last_budget_alert: float | None = None
+        self._price_review_since: dict[str, float] = {}
         key = str(self.path.resolve())
         with _INIT_LOCK:
             need_init = key not in _INITIALIZED
@@ -263,6 +314,14 @@ class WeatherLiveBook:
             self._init()
             with _INIT_LOCK:
                 _INITIALIZED.add(key)
+        try:
+            self.risk_mode = self._read_risk_mode()
+            with self._lock, self._connect(readonly=True) as conn:
+                row = conn.execute("select risk_since from config where id = 1").fetchone()
+                self.risk_since = str(row["risk_since"]) if row and row["risk_since"] else None
+        except Exception:
+            self.risk_mode = False
+            self.risk_since = None
 
     @staticmethod
     def _connect_file(path: Path, readonly: bool = False) -> sqlite3.Connection:
@@ -291,7 +350,12 @@ class WeatherLiveBook:
                   wallet_balance real,
                   wallet_allowance real,
                   wallet_checked_at text,
-                  last_error text not null default ''
+                  last_error text not null default '',
+                  risk_mode integer not null default 0,
+                  risk_since text,
+                  cancel_errors integer not null default 0,
+                  redeemable text not null default '',
+                  redeem_checked_at text
                 );
                 create table if not exists positions (
                   token_id text primary key,
@@ -375,6 +439,17 @@ class WeatherLiveBook:
                 create index if not exists wl_events_idx on events_log(id desc);
                 """
             )
+            # Мягкая миграция старых баз: новые поля не переписывают закрытые позиции.
+            cols = {str(r["name"]) for r in conn.execute("pragma table_info(config)")}
+            for name, ddl in (
+                ("risk_mode", "alter table config add column risk_mode integer not null default 0"),
+                ("risk_since", "alter table config add column risk_since text"),
+                ("cancel_errors", "alter table config add column cancel_errors integer not null default 0"),
+                ("redeemable", "alter table config add column redeemable text not null default ''"),
+                ("redeem_checked_at", "alter table config add column redeem_checked_at text"),
+            ):
+                if name not in cols:
+                    conn.execute(ddl)
             now = _now_iso()
             conn.execute(
                 "insert or ignore into config (id, enabled, budget, started_at) values (1, 0, ?, ?)",
@@ -395,6 +470,42 @@ class WeatherLiveBook:
 
     def _cfg(self, conn: sqlite3.Connection) -> dict:
         return dict(conn.execute("select * from config where id = 1").fetchone())
+
+    def sync_budget(self) -> dict:
+        """Подтягивает config.budget из WEATHER_LIVE_BUDGET, не трогая позиции и статистику."""
+        want = configured_budget()
+        changed = False
+        old = None
+        with self._lock, self._connect() as conn:
+            cfg = self._cfg(conn)
+            old = float(cfg["budget"])
+            if abs(want - old) > 1e-9:
+                conn.execute("update config set budget = ? where id = 1", (want,))
+                self._log_event_conn(
+                    conn, "budget",
+                    f"лимит стратегии изменён {old:.2f} -> {want:.2f} $ (WEATHER_LIVE_BUDGET)",
+                )
+                changed = True
+            open_cost = float(
+                conn.execute(
+                    "select coalesce(sum(stake + coalesce(fee, 0)), 0) from positions where status = 'open'"
+                ).fetchone()[0]
+                or 0.0
+            )
+            closed_pnl = float(
+                conn.execute(
+                    "select coalesce(sum(pnl), 0) from positions where status = 'closed'"
+                ).fetchone()[0]
+                or 0.0
+            )
+        return {
+            "old": round(old, 2),
+            "budget": round(want, 2),
+            "changed": changed,
+            "configured": round(want, 2),
+            "openCost": round(open_cost, 2),
+            "closedPnl": round(closed_pnl, 2),
+        }
 
     def _log_event_conn(
         self, conn: sqlite3.Connection, kind: str, detail: str, condition_id: str = ""
@@ -429,6 +540,24 @@ class WeatherLiveBook:
         equity = max(0.0, cash + open_val)
         return cash, equity, open_cost, open_val
 
+    def _effective_budget_conn(self, conn: sqlite3.Connection) -> float:
+        """Фактически выделенный капитал: min(бюджет, USDC кошелька + стоимость открытых позиций)."""
+        cfg = self._cfg(conn)
+        budget = float(cfg["budget"])
+        if not self._use_wallet_budget:
+            return budget
+        wb = cfg.get("wallet_balance")
+        if wb is None or not math.isfinite(float(wb)):
+            return budget
+        _cash, _equity, open_cost, _open_val = self._account(conn)
+        allocated = max(0.0, float(wb)) + max(0.0, open_cost)
+        return max(0.0, min(budget, allocated))
+
+    def _risk_equity_conn(self, conn: sqlite3.Connection) -> float:
+        """Equity для лимитов риска: не выше фактически доступного капитала."""
+        _cash, equity, _oc, _ov = self._account(conn)
+        return max(0.0, min(equity, self._effective_budget_conn(conn)))
+
     def _available_cash_conn(self, conn: sqlite3.Connection) -> float:
         budget_cash, _equity, _oc, _ov = self._account(conn)
         cfg = self._cfg(conn)
@@ -439,11 +568,70 @@ class WeatherLiveBook:
             ).fetchone()[0]
             or 0.0
         )
-        eff_budget = max(0.0, budget_cash - ord_locked)
+        eff_budget = max(0.0, min(budget_cash, self._effective_budget_conn(conn)) - ord_locked)
         wb = cfg.get("wallet_balance")
-        if wb is not None and math.isfinite(float(wb)):
+        if self._use_wallet_budget and wb is not None and math.isfinite(float(wb)):
             return max(0.0, min(eff_budget, max(0.0, float(wb) - ord_locked)))
         return eff_budget
+
+    def _other_account_books_active(self) -> list[str]:
+        """Другие живые книги на том же кошельке _3, которые сейчас включены.
+
+        Архивный live_copy_2 (justdance) намеренно не проверяется: цикл для него
+        убран из main.py, а его флаг enabled=1 остался в архивной базе — он не торговый.
+        """
+        # momoney_live не запускается из main.py (кошелёк _3 закреплён за погодой);
+        # проверка оставлена на случай, если книгу включат вручную через API/скрипт.
+        active: list[str] = []
+        own = self.path.resolve()
+        folder = self.path.parent
+        path = folder / "momoney_live.sqlite"
+        if not path.exists():
+            return active
+        try:
+            if path.resolve() == own:
+                return active
+            conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True, timeout=3)
+            try:
+                row = conn.execute("select enabled from config where id = 1").fetchone()
+            finally:
+                conn.close()
+            if row is not None and int(row[0] or 0) == 1:
+                active.append("momoney_live")
+        except Exception:
+            pass
+        return active
+
+    def _wallet_guard_reason_conn(self, conn: sqlite3.Connection) -> str:
+        """Причина, по которой новые входы запрещены (другой счёт, нет баланса или блокировка по плану)."""
+        cfg = self._cfg(conn)
+        budget = float(cfg["budget"])
+        wb = cfg.get("wallet_balance")
+        _cash, _equity, open_cost, _open_val = self._account(conn)
+        others = self._other_account_books_active()
+        if others:
+            return "на кошельке _3 включена другая книга: " + ", ".join(others)
+        if wb is None or not math.isfinite(float(wb)):
+            return ""
+        if float(wb) + max(0.0, open_cost) < budget - WALLET_IDLE_TOLERANCE:
+            return (
+                f"кошелёк: свободно ${float(wb):.2f} + в позициях ${open_cost:.2f} "
+                f"< бюджета ${budget:.2f} (нехватка ${self._wallet_shortfall_conn(conn):.2f})"
+            )
+        return ""
+
+    def _set_risk_mode_conn(self, conn: sqlite3.Connection, active: bool) -> None:
+        conn.execute("update config set risk_mode = ? where id = 1", (1 if active else 0,))
+        self.risk_mode = bool(active)
+
+    def _wallet_shortfall_conn(self, conn: sqlite3.Connection) -> float:
+        cfg = self._cfg(conn)
+        budget = float(cfg["budget"])
+        wb = cfg.get("wallet_balance")
+        if wb is None or not math.isfinite(float(wb)):
+            return 0.0
+        _cash, _equity, open_cost, _open_val = self._account(conn)
+        return round(max(0.0, budget - (max(0.0, float(wb)) + max(0.0, open_cost))), 2)
 
     def _snapshot_equity_conn(self, conn: sqlite3.Connection) -> None:
         cfg = self._cfg(conn)
@@ -466,12 +654,22 @@ class WeatherLiveBook:
         with self._lock, self._connect(readonly=True) as conn:
             return bool(int(self._cfg(conn)["enabled"]))
 
+    def _read_risk_mode(self) -> bool:
+        with self._lock, self._connect(readonly=True) as conn:
+            return bool(int(self._cfg(conn).get("risk_mode") or 0))
+
     def set_enabled(self, enabled: bool) -> dict:
         cancelled = 0
+        if enabled:
+            # Лимит из .env применяется до включения, иначе старый config.budget может сразу
+            # заблокировать входы расхождением с кошельком.
+            self.sync_budget()
         if not enabled:
             cancelled = self.cancel_all_open_orders("пауза реальной торговли")
         with self._lock, self._connect() as conn:
             conn.execute("update config set enabled = ? where id = 1", (1 if enabled else 0,))
+            # risk_mode снимается только следующим свежим снимком в apply_snapshot_cycle:
+            # ручное включение при устаревшем weather.sqlite не должно на секунды открывать входы.
             if enabled and conn.execute("select 1 from equity limit 1 offset 1").fetchone() is None:
                 # «Сброс статистики»: первая запись новой сессии начинается с текущего момента,
                 # стартовая кривая остаётся одна точка равенства бюджета.
@@ -488,40 +686,350 @@ class WeatherLiveBook:
     def refresh_wallet(self) -> dict:
         info = self._exec().balance_now()
         now = _now_iso()
+        guard = ""
         with self._lock, self._connect() as conn:
             if info.get("ok"):
                 conn.execute(
                     """update config set wallet_balance = ?, wallet_allowance = ?,
-                       wallet_checked_at = ?, last_error = '' where id = 1""",
+                       wallet_checked_at = ? where id = 1""",
                     (float(info["balance"]), float(info.get("allowance") or 0.0), now),
                 )
+                guard = self._wallet_guard_reason_conn(conn)
+                if guard:
+                    conn.execute("update config set last_error = ? where id = 1", (_safe_text(guard),))
+                else:
+                    # Причина блокировки ушла (пополнили кошелёк/выкупили шары) — старый
+                    # guard-текст в last_error не должен висеть.
+                    prev_err = str(self._cfg(conn).get("last_error") or "")
+                    if prev_err.startswith(("кошелёк:", "на кошельке _3 включена")):
+                        conn.execute("update config set last_error = '' where id = 1")
+                if guard and (
+                    self._last_budget_alert is None
+                    or time.time() - self._last_budget_alert >= 3600.0
+                ):
+                    self._last_budget_alert = time.time()
+                    _ping(f"[Реал погода] входы заблокированы: {guard}")
             else:
                 conn.execute(
                     "update config set wallet_checked_at = ?, last_error = ? where id = 1",
                     (now, _safe_text(info.get("message") or "wallet check failed")),
                 )
+        if guard:
+            return {**info, "guard": guard, "walletBalance": info.get("balance"), "message": guard}
         return info
 
+    def _redeem_tokens_for_cid(self, cid: str) -> list[str]:
+        with self._lock, self._connect(readonly=True) as conn:
+            return [
+                str(r["token_id"])
+                for r in conn.execute(
+                    """select token_id from positions
+                       where condition_id = ? and status = 'closed'
+                         and close_reason = 'resolved_win'""",
+                    (str(cid),),
+                ).fetchall()
+            ]
+
+    def _redeem_holding_shares(self, cid: str) -> float | None:
+        """Сколько выигравших шаров этого рынка реально ещё на кошельке. None — не проверить."""
+        ex = self._exec()
+        if not hasattr(ex, "conditional_balance"):
+            return None
+        tokens = self._redeem_tokens_for_cid(cid)
+        if not tokens:
+            return None
+        held = 0.0
+        readable = False
+        for token in tokens:
+            try:
+                bal = ex.conditional_balance(token)
+            except Exception:
+                bal = None
+            if bal is None:
+                continue
+            readable = True
+            held += max(0.0, float(bal))
+        return held if readable else None
+
+    def prune_redeemable(self) -> list[str]:
+        """Убирает из списка выкупа рынки, где шары уже не на кошельке (выкуплены вручную)."""
+        with self._lock, self._connect(readonly=True) as conn:
+            stored = [c for c in str(self._cfg(conn).get("redeemable") or "").split(",") if c]
+        if not stored:
+            return []
+        keep: list[str] = []
+        for cid in stored:
+            held = self._redeem_holding_shares(cid)
+            if held is None or held > 0.05:
+                keep.append(cid)
+        dropped = [c for c in stored if c not in keep]
+        for cid in dropped:
+            self._redeem_state.pop(cid, None)
+        if keep != stored:
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    "update config set redeemable = ?, redeem_checked_at = ? where id = 1",
+                    (",".join(keep), _now_iso()),
+                )
+        return keep
+
     def cancel_all_open_orders(self, reason: str = "отмена всех ордеров") -> int:
+        """Снять открытые лимитки и отметить снятыми только подтверждённые биржей."""
         with self._lock, self._connect(readonly=True) as conn:
             rows = [dict(r) for r in conn.execute("select * from live_orders where status = 'open'").fetchall()]
         if not rows:
             return 0
-        res = self._exec().cancel_all()
+        ex = self._exec()
+        cancel_ids = [str(r.get("order_id") or "") for r in rows if r.get("order_id")]
+        still_open: set[str] | None = None
+        if cancel_ids:
+            if hasattr(ex, "confirm_cancelled"):
+                still_open = ex.confirm_cancelled(cancel_ids)
+                if still_open is None:
+                    still_open = {oid.lower() for oid in cancel_ids}
+            else:
+                for oid in cancel_ids:
+                    ex.cancel_order(oid)
+                still_open = {oid.lower() for oid in cancel_ids}
+        # Неподтверждённые заявки всё ещё могут стоять на бирже: строку не закрываем.
+        confirmed = {oid.lower() for oid in cancel_ids}
+        if still_open is not None:
+            confirmed -= {str(oid).lower() for oid in still_open}
         cancelled = 0
+        failed: list[str] = []
         with self._lock, self._connect() as conn:
             for row in rows:
+                oid = str(row.get("order_id") or "")
+                if not oid or oid.lower() not in confirmed:
+                    failed.append(oid[:12] or f"#{row['id']}")
+                    continue
                 conn.execute(
                     "update live_orders set status = 'cancelled', reason = ?, updated_at = ? where id = ? and status = 'open'",
                     (reason, _now_iso(), row["id"]),
                 )
                 cancelled += 1
-            if not res.get("ok"):
-                conn.execute("update config set last_error = ? where id = 1", (_safe_text(res.get("reason")),))
-            self._log_event_conn(conn, "cancel_all", f"{reason} (снято {cancelled})")
+            if failed:
+                prev = int(self._cfg(conn).get("cancel_errors") or 0)
+                total = prev + len(failed)
+                conn.execute(
+                    "update config set last_error = ?, cancel_errors = cancel_errors + ? where id = 1",
+                    (_safe_text(f"отмена не подтверждена: {', '.join(failed)}"), len(failed)),
+                )
+                if prev // CANCEL_ALERT_EVERY != total // CANCEL_ALERT_EVERY:
+                    _ping(
+                        f"[Реал погода] отмена не подтверждена биржей: {len(failed)} заявок "
+                        f"(всего {total}); повторных заявок нет, проверьте стакан"
+                    )
+            else:
+                conn.execute("update config set cancel_errors = 0 where id = 1")
+            self._log_event_conn(
+                conn, "cancel_all",
+                f"{reason} (снято {cancelled}, не подтверждено {len(failed)})",
+            )
+        if cancel_ids:
+            try:
+                self.sync_orders_and_fills()
+            except Exception:
+                log.warning("weather_live: sync после cancel_all не удался", exc_info=True)
         return cancelled
 
     # ---------- Учёт филлов: один филл CLOB не пишется дважды ----------
+
+    def _open_orders_for_token(self, token_id: str) -> list[dict]:
+        with self._lock, self._connect(readonly=True) as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "select * from live_orders where status = 'open' and token_id = ?",
+                    (str(token_id),),
+                ).fetchall()
+            ]
+
+    def _quote_one(self, token: str) -> dict:
+        """Живые bid/ask одного токена: через исполнитель, иначе общий CLOB-клиент."""
+        ex = self._exec()
+        try:
+            if hasattr(ex, "fetch_quotes"):
+                return ex.fetch_quotes([token]).get(token) or {}
+        except Exception:
+            return {}
+        try:
+            from app.copytrade import fetch_clob_quotes
+            return fetch_clob_quotes([token]).get(token) or {}
+        except Exception:
+            return {}
+
+    def _execute_stop(self, pos: dict, now: float, fresh: dict | None = None) -> dict:
+        """Стоп-продажа FAK SELL по живому bid, с комиссией тейкера SELL в PnL."""
+        ex = self._exec()
+        token = str(pos["token_id"])
+        now_ts = time.time()
+        if self._stop_failures.get(token, 0) >= STOP_MAX_FAILURES:
+            return {"stopped": False, "err": "стоп на паузе после повторных отказов"}
+        if now_ts - self._stop_attempt_at.get(token, 0.0) < self._stop_cooldown_sec:
+            return {"stopped": False}
+        self._stop_attempt_at[token] = now_ts
+        with self._lock, self._connect(readonly=True) as conn:
+            cur = conn.execute(
+                "select * from positions where token_id = ? and status = 'open'", (token,)
+            ).fetchone()
+        if cur is None:
+            return {"stopped": False}
+        pos_sh = float(cur["shares"])
+        book_sh = pos_sh
+        q = fresh if fresh is not None else self._quote_one(token)
+        fresh_bid = q.get("bid")
+        ask_now = q.get("ask")
+        if fresh_bid is not None and not (0 < float(fresh_bid) < 1):
+            fresh_bid = None
+        if ask_now is not None and not (0 < float(ask_now) < 1):
+            ask_now = None
+        p_now = float(
+            pos.get("p_now")
+            if pos.get("p_now") is not None
+            else (cur["p_ens_now"] if cur["p_ens_now"] is not None else cur["p_ens_entry"])
+        )
+        # Стоп решается по живому bid. В risk-only без живой котировки остаётся
+        # последний известный bid из снимка — но только если он был в позиции.
+        bid_for_rule = fresh_bid if fresh_bid is not None else (
+            pos.get("bid") if pos.get("risk_only") else None
+        )
+        if (
+            bid_for_rule is None
+            or float(bid_for_rule) < 0.05
+            or (float(cur["p_ens_entry"]) - p_now) < we.STOP_PROB_DROP - 1e-9
+            or p_now > float(bid_for_rule) - we.STOP_BID_MARGIN + 1e-9
+        ):
+            return {"stopped": False}
+        min_px = float(bid_for_rule)
+        if min_px < 0.01:
+            return {"stopped": False}
+        if fresh_bid is not None and ask_now is not None:
+            mk_now = (float(fresh_bid) + float(ask_now)) / 2.0
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    "update positions set mark = ?, p_ens_now = ? where token_id = ? and status = 'open'",
+                    (float(mk_now), round(p_now, 4), token),
+                )
+        fail_key = token
+        # Перед FAK SELL продаём min(книга, баланс токена на кошельке): остаток книги не теряем.
+        # Баланс читает сам market_sell_fak; если он недоступен — продаём по книге.
+        if hasattr(ex, "conditional_balance"):
+            bal = ex.conditional_balance(token)
+            if bal is not None:
+                if float(bal) <= 0.05:
+                    return {"stopped": False, "err": f"на кошельке нет акций ({float(bal):.4f})"}
+                book_sh = round(min(book_sh, float(bal)), 4)
+                if book_sh <= 0.01:
+                    return {"stopped": False}
+        res_s = ex.market_sell_fak(token, book_sh, min_px)
+        if not res_s.get("ok"):
+            sold_part = float(res_s.get("shares") or 0.0)
+            if sold_part <= 0.05:
+                err = _safe_text(res_s.get("reason") or res_s.get("status") or "stop sell failed")
+                failures = self._stop_failures.get(fail_key, 0) + 1
+                self._stop_failures[fail_key] = failures
+                if failures >= STOP_MAX_FAILURES and fail_key not in self._stop_alerted:
+                    self._stop_alerted.add(fail_key)
+                    _ping(
+                        f"[Реал погода] стоп {token[:12]}… не исполняется {failures} раз подряд: {err}"
+                    )
+                return {"stopped": False, "err": err}
+            # FAK мог продать часть и ответить без ok: закрываем только фактически проданные шары.
+            res_s = {**res_s, "ok": True}
+        self._stop_failures.pop(fail_key, None)
+        self._stop_alerted.discard(fail_key)
+        gross = float(res_s.get("proceeds_usd") or 0.0)
+        cpx = float(res_s.get("fill_price") or min_px)
+        sold = min(book_sh, float(res_s.get("shares") or book_sh))
+        if sold <= 0.05:
+            return {"stopped": False}
+        # Комиссия тейкера SELL: та же формула, что у бумаги (taker_sell_net_proceeds).
+        proceeds, sell_fee = taker_sell_net_proceeds(sold, cpx, FEE_RATE_WEATHER)
+        if gross > 0 and round(gross, 4) < round(proceeds, 4):
+            log.warning(
+                "weather_live: proceeds_usd %.5f < net %.5f — биржа вернула gross?",
+                gross, proceeds,
+            )
+        stake0 = float(cur["stake"])
+        fee0 = float(cur["fee"] or 0.0)
+        part = (sold / pos_sh) if pos_sh > 1e-9 else 1.0
+        cost = stake0 * part
+        fee_part = fee0 * part
+        pnl = proceeds - cost - fee_part
+        partial = sold + 0.05 < pos_sh
+        with self._lock, self._connect() as conn:
+            if partial:
+                remain_sh = pos_sh - sold
+                remain_px = (stake0 - cost) / remain_sh if remain_sh > 1e-9 else cpx
+                slice_id = f"{token}:stop:{res_s.get('order_id') or int(now * 1000)}"
+                conn.execute(
+                    """insert or ignore into positions (
+                         token_id, condition_id, event_key, city, city_key, target_date,
+                         bucket_label, title, side, p_ens_entry, p_ens_now, price,
+                         shares, stake, fee, mark, opened_at, status, closed_at,
+                         close_price, pnl, close_reason, order_id
+                       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?, ?, ?, ?)""",
+                    (
+                        slice_id,
+                        cur["condition_id"],
+                        cur["event_key"],
+                        cur["city"],
+                        cur["city_key"],
+                        cur["target_date"],
+                        cur["bucket_label"],
+                        cur["title"],
+                        cur["side"],
+                        cur["p_ens_entry"],
+                        cur["p_ens_now"],
+                        cpx,
+                        sold,
+                        cost,
+                        fee_part + sell_fee,
+                        cpx,
+                        cur["opened_at"],
+                        _now_iso(),
+                        cpx,
+                        pnl,
+                        "model_stop",
+                        str(res_s.get("order_id") or ""),
+                    ),
+                )
+                conn.execute(
+                    """update positions set shares = ?, stake = ?, fee = ?, price = ?, mark = ?
+                       where token_id = ? and status = 'open'""",
+                    (
+                        remain_sh,
+                        max(0.0, stake0 - cost),
+                        max(0.0, fee0 - fee_part),
+                        remain_px,
+                        cpx,
+                        token,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """update positions
+                       set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, fee = ?, close_reason = ?, mark = ?
+                       where token_id = ? and status = 'open'""",
+                    (_now_iso(), cpx, pnl, fee_part + sell_fee, "model_stop", cpx, token),
+                )
+            self._log_event_conn(
+                conn,
+                "stop_sell",
+                f"{cur['side']} {cur['bucket_label']} @{cpx:.2f} ({pnl:+.2f}$)" + (" частично" if partial else ""),
+                str(cur["condition_id"]),
+            )
+            self._snapshot_equity_conn(conn)
+        _ping(
+            f"[Реал погода] {cur['city']} · {cur['bucket_label']}: СТОП-продажа "
+            f"{str(cur['side']).upper()} @{cpx:.2f} ({pnl:+.2f} $)"
+        )
+        return {
+            "stopped": True,
+            "event": f"stop-sell {cur['side']} @{cpx:.2f} ({pnl:+.2f}$)" + (" частично" if partial else ""),
+            "pnl": pnl,
+        }
 
     def _p_side(self, condition_id: str, side: str, fallback: float) -> float:
         row = self._latest_rows.get(condition_id)
@@ -821,11 +1329,165 @@ class WeatherLiveBook:
         if ts is not None:
             self._latest_snapshot_ts = float(ts)
 
-    def apply_snapshot_cycle(self, rows: list[dict], now: float) -> dict:
-        """Переоценка, стопы, отмена ушедших лимиток и новые мейкер-входы по снимку."""
+    def enter_risk_mode(self, age: float | None) -> bool:
+        """Переход в risk-only: фиксируем причину, снимаем лимитки, оповещаем один раз.
+
+        Возвращает True при первом переходе (нужно провести risk-only цикл).
+        """
+        reason = (
+            "снимок weather.sqlite не найден"
+            if age is None
+            else f"снимок weather.sqlite устарел на {age:.0f} с (> {SNAPSHOT_STALE_SEC:.0f} с)"
+        )
+        with self._lock, self._connect() as conn:
+            first = not bool(int(self._cfg(conn).get("risk_mode") or 0))
+            if first:
+                self._set_risk_mode_conn(conn, True)
+                self.risk_since = _now_iso()
+                conn.execute(
+                    "update config set last_error = ?, risk_since = ? where id = 1",
+                    (_safe_text(reason), self.risk_since),
+                )
+                self._log_event_conn(conn, "risk_mode", reason)
+            else:
+                raw_since = conn.execute("select risk_since from config where id = 1").fetchone()
+                self.risk_since = str(raw_since["risk_since"]) if raw_since and raw_since["risk_since"] else self.risk_since
+        if first:
+            self._risk_armed_at = time.time()
+            _ping(f"[Реал погода] риск-режим: {reason}; новые входы запрещены, открытые лимитки снимаются")
+            try:
+                self.cancel_all_open_orders("risk-only: снимок устарел")
+            except Exception:
+                log.warning("weather_live: отмена лимиток в risk-only не удалась", exc_info=True)
+        return first
+
+    def refresh_marks_and_risk(self, now: float) -> dict:
+        """Между снимками модели: живой mark, свежий bid для стопа и сверка токенов кошелька."""
+        with self._lock, self._connect(readonly=True) as conn:
+            opens = [dict(r) for r in conn.execute("select * from positions where status = 'open'").fetchall()]
+            enabled = bool(int(self._cfg(conn)["enabled"]))
+        if not opens or not enabled:
+            return {"updated": 0, "stops": 0, "reconciled": 0}
+        ex = self._exec()
+        tokens = list(dict.fromkeys(str(p["token_id"]) for p in opens if p.get("token_id")))
+        try:
+            quotes = ex.fetch_quotes(tokens) if hasattr(ex, "fetch_quotes") else {}
+        except Exception:
+            quotes = {}
+        if not quotes:
+            return {"updated": 0, "stops": 0, "reconciled": 0}
+        stops: list[dict] = []
+        updated = 0
+        mismatches: list[str] = []
+        price_reviews: list[dict] = []
+        with self._lock, self._connect() as conn:
+            for pos in opens:
+                token = str(pos["token_id"])
+                q = quotes.get(token) or {}
+                bid = q.get("bid")
+                ask = q.get("ask")
+                if bid is None or ask is None or not (0 < float(bid) < 1) or not (0 < float(ask) < 1):
+                    continue
+                p_now = float(pos["p_ens_now"]) if pos.get("p_ens_now") is not None else float(pos["p_ens_entry"])
+                mk = (float(bid) + float(ask)) / 2.0
+                conn.execute(
+                    "update positions set mark = ? where token_id = ? and status = 'open'",
+                    (float(mk), token),
+                )
+                updated += 1
+                if (
+                    float(bid) >= 0.05
+                    and (float(pos["p_ens_entry"]) - p_now) >= we.STOP_PROB_DROP - 1e-9
+                    and p_now <= float(bid) - we.STOP_BID_MARGIN + 1e-9
+                ):
+                    stops.append({**pos, "bid": float(bid), "p_now": round(p_now, 4)})
+                elif (
+                    float(bid) >= 0.05
+                    and (float(pos["p_ens_entry"]) - float(bid)) >= STOP_PRICE_REVIEW_GAP - 1e-9
+                    and (float(pos["p_ens_entry"]) - p_now) < we.STOP_PROB_DROP - 1e-9
+                ):
+                    # Модель ещё не пересчиталась (снимок раз в 5 мин), а рынок уже резко
+                    # против нас: фиксируем событие для замера задержки, правила входа не меняем.
+                    self._price_review_since.setdefault(token, now)
+                    price_reviews.append({
+                        **pos, "bid": float(bid), "p_now": round(p_now, 4),
+                        "since": round(self._price_review_since[token], 1),
+                    })
+            # Сверка позиций книги с балансом токенов на кошельке.
+            if hasattr(ex, "conditional_balance"):
+                for pos in opens:
+                    token = str(pos["token_id"])
+                    bal = ex.conditional_balance(token)
+                    if bal is None:
+                        continue
+                    diff = float(bal) - float(pos["shares"])
+                    if abs(diff) > 0.05:
+                        mismatches.append(f"{pos['city']} {pos['bucket_label']}: книга {float(pos['shares']):.2f}, кошелёк {float(bal):.2f}")
+            if mismatches:
+                note = _safe_text("расхождение токенов: " + "; ".join(mismatches))
+                conn.execute("update config set last_error = ? where id = 1", (note,))
+                self._log_event_conn(conn, "reconcile", note)
+            else:
+                cur_err = str(self._cfg(conn).get("last_error") or "")
+                if cur_err.startswith("расхождение токенов"):
+                    conn.execute("update config set last_error = '' where id = 1")
+            # Успешный филл/стоп снимает отметку ожидания разворота.
+            open_tokens = {str(p["token_id"]) for p in opens}
+            for token in list(self._price_review_since):
+                if token not in open_tokens:
+                    self._price_review_since.pop(token, None)
+        stops_done = 0
+        risk = bool(int(self._cfg_now_safe("risk_mode") or 0))
+        for pos in stops:
+            q = quotes.get(str(pos["token_id"])) or {}
+            res = self._execute_stop({**pos, "risk_only": risk}, now, fresh=q)
+            if res.get("stopped"):
+                stops_done += 1
+                self._price_review_since.pop(str(pos["token_id"]), None)
+        logged_reviews = 0
+        for pos in price_reviews:
+            token = str(pos["token_id"])
+            if now - self._price_review_at.get(token, 0.0) < 300.0:
+                continue
+            self._price_review_at[token] = now
+            logged_reviews += 1
+            with self._lock, self._connect() as conn:
+                self._log_event_conn(
+                    conn, "price_review",
+                    f"{pos['side']} {pos['city']} {pos['bucket_label']}: bid {float(pos['bid']):.2f} "
+                    f"при P_ens {float(pos['p_now']):.3f} (вход {float(pos['p_ens_entry']):.3f}), "
+                    f"модель ещё не развернулась, ждёт {max(0.0, now - float(pos.get('since') or now)):.0f} с",
+                    str(pos.get("condition_id") or ""),
+                )
+        return {
+            "updated": updated,
+            "stops": stops_done,
+            "reconciled": len(opens) if mismatches else 0,
+            "priceReviews": logged_reviews,
+        }
+
+    def _cfg_now_safe(self, key: str) -> Any:
+        try:
+            with self._lock, self._connect(readonly=True) as conn:
+                return self._cfg(conn).get(key)
+        except Exception:
+            return None
+
+    def apply_snapshot_cycle(
+        self, rows: list[dict], now: float, risk_only: bool = False
+    ) -> dict:
+        """Переоценка, стопы, отмена ушедших лимиток и новые мейкер-входы по снимку.
+
+        risk_only=True (устаревший/пропавший снимок): открытые лимитки снимаются,
+        новые входы запрещены, открытые позиции проверяются стопом по последнему
+        известному P_ens и живому bid. Остальные решения не меняются.
+        """
         now_iso = _now_iso()
         rows_by_cid = {str(r["condition_id"]): r for r in rows}
-        self._latest_rows = rows_by_cid
+        if rows_by_cid:
+            self._latest_rows = rows_by_cid
+        elif self._latest_rows:
+            rows_by_cid = dict(self._latest_rows)
         events: list[str] = []
         cancelled = stops = placed = 0
 
@@ -844,6 +1506,14 @@ class WeatherLiveBook:
         with self._lock, self._connect() as conn:
             cfg = self._cfg(conn)
             enabled = bool(int(cfg["enabled"]))
+            if not risk_only and bool(int(cfg.get("risk_mode") or 0)):
+                # Свежий снимок вернулся — риск-режим снимается, новые входы снова разрешены.
+                self._set_risk_mode_conn(conn, False)
+                self.risk_since = None
+                conn.execute("update config set risk_since = null where id = 1")
+                if str(cfg.get("last_error") or "").startswith("снимок weather.sqlite"):
+                    conn.execute("update config set last_error = '' where id = 1")
+                self._log_event_conn(conn, "risk_mode", "свежий снимок вернулся, risk-only снят")
             open_positions = [
                 dict(r) for r in conn.execute("select * from positions where status = 'open'").fetchall()
             ]
@@ -869,6 +1539,12 @@ class WeatherLiveBook:
                     pos["mark"] = float(mk)
                 if not enabled:
                     continue
+                if risk_only:
+                    # Снимок устарел: стоп решается в сетевой фазе по живому bid и последнему P_ens.
+                    if (float(pos["p_ens_entry"]) - p_now) >= we.STOP_PROB_DROP:
+                        plan_stops.append({**pos, "bid": float(bid) if bid is not None else None,
+                                           "p_now": round(p_now, 4), "risk_only": True})
+                    continue
                 if (
                     bid is not None
                     and float(bid) >= 0.05
@@ -878,12 +1554,15 @@ class WeatherLiveBook:
                     plan_stops.append({**pos, "bid": float(bid), "p_now": round(p_now, 4)})
 
             # 2. Отмена лимиток, которые модель уже не поддерживает.
+            cancel_errors = 0
             for order in open_orders:
                 cid = str(order["condition_id"])
                 row = rows_by_cid.get(cid)
                 reason = ""
                 if not enabled:
                     reason = "пауза реальной торговли"
+                elif risk_only:
+                    reason = "снимок устарел (risk-only)"
                 elif row is None:
                     reason = "нет котировки в последнем снимке"
                 elif row.get("outcome") in ("Yes", "No", "void"):
@@ -903,8 +1582,22 @@ class WeatherLiveBook:
                 if reason:
                     plan_cancels.append((order, reason))
 
-            # 3. Новые входы (только после успешного синка и при включённом рубильнике).
-            if enabled and self.sync_healthy:
+            # 3. Новые входы (только после успешного синка, без паузы, не risk-only и без guard кошелька).
+            place_guard = ""
+            if enabled and self.sync_healthy and not risk_only:
+                place_guard = self._wallet_guard_reason_conn(conn)
+                if place_guard:
+                    cur_cfg = self._cfg(conn)
+                    if str(cur_cfg.get("last_error") or "") != place_guard:
+                        self._log_event_conn(conn, "guard", place_guard)
+                    conn.execute("update config set last_error = ? where id = 1", (place_guard,))
+                    events.append(f"place-skip: {place_guard}")
+                else:
+                    cur_cfg = self._cfg(conn)
+                    prev_err = str(cur_cfg.get("last_error") or "")
+                    if prev_err.startswith("кошелёк:") or prev_err.startswith("на кошельке _3 включена"):
+                        conn.execute("update config set last_error = '' where id = 1")
+            if enabled and self.sync_healthy and not risk_only and not place_guard:
                 existing_cids = {
                     str(r[0])
                     for r in conn.execute(
@@ -934,7 +1627,8 @@ class WeatherLiveBook:
                         active_city_no_cnt[ck] = active_city_no_cnt.get(ck, 0) + 1
                     total_open_stake += float(order["stake"])
 
-                _cash, equity, _oc, _ov = self._account(conn)
+                # Лимиты риска — от фактически доступного капитала, а не от номинального бюджета.
+                equity = self._risk_equity_conn(conn)
                 avail_left = self._available_cash_conn(conn)
 
                 candidates = sorted(
@@ -963,7 +1657,7 @@ class WeatherLiveBook:
                     td = str(snap["target_date"])
                     if active_event_cnt.get(ek, 0) >= we.MAX_POS_PER_CITY_DAY:
                         continue
-                    if avail_left + 1e-9 < MIN_STAKE:
+                    if avail_left + 1e-9 < MIN_STAKE_REAL:
                         break
                     if total_open_stake >= equity * we.MAX_TOTAL_EXPOSURE_PCT:
                         break
@@ -1006,12 +1700,14 @@ class WeatherLiveBook:
                     _score, kind, side, p_side, px_val = best
                     if kind != "maker":
                         continue
-                    stake = we._maker_stake(equity, avail_left, px_val)
+                    stake = we._maker_stake(
+                        equity, avail_left, px_val, min_stake=MIN_STAKE_REAL, min_shares=MIN_SHARES
+                    )
                     if stake is None:
                         continue
                     shares = round(max(MIN_SHARES, stake / px_val), 2)
                     order_stake = round(shares * px_val, 2)
-                    if order_stake + 1e-9 < MIN_STAKE or order_stake > avail_left + 1e-9:
+                    if order_stake + 1e-9 < MIN_STAKE_REAL or order_stake > avail_left + 1e-9:
                         continue
                     token_id = str(snap["yes_token"] if side == "Yes" else snap["no_token"])
                     plan_places.append(
@@ -1047,14 +1743,17 @@ class WeatherLiveBook:
             cancel_ids = [str(o.get("order_id") or "") for o, _ in plan_cancels if o.get("order_id")]
             if hasattr(ex, "confirm_cancelled"):
                 still_open = ex.confirm_cancelled(cancel_ids)
+                if still_open is None:
+                    still_open = {oid.lower() for oid in cancel_ids}
             else:
                 for oid in cancel_ids:
                     ex.cancel_order(oid)
-                still_open = set()
+                still_open = {oid.lower() for oid in cancel_ids}
             with self._lock, self._connect() as conn:
                 for order, reason in plan_cancels:
                     oid = str(order.get("order_id") or "")
                     if oid and oid.lower() in still_open:
+                        cancel_errors += 1
                         continue
                     conn.execute(
                         "update live_orders set status = 'cancelled', reason = ?, updated_at = ? where id = ? and status = 'open'",
@@ -1063,6 +1762,20 @@ class WeatherLiveBook:
                     self._log_event_conn(conn, "cancel", reason, str(order["condition_id"]))
                     cancelled += 1
                     events.append(f"cancel {order['side']} {order['bucket_label']} ({reason})")
+                if cancel_errors:
+                    prev = int(self._cfg(conn).get("cancel_errors") or 0)
+                    total = prev + cancel_errors
+                    conn.execute(
+                        "update config set cancel_errors = cancel_errors + ? where id = 1",
+                        (cancel_errors,),
+                    )
+                    if prev // CANCEL_ALERT_EVERY != total // CANCEL_ALERT_EVERY:
+                        _ping(
+                            f"[Реал погода] отмена не подтверждена биржей: {cancel_errors} заявок "
+                            f"(всего {total}); повторных заявок нет, проверьте стакан"
+                        )
+                else:
+                    conn.execute("update config set cancel_errors = 0 where id = 1")
             if cancel_ids:
                 try:
                     self.sync_orders_and_fills()
@@ -1072,118 +1785,34 @@ class WeatherLiveBook:
         # 2b. Стоп-продажа односторонней позиции (FAK SELL в свежий bid).
         if plan_stops:
             for pos in plan_stops:
-                token = str(pos["token_id"])
-                with self._lock, self._connect(readonly=True) as conn:
-                    cur = conn.execute(
-                        "select * from positions where token_id = ? and status = 'open'", (token,)
-                    ).fetchone()
-                if cur is None:
-                    continue
-                book_sh = float(cur["shares"])
-                fresh_bid = None
-                try:
-                    from app.copytrade import fetch_clob_quotes
-                    q = fetch_clob_quotes([token]).get(token) or {}
-                    if q.get("bid") is not None and 0 < float(q["bid"]) < 1:
-                        fresh_bid = float(q["bid"])
-                except Exception:
-                    fresh_bid = None
-                min_px = fresh_bid if fresh_bid is not None else float(pos["bid"])
-                if min_px < 0.01:
-                    continue
-                res_s = ex.market_sell_fak(token, book_sh, min_px)
-                with self._lock, self._connect() as conn:
-                    if res_s.get("ok"):
-                        proceeds = float(res_s["proceeds_usd"])
-                        cpx = float(res_s["fill_price"] or min_px)
-                        sold = min(book_sh, float(res_s.get("shares") or book_sh))
-                        stake0 = float(cur["stake"])
-                        fee0 = float(cur["fee"] or 0.0)
-                        part = (sold / book_sh) if book_sh > 1e-9 else 1.0
-                        cost = stake0 * part
-                        fee_part = fee0 * part
-                        pnl = proceeds - cost - fee_part
-                        partial = sold + 0.05 < book_sh
-                        if partial:
-                            remain_sh = book_sh - sold
-                            remain_px = (stake0 - cost) / remain_sh if remain_sh > 1e-9 else cpx
-                            slice_id = f"{token}:stop:{res_s.get('order_id') or int(now * 1000)}"
-                            conn.execute(
-                                """insert or ignore into positions (
-                                     token_id, condition_id, event_key, city, city_key, target_date,
-                                     bucket_label, title, side, p_ens_entry, p_ens_now, price,
-                                     shares, stake, fee, mark, opened_at, status, closed_at,
-                                     close_price, pnl, close_reason, order_id
-                                   ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?, ?, ?, ?)""",
-                                (
-                                    slice_id,
-                                    cur["condition_id"],
-                                    cur["event_key"],
-                                    cur["city"],
-                                    cur["city_key"],
-                                    cur["target_date"],
-                                    cur["bucket_label"],
-                                    cur["title"],
-                                    cur["side"],
-                                    cur["p_ens_entry"],
-                                    cur["p_ens_now"],
-                                    cpx,
-                                    sold,
-                                    cost,
-                                    fee_part,
-                                    cpx,
-                                    cur["opened_at"],
-                                    _now_iso(),
-                                    cpx,
-                                    pnl,
-                                    "model_stop",
-                                    str(res_s.get("order_id") or ""),
-                                ),
-                            )
-                            conn.execute(
-                                """update positions set shares = ?, stake = ?, fee = ?, price = ?, mark = ?
-                                   where token_id = ? and status = 'open'""",
-                                (
-                                    remain_sh,
-                                    max(0.0, stake0 - cost),
-                                    max(0.0, fee0 - fee_part),
-                                    remain_px,
-                                    cpx,
-                                    token,
-                                ),
-                            )
-                        else:
-                            conn.execute(
-                                """update positions
-                                   set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?
-                                   where token_id = ? and status = 'open'""",
-                                (_now_iso(), cpx, pnl, "model_stop", cpx, token),
-                            )
-                        self._log_event_conn(
-                            conn,
-                            "stop_sell",
-                            f"{cur['side']} {cur['bucket_label']} @{cpx:.2f} ({pnl:+.2f}$)" + (" частично" if partial else ""),
-                            str(cur["condition_id"]),
-                        )
-                        self._snapshot_equity_conn(conn)
-                        stops += 1
-                        events.append(f"stop-sell {cur['side']} @{cpx:.2f} ({pnl:+.2f}$)")
-                        _ping(
-                            f"[Реал погода] {cur['city']} · {cur['bucket_label']}: СТОП-продажа "
-                            f"{str(cur['side']).upper()} @{cpx:.2f} ({pnl:+.2f} $)"
-                        )
-                    else:
-                        err = _safe_text(res_s.get("reason") or "stop sell failed")
+                outcome = self._execute_stop(pos, now)
+                if outcome.get("err"):
+                    err = _safe_text(outcome["err"])
+                    with self._lock, self._connect() as conn:
                         conn.execute("update config set last_error = ? where id = 1", (err,))
-                        self._log_event_conn(conn, "stop_err", err, str(cur["condition_id"]))
-                        events.append(f"stop-sell err: {err}")
+                        self._log_event_conn(conn, "stop_err", err, str(pos.get("condition_id") or ""))
+                    events.append(f"stop-sell err: {err}")
+                elif outcome.get("stopped"):
+                    stops += 1
+                    events.append(outcome.get("event") or "stop-sell")
 
-        # 2c. Новые GTC post_only BUY лимитки. Перед каждой — повторная проверка книги.
+        # 2c. Новые GTC post_only BUY лимитки. Перед каждой — повторная проверка книги,
+        # синк с биржей и свежий стакан CLOB: живые bid/ask могут отличаться от снимка.
         if plan_places:
             for p in plan_places:
+                try:
+                    self.sync_orders_and_fills()
+                except Exception:
+                    self.sync_healthy = False
+                    events.append(f"place-skip {p['side']}: sync не удался")
+                    continue
                 with self._lock, self._connect() as conn:
                     if not bool(int(self._cfg(conn)["enabled"])):
                         events.append(f"place-skip {p['side']}: пауза")
+                        continue
+                    guard = self._wallet_guard_reason_conn(conn)
+                    if guard:
+                        events.append(f"place-skip {p['side']}: {guard}")
                         continue
                     busy = conn.execute(
                         """select 1 from positions where condition_id = ? or token_id = ?
@@ -1195,11 +1824,87 @@ class WeatherLiveBook:
                     if busy is not None:
                         events.append(f"place-skip {p['side']}: позиция или заявка уже есть")
                         continue
+                # На бирже: нет ли уже открытой заявки на этот токен (может быть не в книге).
+                live_token_open = False
+                live_known = True
+                if hasattr(ex, "fetch_open_orders"):
+                    try:
+                        live_orders = ex.fetch_open_orders()
+                    except Exception:
+                        live_orders = None
+                    if live_orders is None:
+                        live_known = False
+                    else:
+                        live_token_open = any(
+                            str(o.get("token_id") or o.get("asset_id") or "").strip() == str(p["token_id"])
+                            for o in live_orders if isinstance(o, dict)
+                        )
+                else:
+                    try:
+                        live_ids = ex.fetch_open_order_ids()
+                    except Exception:
+                        live_ids = None
+                    if live_ids is None:
+                        live_known = False
+                    else:
+                        live_token_open = any(
+                            str(o.get("order_id") or "").strip().lower() in {str(x).lower() for x in live_ids}
+                            for o in self._open_orders_for_token(str(p["token_id"]))
+                        )
+                if not live_known:
+                    events.append(f"place-skip {p['side']}: открытые ордера не прочитаны")
+                    continue
+                if live_token_open:
+                    events.append(f"place-skip {p['side']}: ордер уже LIVE на бирже")
+                    continue
+                # Баланс токена: остатки от прошлых филлов не покупаем второй раз.
+                try:
+                    token_bal = ex.conditional_balance(str(p["token_id"])) if hasattr(ex, "conditional_balance") else 0.0
+                except Exception:
+                    token_bal = None
+                if token_bal is None:
+                    events.append(f"place-skip {p['side']}: баланс токена не прочитан")
+                    continue
+                if float(token_bal) > 0.05:
+                    events.append(f"place-skip {p['side']}: на кошельке уже {float(token_bal):.2f} шар. токена")
+                    continue
+                # Свежий стакан: пересчитываем лимитку и условия входа.
+                try:
+                    q = ex.fetch_quotes([p["token_id"]]).get(p["token_id"]) or {}
+                except Exception:
+                    q = {}
+                bid_live = q.get("bid")
+                ask_live = q.get("ask")
+                if (
+                    bid_live is None or ask_live is None
+                    or not (0 < float(bid_live) < 1) or not (0 < float(ask_live) < 1)
+                ):
+                    events.append(f"place-skip {p['side']}: нет живого стакана")
+                    continue
+                p_side = float(p["p_ens_placed"])
+                lim = we._cents(min(float(bid_live), p_side - we.MAKER_MARGIN))
+                gap = p_side - lim
+                ask_edge = p_side - float(ask_live)
+                if not (
+                    we.PX_MIN <= float(ask_live) <= we.PX_MAX
+                    and we.PX_MIN <= lim <= we.PX_MAX
+                    and gap >= we.MAKER_MARGIN - 1e-9
+                    and gap <= we.MAKER_MAX_GAP + 1e-9
+                    and 0.03 <= ask_edge <= we.MAX_EDGE_SANITY
+                ):
+                    events.append(f"place-skip {p['side']}: стакан изменился (bid {bid_live}, ask {ask_live})")
+                    continue
+                if lim >= float(ask_live) - 1e-9:
+                    # post_only: лимитка не должна пересекать встречный ask.
+                    events.append(f"place-skip {p['side']}: post_only пересечёт ask")
+                    continue
+                with self._lock, self._connect() as conn:
                     avail = self._available_cash_conn(conn)
                     if avail + 1e-9 < float(p["stake"]):
                         events.append(f"place-skip {p['side']}: свободно {avail:.2f} $ < {float(p['stake']):.2f} $")
                         continue
-                res_p = ex.place_limit_buy(p["token_id"], float(p["limit_px"]), float(p["shares"]))
+                p["limit_px"] = lim
+                res_p = ex.place_limit_buy(p["token_id"], float(lim), float(p["shares"]))
                 with self._lock, self._connect() as conn:
                     if res_p.get("ok") and res_p.get("order_id"):
                         conn.execute(
@@ -1220,7 +1925,7 @@ class WeatherLiveBook:
                                 p["title"],
                                 p["side"],
                                 p["token_id"],
-                                float(p["limit_px"]),
+                                float(p.get("limit_px")),
                                 float(p["p_ens_placed"]),
                                 float(p["stake"]),
                                 float(p["shares"]),
@@ -1232,13 +1937,13 @@ class WeatherLiveBook:
                         self._log_event_conn(
                             conn,
                             "place_entry",
-                            f"{p['side']} {p['city']} {p['bucket_label']} @{float(p['limit_px']):.2f} "
+                            f"{p['side']} {p['city']} {p['bucket_label']} @{float(p.get('limit_px')):.2f} "
                             f"({float(p['shares']):.2f} шар., {float(p['stake']):.2f} $, P={float(p['p_ens_placed']):.3f})",
                             str(p["condition_id"]),
                         )
                         placed += 1
                         events.append(
-                            f"place {p['side']} {p['city']} {p['bucket_label']} @{float(p['limit_px']):.2f} "
+                            f"place {p['side']} {p['city']} {p['bucket_label']} @{float(p.get('limit_px')):.2f} "
                             f"({float(p['shares']):.2f}sh)"
                         )
                     else:
@@ -1246,7 +1951,7 @@ class WeatherLiveBook:
                         why = _safe_text(res_p.get("reason") or st)
                         if st != "post_only_rejected":
                             conn.execute("update config set last_error = ? where id = 1", (why,))
-                            self._log_event_conn(conn, "order_err", f"{p['side']} @{float(p['limit_px']):.2f}: {why}", str(p["condition_id"]))
+                            self._log_event_conn(conn, "order_err", f"{p['side']} @{float(p.get('limit_px')):.2f}: {why}", str(p["condition_id"]))
                         events.append(f"place-skip {p['side']}: {why}")
 
         return {"events": events, "cancelled": cancelled, "stops": stops, "placed": placed}
@@ -1326,6 +2031,95 @@ class WeatherLiveBook:
         for msg in notices:
             _ping(msg)
         return count
+
+    def check_redeemable(self, condition_ids: list[str] | None = None) -> list[str]:
+        """Контроль выкупа выигрышей: Auto-Redeem включён на платформе (Settings → Trading).
+
+        Включённый на Polymarket Auto-Redeem автоматически выкупает выигравшие шары
+        после резолва и зачисляет pUSD/USDC на баланс. Движок не блокирует новые входы
+        по этому списку (входы ограничены фактическим кошельком/эффективным бюджетом):
+        запись в `redeemable` — только диагностика, если платформа не выкупила шары
+        (или Auto-Redeem выключили). Программа сама on-chain redeem не вызывает:
+        для этого нужны релеер/CTF-адаптер, в CLOB-клиенте проекта их нет.
+        """
+        now = time.time()
+        try:
+            self.prune_redeemable()
+        except Exception:
+            log.info("weather_live: prune_redeemable пропущен")
+        with self._lock, self._connect(readonly=True) as conn:
+            if condition_ids is None:
+                wins = [
+                    dict(r)
+                    for r in conn.execute(
+                        """select condition_id, token_id, shares from positions
+                           where status = 'closed' and close_reason = 'resolved_win' and shares > 0.05"""
+                    ).fetchall()
+                ]
+            else:
+                wins = []
+                for cid in {str(x) for x in condition_ids if str(x or "").strip()}:
+                    for r in conn.execute(
+                        """select condition_id, token_id, shares from positions
+                           where status = 'closed' and close_reason = 'resolved_win'
+                             and shares > 0.05 and condition_id = ?""",
+                        (cid,),
+                    ).fetchall():
+                        wins.append(dict(r))
+        # Баланс шаров по токенам: уже выкупленный (Auto-Redeem платформы или вручную)
+        # рынок не возвращаем в список только потому, что resolved_win-позиция остаётся в книге.
+        cids: list[str] = []
+        checked_any = False
+        seen_cids: set[str] = set()
+        for row in wins:
+            cid = str(row["condition_id"])
+            if cid in seen_cids:
+                continue
+            seen_cids.add(cid)
+            if cid in self._redeem_checked and now - self._redeem_checked[cid] < REDEEM_INTERVAL_SEC:
+                continue
+            self._redeem_checked[cid] = now
+            checked_any = True
+            state = _market_redeemable(cid)
+            if state is None:
+                # Ответа биржи нет — статус рынка не меняем.
+                continue
+            if state is True:
+                held = self._redeem_holding_shares(cid)
+                if held is not None and held <= 0.05:
+                    # Auto-Redeem платформы (или ручной выкуп) уже забрал шары: рынок не ждёт выкупа.
+                    state = False
+            self._redeem_state[cid] = state is not False
+            if state is True:
+                cids.append(cid)
+        if not checked_any:
+            return [c for c in str(self._cfg_now_safe("redeemable") or "").split(",") if c]
+        with self._lock, self._connect() as conn:
+            cfg = self._cfg(conn)
+            stored = [c for c in str(cfg.get("redeemable") or "").split(",") if c]
+            # После рестарта in-memory состояние пустое: уже записанные рынки не теряем,
+            # пока их не перепроверили заново (снимает только prune_redeemable или явный False).
+            cur_set = set(stored) | set(cids)
+            for cid, ok in self._redeem_state.items():
+                if ok:
+                    cur_set.add(cid)
+                else:
+                    cur_set.discard(cid)
+            cur = sorted(cur_set)
+            if cur != stored:
+                conn.execute(
+                    "update config set redeemable = ?, redeem_checked_at = ? where id = 1",
+                    (",".join(cur), _now_iso()),
+                )
+                if len(cur) > len(stored):
+                    _ping(
+                        f"[Реал погода] Auto-Redeem не выкупил шары: рынков {len(cur)}. "
+                        f"Проверьте Settings → Trading → Auto redeem your wins или выкупите вручную"
+                    )
+            elif now - self._redeem_checked.get("__last_write__", 0.0) >= REDEEM_INTERVAL_SEC:
+                self._redeem_checked["__last_write__"] = now
+                conn.execute("update config set redeem_checked_at = ? where id = 1", (_now_iso(),))
+        return cur
 
     def summary(self) -> dict:
         with self._connect(readonly=True) as conn:
@@ -1432,6 +2226,7 @@ class WeatherLiveBook:
             "closedPnl": round(closed_pnl, 2),
             "openPnl": round(open_pnl, 2),
             "totalPnl": round(total_pnl, 2),
+            "totalPnlBasis": "budget",
             "feesPaid": round(fees_paid, 4),
             "closedCount": closed_count,
             "wins": wins,
@@ -1439,10 +2234,20 @@ class WeatherLiveBook:
             "walletBalance": cfg.get("wallet_balance"),
             "walletAllowance": cfg.get("wallet_allowance"),
             "walletCheckedAt": cfg.get("wallet_checked_at"),
+            "walletShortfall": self._wallet_shortfall_conn(conn),
+            "effectiveBudget": round(self._effective_budget_conn(conn), 2),
+            "configuredBudget": round(configured_budget(), 2),
+            "budgetSynced": abs(configured_budget() - budget) < 1e-9,
             "lastError": cfg.get("last_error") or "",
             "startedAt": started,
             "sourceTs": self._latest_snapshot_ts,
             "sourceAgeSec": source_age,
+            "stale": bool(source_age is None or source_age > SNAPSHOT_STALE_SEC),
+            "riskMode": bool(int(cfg.get("risk_mode") or 0)) or bool(self.risk_mode),
+            "riskSince": self.risk_since,
+            "cancelErrors": int(cfg.get("cancel_errors") or 0),
+            "redeemable": [c for c in str(cfg.get("redeemable") or "").split(",") if c],
+            "redeemCheckedAt": cfg.get("redeem_checked_at"),
             "open": open_rows,
             "closed": closed,
             "openOrders": open_orders,
@@ -1463,6 +2268,10 @@ async def run_loop(resolve) -> None:
     del resolve
     book = WeatherLiveBook()
     try:
+        await asyncio.to_thread(book.sync_budget)
+    except Exception:
+        log.warning("weather_live: sync_budget на старте не удался", exc_info=True)
+    try:
         info = await asyncio.to_thread(book.refresh_wallet)
         log.info(
             "weather_live: запущен (enabled=%s, budget=%.0f$, wallet=%s, база %s, источник %s)",
@@ -1478,15 +2287,25 @@ async def run_loop(resolve) -> None:
     except Exception:
         log.warning("weather_live: стартовый sync не удался, новые заявки не ставятся", exc_info=True)
         book.sync_healthy = False
+    # Выигрыши на кошельке, ждущие ручного redeem (клиент CLOB не умеет on-chain redeem).
+    try:
+        await asyncio.to_thread(book.check_redeemable)
+    except Exception:
+        log.info("weather_live: redeem-проверка на старте пропущена")
 
     sync_at = time.time()
     wallet_at = time.time()
+    book_at = 0.0
+    budget_at = time.time()
     settle_at = 0.0
     equity_at = 0.0
+    redeem_at = 0.0
     snap_at = 0.0
     last_snap_ts: float | None = None
+    last_snap_age: float | None = None
     last_applied_enabled = False
     last_stale_log = 0.0
+    risk_notified = False
 
     while True:
         await asyncio.sleep(0.5)
@@ -1511,6 +2330,14 @@ async def run_loop(resolve) -> None:
             except Exception:
                 log.info("weather_live: refresh_wallet skipped")
 
+        # Правка WEATHER_LIVE_BUDGET в .env подхватывается и без рестарта процесса.
+        if now - budget_at >= WALLET_SYNC_SEC:
+            budget_at = now
+            try:
+                await asyncio.to_thread(book.sync_budget)
+            except Exception:
+                log.info("weather_live: sync_budget пропущен")
+
         if now - settle_at >= SETTLE_INTERVAL_SEC:
             settle_at = now
             try:
@@ -1521,6 +2348,13 @@ async def run_loop(resolve) -> None:
             except Exception:
                 log.warning("weather_live: ошибка settle", exc_info=True)
 
+        if now - redeem_at >= REDEEM_INTERVAL_SEC:
+            redeem_at = now
+            try:
+                await asyncio.to_thread(book.check_redeemable)
+            except Exception:
+                log.info("weather_live: redeem-проверка пропущена")
+
         if now - equity_at >= EQUITY_INTERVAL_SEC:
             equity_at = now
             try:
@@ -1528,30 +2362,71 @@ async def run_loop(resolve) -> None:
             except Exception:
                 log.info("weather_live: запись equity не удалась")
 
+        # Между снимками модели (раз в ~5 мин): живой mark/стоп по котировкам CLOB.
+        # В risk-only то же самое делает risk-only цикл; без него position mark не обновляется.
+        if now - book_at >= BOOK_REFRESH_SEC and not book.risk_since:
+            book_at = now
+            try:
+                await asyncio.to_thread(book.refresh_marks_and_risk, now)
+            except Exception:
+                log.info("weather_live: обновление стакана пропущено")
+
         if now - snap_at >= SNAPSHOT_POLL_SEC:
             snap_at = now
             try:
                 ts, rows = await asyncio.to_thread(load_latest_snapshot_rows, book.source_path)
                 book.note_snapshot(ts)
                 enabled_now = await asyncio.to_thread(book.is_enabled)
+                age = None if ts is None else max(0.0, now - ts)
+                stale = age is None or age > SNAPSHOT_STALE_SEC
+                # Risk-only: снимок устарел/пропал, а у нас есть открытые ордера или позиции.
+                if stale:
+                    if not risk_notified:
+                        risk_notified = True
+                        log.warning("weather_live: снимок weather.sqlite устарел/пропал, переход в risk-only")
+                        try:
+                            await asyncio.to_thread(book.enter_risk_mode, age)
+                        except Exception:
+                            log.warning("weather_live: не удалось зафиксировать risk-only", exc_info=True)
+                    if now - last_stale_log >= 300.0:
+                        last_stale_log = now
+                        log.warning(
+                            "weather_live: снимок устарел на %s с, risk-only",
+                            "∞" if age is None else f"{age:.0f}",
+                        )
+                else:
+                    risk_notified = False
                 due = ts is not None and (
                     ts != last_snap_ts or (enabled_now and not last_applied_enabled)
                 )
-                if due:
-                    last_snap_ts = ts
-                    last_applied_enabled = enabled_now
-                    age = max(0.0, now - ts)
-                    if age > SNAPSHOT_STALE_SEC:
-                        if now - last_stale_log >= 300.0:
-                            last_stale_log = now
-                            log.warning("weather_live: снимок weather.sqlite устарел на %.0f с, торговые шаги пропущены", age)
-                    else:
-                        res = await asyncio.to_thread(book.apply_snapshot_cycle, rows, now)
+                if stale:
+                    # Открытые лимитки снимаем, стопы проверяем и без свежего снимка.
+                    # Пока снимок устарел, риск-цикл идёт на каждом опросе: открытая позиция
+                    # и смена котировки не должны ждать следующего 5-минутного снимка.
+                    risk_due = (
+                        ts != last_snap_ts
+                        or now - book._risk_at >= BOOK_REFRESH_SEC
+                        or now - book._risk_armed_at < 5.0
+                        or (age is not None and abs((last_snap_age or -1.0) - age) >= 60.0)
+                    )
+                    if risk_due:
+                        res = await asyncio.to_thread(book.apply_snapshot_cycle, rows, now, True)
+                        book._risk_at = now
                         if res.get("events"):
-                            log.info(
-                                "weather_live: шаг снимка ts=%.0f placed=%d cancelled=%d stops=%d: %s",
-                                ts, res.get("placed", 0), res.get("cancelled", 0), res.get("stops", 0),
-                                "; ".join(res["events"]),
-                            )
+                            log.info("weather_live: risk-only ts=%s: %s", ts, "; ".join(res["events"]))
+                    last_snap_ts = ts
+                    last_snap_age = age
+                    last_applied_enabled = enabled_now
+                elif due:
+                    last_snap_ts = ts
+                    last_snap_age = age
+                    last_applied_enabled = enabled_now
+                    res = await asyncio.to_thread(book.apply_snapshot_cycle, rows, now, False)
+                    if res.get("events"):
+                        log.info(
+                            "weather_live: шаг снимка ts=%.0f placed=%d cancelled=%d stops=%d: %s",
+                            ts, res.get("placed", 0), res.get("cancelled", 0), res.get("stops", 0),
+                            "; ".join(res["events"]),
+                        )
             except Exception:
                 log.warning("weather_live: ошибка шага по снимку", exc_info=True)

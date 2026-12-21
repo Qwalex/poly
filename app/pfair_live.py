@@ -45,6 +45,7 @@ from app.poly_fees import calc_taker_fee, fee_rate_for_frame
 log = logging.getLogger("app.pfair_live")
 
 ENV_SUFFIX = "_2"
+WALLET_SUFFIX = "_2"
 DEFAULT_BUDGET = 35.0
 BUDGET_CAP = 50.0
 MAX_UNHEDGED_WINDOWS = pv2.MAX_UNHEDGED_WINDOWS
@@ -174,6 +175,7 @@ class PFairLiveBook:
     """Книга реальной торговли p_fair+ (отдельная БД data/pfair_live.sqlite)."""
 
     enabled_default = 1
+    wallet_suffix = WALLET_SUFFIX
     notice_prefix = "[Реал p_fair+]"
     strategy_key = "pfair_live"
     strategy_label = "Реальный счёт 2 · p_fair+ (4×1h)"
@@ -571,13 +573,73 @@ class PFairLiveBook:
             return bool(int(self._cfg(conn)["enabled"]))
 
     def set_enabled(self, enabled: bool) -> dict:
+        if enabled:
+            guard = self._other_book_guard_reason()
+            if guard:
+                with self._lock, self._connect() as conn:
+                    conn.execute("update config set last_error = ? where id = 1", (guard,))
+                _ping(f"{self.notice_prefix} не включена: {guard}")
+                return self.summary()
         with self._lock, self._connect() as conn:
             conn.execute("update config set enabled = ? where id = 1", (1 if enabled else 0,))
+            if enabled:
+                conn.execute("update config set last_error = '' where id = 1")
             self._log_event_conn(conn, "sys", 0, "toggle", "включена" if enabled else "поставлена на паузу")
         if not enabled:
             self.cancel_all_open_orders("пауза реальной торговли")
         _ping(f"{self.notice_prefix} {'включена' if enabled else 'на паузе (ордера сняты)'}")
         return self.summary()
+
+    def _wallet_env_suffix(self) -> str:
+        return str(getattr(self, "wallet_suffix", "") or getattr(self, "env_suffix", "") or "")
+
+    def _other_book_guard_reason(self) -> str:
+        """Guard общего кошелька: другие живые книги на том же env-суффиксе."""
+        suffix = self._wallet_env_suffix()
+        if not suffix:
+            return ""
+        import os
+        raw_dir = os.environ.get("POLY_DATA_DIR") or os.environ.get("DATA_DIR")
+        folder = Path(raw_dir) if raw_dir else self.path.parent
+        own = self.path.resolve()
+        active: list[str] = []
+        for name in ("weather_live", "momoney_live", "live_copy", "live_copy_2", "live_copy_3", "pfair_live"):
+            path = folder / f"{name}.sqlite"
+            if not path.exists():
+                continue
+            try:
+                if path.resolve() == own:
+                    continue
+                conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True, timeout=3)
+                try:
+                    cols = {str(r[1]) for r in conn.execute("pragma table_info(config)")}
+                    if "enabled" not in cols:
+                        continue
+                    row = conn.execute("select enabled from config where id = 1").fetchone()
+                    if row is None or int(row[0] or 0) != 1:
+                        continue
+                finally:
+                    conn.close()
+            except Exception:
+                continue
+            active.append(name)
+        active = [n for n in active if self._book_uses_wallet(n, suffix)]
+        if active:
+            return f"на кошельке {suffix} активна другая книга: " + ", ".join(active)
+        return ""
+
+    @staticmethod
+    def _book_uses_wallet(name: str, suffix: str) -> bool:
+        """Какой env-суффикс у книги по умолчанию."""
+        defaults = {
+            "weather_live": "_3",
+            "momoney_live": "_3",
+            "live_copy": "_1",
+            "live_copy_2": "_3",
+            "live_copy_3": "_2",
+            "pfair_live": "_2",
+        }
+        return defaults.get(name) == suffix
 
     def refresh_wallet(self) -> dict:
         info = self._exec().balance_now()

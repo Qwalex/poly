@@ -24,6 +24,7 @@ from app.pfair_live import PFairLiveBook, _data_dir
 log = logging.getLogger("app.momoney_live")
 
 ENV_SUFFIX = "_3"
+WALLET_SUFFIX = "_3"
 DEFAULT_BUDGET = 35.0
 BUDGET_CAP = 50.0
 SYNC_INTERVAL_SEC = 1.5
@@ -99,6 +100,7 @@ class MoMoneyLiveBook(PFairLiveBook):
     """Книга реального momoney. Схема и синк филлов общие с p_fair, решение — fair_maker бумаги."""
 
     enabled_default = 0
+    wallet_suffix = WALLET_SUFFIX
     notice_prefix = "[Реал momoney]"
     strategy_key = "momoney_live"
     strategy_label = "Реальный счёт 3 · momoney (4×1h)"

@@ -450,22 +450,60 @@ class CLOBLiveExecutor:
             "status": status,
         }
 
-    def fetch_open_order_ids(self) -> set[str] | None:
+    def fetch_quotes(self, token_ids: list[str]) -> dict[str, dict]:
+        """Живые bid/ask из CLOB /prices одним батчем. Пустой словарь — не прочитано."""
+        from app.copytrade import fetch_clob_quotes
+        return fetch_clob_quotes([str(t) for t in token_ids if str(t or "").strip()])
+
+    def conditional_balance(self, token_id: str) -> float | None:
+        """Баланс ERC-1155 токена на кошельке. None — биржа не ответила."""
+        if not token_id:
+            return None
+        try:
+            from py_clob_client_v2 import AssetType, BalanceAllowanceParams
+            from app.trading import _field
+            with self.exchange._lock:
+                raw = self._client().get_balance_allowance(
+                    BalanceAllowanceParams(asset_type=AssetType.CONDITIONAL, token_id=str(token_id))
+                )
+            return int(_field(raw, "balance") or 0) / 1_000_000.0
+        except Exception as exc:
+            log.info("live_clob conditional balance %s: %s", str(token_id)[:12], _safe_text(exc))
+            return None
+
+    def fetch_open_orders(self, only_first_page: bool = False) -> list[dict] | None:
+        """Открытые заявки с токенами. None — биржа не ответила.
+
+        По умолчанию читаются все страницы: первая страница могла не содержать
+        нужный токен, и тогда лимитка выше книги сочлась бы отсутствующей.
+        """
         try:
             with self.exchange._lock:
-                rows = self._client().get_open_orders(only_first_page=True)
+                rows = self._client().get_open_orders(only_first_page=only_first_page)
             if not isinstance(rows, list):
-                return set()
-            ids: set[str] = set()
+                return []
+            out: list[dict] = []
             for r in rows:
-                if isinstance(r, dict):
-                    oid = str(r.get("id") or r.get("orderID") or r.get("order_id") or "").strip().lower()
-                    if oid:
-                        ids.add(oid)
-            return ids
+                if not isinstance(r, dict):
+                    continue
+                oid = str(r.get("id") or r.get("orderID") or r.get("order_id") or "").strip()
+                out.append({
+                    "order_id": oid.lower(),
+                    "token_id": str(r.get("asset_id") or r.get("token_id") or "").strip(),
+                    "side": str(r.get("side") or "").upper(),
+                    "price": r.get("price"),
+                    "shares": r.get("original_size") or r.get("size"),
+                })
+            return out
         except Exception as exc:
             log.warning("live_clob get_open_orders error: %s", _safe_text(exc))
             return None
+
+    def fetch_open_order_ids(self) -> set[str] | None:
+        rows = self.fetch_open_orders()
+        if rows is None:
+            return None
+        return {str(r.get("order_id") or "").lower() for r in rows if r.get("order_id")}
 
     def fetch_recent_fills_for_orders(self, order_ids: set[str]) -> list[dict]:
         """Возвращает список подтверждённых трейдов с биржи для указанных order_id (и maker, и taker)."""

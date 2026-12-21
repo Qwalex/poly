@@ -762,10 +762,9 @@ async def lifespan(app: FastAPI):
     tasks.append(asyncio.create_task(pfair_loop(resolve)))
     # Реальный p_fair+ на _2 заменён живым копированием fountaim (account=3, live_copy_3.sqlite).
     # PFairLiveBook оставлен для истории/дашборда и не торгует на _2.
-    from app.momoney_live import run_loop as momoney_live_loop
-    tasks.append(asyncio.create_task(momoney_live_loop(resolve)))
-    # Счёт 3 (_3): с 20.12.2026 реальный погодный ансамбль вместо live copy justdance
-    # и momoney_live (оба на паузе/отключены). Своя база weather_live.sqlite.
+    # Кошелёк _3 (ключи _3) закреплён за реальным погодным ансамблем: momoney_live
+    # и live copy justdance на нём не запускаются. Книги остаются архивом/дашбордом.
+    # Счёт 3 (_3): с 20.12.2026 реальный погодный ансамбль. Своя база weather_live.sqlite.
     from app.weather_live import run_loop as weather_live_loop
     tasks.append(asyncio.create_task(weather_live_loop(resolve)))
     # Счёт 4 (_4): реальный Pinnacle CLV по сигналам бумажного pinnacle_clv.sqlite.
@@ -1149,14 +1148,20 @@ async def weather_live_cancel_all() -> dict:
 
 @app.post("/api/weather-live/refresh")
 async def weather_live_refresh() -> dict:
-    from app.weather_live import WeatherLiveBook, load_latest_snapshot_rows
+    from app.weather_live import SNAPSHOT_STALE_SEC, WeatherLiveBook, load_latest_snapshot_rows
     book = WeatherLiveBook()
+    await asyncio.to_thread(book.sync_budget)
     info = await asyncio.to_thread(book.refresh_wallet)
     await asyncio.to_thread(book.sync_orders_and_fills)
     ts, rows = await asyncio.to_thread(load_latest_snapshot_rows, book.source_path)
     book.note_snapshot(ts)
-    if ts is not None and time.time() - ts <= 900.0:
-        await asyncio.to_thread(book.apply_snapshot_cycle, rows, time.time())
+    now = time.time()
+    if ts is None or now - ts > SNAPSHOT_STALE_SEC:
+        first = await asyncio.to_thread(book.enter_risk_mode, None if ts is None else now - ts)
+        if first:
+            await asyncio.to_thread(book.apply_snapshot_cycle, [], now, True)
+    else:
+        await asyncio.to_thread(book.apply_snapshot_cycle, rows, now)
     return {"wallet": info, "state": await asyncio.to_thread(book.summary)}
 
 
