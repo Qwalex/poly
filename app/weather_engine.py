@@ -78,6 +78,7 @@ MAX_DAY_EXPOSURE_PCT = 0.20
 MAX_TOTAL_EXPOSURE_PCT = 0.60
 POLL_INTERVAL = 300.0
 RESOLVE_INTERVAL = 900.0
+BACKTEST_REFRESH_MIN_SEC = 3600.0  # фоновый пересчёт бэктеста в collect не чаще раза в час
 MIN_CONFIRM = 30
 SIGMA_CALIB_MULT = 1.00      # множитель разброса: ens_std уже ≈ фактической RMSE (Brier подбор 0.0683->0.0620, проверка 0.0732->0.0705)
 KERNEL_SIGMA_C = 0.35        # минимальное сглаживание сетки ансамбля (°C), не раздувает σ сверх ens_std
@@ -907,6 +908,8 @@ class WeatherStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._bias_cache_yes_cnt: int | None = None
+        self._bias_cache: dict[str, float] = {}
         self._init()
 
     def _connect(self, readonly: bool = False) -> sqlite3.Connection:
@@ -1069,6 +1072,11 @@ class WeatherStore:
     def compute_city_biases(self) -> dict[str, float]:
         """Считает каузальную поправку смещения (факт − прогноз) по закрытым событиям каждой станции."""
         with self._connect(readonly=True) as conn:
+            yes_cnt = int(
+                conn.execute("select count(*) from markets where outcome = 'Yes'").fetchone()[0] or 0
+            )
+            if self._bias_cache_yes_cnt == yes_cnt:
+                return dict(self._bias_cache)
             rows = conn.execute(
                 """select m.city_key, m.unit, m.bucket_label, m.title, avg(s.ens_mean) as mu
                    from markets m
@@ -1095,6 +1103,8 @@ class WeatherStore:
             mean_err = sum(errs) / len(errs)
             clip = BIAS_CLIP_F if u == "F" else BIAS_CLIP_C
             out[ck] = round(max(-clip, min(clip, mean_err)), 2)
+        self._bias_cache_yes_cnt = yes_cnt
+        self._bias_cache = dict(out)
         return out
 
     def _balances(self, conn: sqlite3.Connection) -> tuple[float, float]:
@@ -1560,7 +1570,59 @@ def resolve_finished(http: httpx.Client, store: WeatherStore) -> int:
     return resolved
 
 
-def run_once(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -> dict:
+_BT_BG_LOCK = threading.Lock()
+_BT_BG_RUNNING: set[str] = set()
+
+
+def _schedule_backtest_refresh(db_file: Path) -> bool:
+    """Запускает пересчёт kv_cache['backtest'] в отдельном фоновом потоке, не блокируя сбор снимков."""
+    key = str(db_file.resolve())
+    with _BT_BG_LOCK:
+        if key in _BT_BG_RUNNING:
+            return False
+        _BT_BG_RUNNING.add(key)
+
+    def _worker() -> None:
+        t0 = time.time()
+        try:
+            ro = sqlite3.connect(f"file:{db_file.resolve().as_posix()}?mode=ro", uri=True, timeout=15)
+            ro.row_factory = sqlite3.Row
+            ro.execute("pragma busy_timeout=10000")
+            try:
+                bt = compute_backtest_data(ro)
+            finally:
+                ro.close()
+            rw = sqlite3.connect(db_file, timeout=30)
+            rw.execute("pragma busy_timeout=15000")
+            try:
+                rw.execute(
+                    "insert or replace into kv_cache(k, v, updated_at) values ('backtest', ?, ?)",
+                    (json.dumps(bt), time.time()),
+                )
+                rw.commit()
+            finally:
+                rw.close()
+            log.info(
+                "weather: фоновый пересчёт backtest завершён за %.1f с (events=%d)",
+                time.time() - t0,
+                int(bt.get("resolvedEvents") or 0),
+            )
+        except Exception:
+            log.exception("weather: ошибка фонового пересчёта backtest")
+        finally:
+            with _BT_BG_LOCK:
+                _BT_BG_RUNNING.discard(key)
+
+    threading.Thread(target=_worker, daemon=True, name="weather-backtest").start()
+    return True
+
+
+def run_once(
+    store: WeatherStore,
+    http: httpx.Client,
+    do_resolve: bool = True,
+    async_backtest: bool = False,
+) -> dict:
     global _OPEN_METEO_BACKOFF_UNTIL, _YANDEX_BACKOFF_UNTIL, _YANDEX_LAST_ERR
     now = time.time()
     now_utc = datetime.now(timezone.utc)
@@ -1715,24 +1777,36 @@ def run_once(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -
                 "edge_no": round(edge_no, 4) if edge_no is not None else None,
             })
 
-    stats = store.process_cycle(rows, now)
+    snap_ts = time.time()
+    stats = store.process_cycle(rows, snap_ts)
     resolved = resolve_finished(http, store) if do_resolve else 0
     try:
         with store._connect() as conn:
-            cached_bt = conn.execute("select v from kv_cache where k = 'backtest'").fetchone()
+            cached_bt = conn.execute(
+                "select v, updated_at from kv_cache where k = 'backtest'"
+            ).fetchone()
             fresh = False
+            bt_updated = 0.0
             if cached_bt and cached_bt[0]:
+                bt_updated = float(cached_bt[1] or 0.0)
                 try:
                     fresh = int(json.loads(cached_bt[0]).get("rev") or 0) == BACKTEST_REV
                 except (TypeError, ValueError, json.JSONDecodeError):
                     fresh = False
-            if resolved > 0 or not fresh:
-                bt = compute_backtest_data(conn)
-                conn.execute(
-                    "insert or replace into kv_cache(k, v, updated_at) values ('backtest', ?, ?)",
-                    (json.dumps(bt), time.time()),
-                )
-                conn.commit()
+            need_bt = (not fresh) or (
+                resolved > 0
+                and (not async_backtest or (time.time() - bt_updated) >= BACKTEST_REFRESH_MIN_SEC)
+            )
+            if need_bt:
+                if async_backtest:
+                    _schedule_backtest_refresh(store.path)
+                else:
+                    bt = compute_backtest_data(conn)
+                    conn.execute(
+                        "insert or replace into kv_cache(k, v, updated_at) values ('backtest', ?, ?)",
+                        (json.dumps(bt), time.time()),
+                    )
+                    conn.commit()
             conn.execute("pragma wal_checkpoint(PASSIVE)")
     except Exception:
         log.exception("weather: ошибка кэширования backtest / checkpoint")
@@ -1778,117 +1852,115 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
     train_keys = {r["event_key"] for r in events[:cut]}
     test_keys = {r["event_key"] for r in events[cut:]}
 
-    mkts = [
-        dict(r)
-        for r in conn.execute("select * from markets where outcome in ('Yes', 'No')").fetchall()
-    ]
-    cids = [m["condition_id"] for m in mkts]
-    snaps_by_cid: dict[str, list[dict]] = {}
-    for i in range(0, len(cids), 400):
-        part = cids[i : i + 400]
-        ph = ",".join("?" for _ in part)
-        for s in conn.execute(
-            f"select * from snapshots where condition_id in ({ph}) order by condition_id, ts asc", part
-        ):
-            snaps_by_cid.setdefault(s["condition_id"], []).append(dict(s))
+    cur = conn.cursor()
+    cur.row_factory = None
+    mkts_raw = cur.execute(
+        """select condition_id, event_key, city_key, unit, bucket_label, title, outcome
+           from markets
+           where outcome in ('Yes', 'No')"""
+    ).fetchall()
 
-    # Каузальная поправка смещения (только на train 2/3) для оценки калиброванного варианта
+    # Предварительно парсим вёдра 1 раз на рынок (вместо парсинга на каждом тике × 6 правил).
+    parsed_mkts: list[tuple[str, str, str, str, str, tuple[float | None, float | None, str] | None]] = []
+    train_yes_cids: list[str] = []
+    for cid, ek, ck, unit, bl, title, outcome in mkts_raw:
+        b = parse_temp_bucket(str(bl or ""), str(title or ""))
+        ck_l = str(ck).lower()
+        parsed_mkts.append((cid, ek, ck_l, str(unit or ""), outcome, b))
+        if outcome == "Yes" and ek in train_keys and b is not None and b[0] is not None and b[1] is not None:
+            train_yes_cids.append(cid)
+
+    # Каузальная поправка смещения (только на train 2/3) — агрегацией SQL без загрузки снимков в RAM.
+    train_avg_mu: dict[str, float] = {}
+    for i in range(0, len(train_yes_cids), 400):
+        part = train_yes_cids[i : i + 400]
+        ph = ",".join("?" for _ in part)
+        for cid, avg_mu in cur.execute(
+            f"select condition_id, avg(ens_mean) from snapshots "
+            f"where condition_id in ({ph}) and ens_mean is not null group by condition_id",
+            part,
+        ):
+            if avg_mu is not None:
+                train_avg_mu[cid] = float(avg_mu)
+
     train_bias_errs: dict[str, tuple[str, list[float]]] = {}
-    for m in mkts:
-        if m["outcome"] != "Yes" or m["event_key"] not in train_keys:
+    for cid, ek, ck_l, unit, outcome, b in parsed_mkts:
+        if outcome != "Yes" or ek not in train_keys or b is None or b[0] is None or b[1] is None:
             continue
-        b = parse_temp_bucket(str(m["bucket_label"] or ""), str(m["title"] or ""))
-        if not b or b[0] is None or b[1] is None:
-            continue
-        snaps = snaps_by_cid.get(m["condition_id"], [])
-        mus = [float(s["ens_mean"]) for s in snaps if s.get("ens_mean") is not None]
-        if not mus:
+        mu = train_avg_mu.get(cid)
+        if mu is None:
             continue
         ctr = (b[0] + b[1]) / 2.0
-        ck = str(m["city_key"]).lower()
-        u = str(m["unit"] or b[2])
-        train_bias_errs.setdefault(ck, (u, []))[1].append(ctr - (sum(mus) / len(mus)))
+        u = unit or b[2]
+        train_bias_errs.setdefault(ck_l, (u, []))[1].append(ctr - mu)
     train_city_bias: dict[str, float] = {}
-    for ck, (u, errs) in train_bias_errs.items():
+    for ck_l, (u, errs) in train_bias_errs.items():
         if len(errs) >= MIN_BIAS_SAMPLES:
             clip = BIAS_CLIP_F if u == "F" else BIAS_CLIP_C
-            train_city_bias[ck] = max(-clip, min(clip, sum(errs) / len(errs)))
+            train_city_bias[ck_l] = max(-clip, min(clip, sum(errs) / len(errs)))
 
-    def _recal_p_yes(m: dict, s: dict, old_kernel: bool = False) -> float:
-        b = parse_temp_bucket(str(m["bucket_label"] or ""), str(m["title"] or ""))
-        if not b or s.get("ens_mean") is None or s.get("ens_std") is None:
-            return float(s["p_ens_yes"])
-        lo, hi, u = b
-        ck = str(m["city_key"]).lower()
-        bias = train_city_bias.get(ck, DEFAULT_BIAS_F if u == "F" else DEFAULT_BIAS_C)
-        mu = float(s["ens_mean"]) + bias
-        if s.get("metar_max") is not None:
-            mu = max(mu, float(s["metar_max"]))
-        if old_kernel:
-            # Прежняя база: широкое ядро base_sigma * 1.30 поверх ens_std (для сравнения «до»)
-            base_sig = OLD_KERNEL_BASE_F if u == "F" else OLD_KERNEL_BASE_C
-            tot_sd = math.sqrt(float(s["ens_std"]) ** 2 + base_sig * base_sig) * 1.30
-        else:
-            # Новая модель: чистый разброс ансамбля + минимальное сглаживание сетки
-            kernel = KERNEL_SIGMA_F if u == "F" else KERNEL_SIGMA_C
-            tot_sd = max(kernel, math.sqrt(float(s["ens_std"]) ** 2 + kernel * kernel) * SIGMA_CALIB_MULT)
-        if lo is None and hi is not None:
-            p = _norm_cdf((hi - mu) / tot_sd)
-        elif lo is not None and hi is None:
-            p = 1.0 - _norm_cdf((lo - mu) / tot_sd)
-        elif lo is not None and hi is not None:
-            p = _norm_cdf((hi - mu) / tot_sd) - _norm_cdf((lo - mu) / tot_sd)
-        else:
-            p = 0.0
-        return max(0.001, min(0.999, p))
+    rules = (
+        ("weather_maker (чистый ансамбль, потолок 24¢)", "maker", 0.08, False, 2, MAKER_MAX_GAP),
+        ("weather_maker (старое ядро 1.3x, потолок 24¢)", "maker", 0.08, False, 3, MAKER_MAX_GAP),
+        ("weather_maker (чистый ансамбль, пробой ≥1¢)", "maker", 0.08, False, 2, None),
+        ("weather_maker (чистый ансамбль + стоп модели)", "maker", 0.08, True, 2, None),
+        ("weather_maker (сырой 8¢, пробой ≥1¢)", "maker", 0.08, False, 1, None),
+        ("weather_taker (чистый ансамбль, ask edge >= 14¢)", "taker", 0.14, True, 2, None),
+    )
 
-    def sim_rule(
-        m: dict,
-        snaps: list[dict],
+    def _sim_rule_fast(
+        outcome: str,
+        ticks: list[tuple[float, float, float, float, float | None, float | None, float | None, float | None]],
+        p_idx: int,
         mode: str,
         margin: float,
         use_stop: bool,
-        calibrated: bool = False,
-        max_gap: float | None = None,
-        old_kernel: bool = False,
+        max_gap: float | None,
     ) -> float | None:
         order = None
         pos = None
-        for s in snaps:
-            ts = float(s["ts"])
-            p_yes = _recal_p_yes(m, s, old_kernel=old_kernel) if calibrated else float(s["p_ens_yes"])
+        is_taker = mode == "taker"
+        for tk in ticks:
+            ts = tk[0]
+            p_yes = tk[p_idx]
             if pos is not None:
                 if use_stop:
                     side, entry_px, p_entry = pos
                     p_now = p_yes if side == "Yes" else (1.0 - p_yes)
-                    bid = s["yes_bid"] if side == "Yes" else s["no_bid"]
-                    if bid is not None and bid >= 0.05 and (p_entry - p_now) >= STOP_PROB_DROP and p_now <= bid - STOP_BID_MARGIN:
-                        entry_mult = 1.0 + (FEE_RATE_WEATHER * (1.0 - entry_px) if mode == "taker" else 0.0)
+                    bid = tk[4] if side == "Yes" else tk[6]
+                    if (
+                        bid is not None
+                        and bid >= 0.05
+                        and (p_entry - p_now) >= STOP_PROB_DROP
+                        and p_now <= bid - STOP_BID_MARGIN
+                    ):
+                        entry_mult = 1.0 + (FEE_RATE_WEATHER * (1.0 - entry_px) if is_taker else 0.0)
                         sell_mult = 1.0 - FEE_RATE_WEATHER * (1.0 - float(bid))
                         return (float(bid) * sell_mult) / (entry_px * entry_mult) - 1.0
+                else:
+                    break
                 continue
-            if mode == "maker" and order is not None and ts > order[3] + 1e-6:
-                side, lim, p_entry, _placed = order
-                bid = s["yes_bid"] if side == "Yes" else s["no_bid"]
-                ask = s["yes_ask"] if side == "Yes" else s["no_ask"]
+            if not is_taker and order is not None and ts > order[3] + 1e-6:
+                side, lim, _p_entry, _placed = order
+                ask = tk[5] if side == "Yes" else tk[7]
                 p_now = p_yes if side == "Yes" else (1.0 - p_yes)
                 if ask is not None and ask <= lim - MAKER_FILL_PENETRATION + 1e-9:
                     pos = (side, lim, p_now)
+                    if not use_stop:
+                        break
                     continue
                 if p_now < lim + MAKER_CANCEL_MARGIN - 1e-9:
                     order = None
             if order is None:
                 best = None
-                for side, p_s, bid, ask in (
-                    ("Yes", p_yes, s["yes_bid"], s["yes_ask"]),
-                    ("No", 1.0 - p_yes, s["no_bid"], s["no_ask"]),
-                ):
+                yb, ya, nb, na = tk[4], tk[5], tk[6], tk[7]
+                for side, p_s, bid, ask in (("Yes", p_yes, yb, ya), ("No", 1.0 - p_yes, nb, na)):
                     if ask is None or bid is None or not (PX_MIN <= ask <= PX_MAX):
                         continue
                     ask_edge = p_s - ask
                     if ask_edge > MAX_EDGE_SANITY:
                         continue
-                    if mode == "taker":
+                    if is_taker:
                         if ask_edge >= margin:
                             if best is None or ask_edge > best[0]:
                                 best = (ask_edge, side, float(ask), p_s)
@@ -1901,43 +1973,100 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                             if best is None or gap > best[0]:
                                 best = (gap, side, lim, p_s)
                 if best is not None:
-                    if mode == "taker":
+                    if is_taker:
                         pos = (best[1], best[2], best[3])
                     else:
                         order = (best[1], best[2], best[3], ts)
         if pos is None:
             return None
         side, entry_px, _ = pos
-        won = (m["outcome"] == side)
-        if mode == "taker":
+        won = outcome == side
+        if is_taker:
             return taker_buy_net_return(won, float(entry_px), FEE_RATE_WEATHER)
         return (1.0 / entry_px - 1.0) if won else -1.0
 
-    rules = (
-        ("weather_maker (чистый ансамбль, потолок 24¢)", "maker", 0.08, False, True, MAKER_MAX_GAP, False),
-        ("weather_maker (старое ядро 1.3x, потолок 24¢)", "maker", 0.08, False, True, MAKER_MAX_GAP, True),
-        ("weather_maker (чистый ансамбль, пробой ≥1¢)", "maker", 0.08, False, True, None, False),
-        ("weather_maker (чистый ансамбль + стоп модели)", "maker", 0.08, True, True, None, False),
-        ("weather_maker (сырой 8¢, пробой ≥1¢)", "maker", 0.08, False, False, None, False),
-        ("weather_taker (чистый ансамбль, ask edge >= 14¢)", "taker", 0.14, True, True, None, False),
-    )
+    tr_by_all: list[dict[str, list[float]]] = [{} for _ in rules]
+    te_by_all: list[dict[str, list[float]]] = [{} for _ in rules]
+
+    # Потоковая обработка батчами по 200 рынков — низкий расход RAM даже на миллионах строк snapshots.
+    batch_size = 200
+    for i in range(0, len(parsed_mkts), batch_size):
+        batch = parsed_mkts[i : i + batch_size]
+        part = [m[0] for m in batch]
+        ph = ",".join("?" for _ in part)
+        snaps_batch: dict[str, list[tuple]] = {}
+        for row in cur.execute(
+            f"select condition_id, ts, p_ens_yes, ens_mean, ens_std, metar_max, "
+            f"yes_bid, yes_ask, no_bid, no_ask "
+            f"from snapshots where condition_id in ({ph}) order by condition_id, ts asc",
+            part,
+        ):
+            snaps_batch.setdefault(row[0], []).append(row)
+
+        for cid, ek, ck_l, _unit, outcome, b in batch:
+            raw_snaps = snaps_batch.get(cid)
+            if not raw_snaps:
+                continue
+            in_train = ek in train_keys
+            in_test = (not in_train) and (ek in test_keys)
+            if not in_train and not in_test:
+                continue
+            if b is not None:
+                lo, hi, u = b
+                bias = train_city_bias.get(ck_l, DEFAULT_BIAS_F if u == "F" else DEFAULT_BIAS_C)
+                base_sig = OLD_KERNEL_BASE_F if u == "F" else OLD_KERNEL_BASE_C
+                base_sig2 = base_sig * base_sig
+                kernel = KERNEL_SIGMA_F if u == "F" else KERNEL_SIGMA_C
+                kernel2 = kernel * kernel
+            else:
+                lo = hi = None
+                bias = base_sig2 = kernel = kernel2 = 0.0
+
+            ticks: list[tuple[float, float, float, float, float | None, float | None, float | None, float | None]] = []
+            for _cid, ts, p_raw_v, ens_mean, ens_std, metar_max, yb, ya, nb, na in raw_snaps:
+                p_raw = float(p_raw_v)
+                if b is None or ens_mean is None or ens_std is None:
+                    p_new = p_raw
+                    p_old = p_raw
+                else:
+                    mu = float(ens_mean) + bias
+                    if metar_max is not None:
+                        mm = float(metar_max)
+                        if mm > mu:
+                            mu = mm
+                    es2 = float(ens_std) ** 2
+                    sd_new = math.sqrt(es2 + kernel2) * SIGMA_CALIB_MULT
+                    if sd_new < kernel:
+                        sd_new = kernel
+                    sd_old = math.sqrt(es2 + base_sig2) * 1.30
+                    if lo is None and hi is not None:
+                        pn = _norm_cdf((hi - mu) / sd_new)
+                        po = _norm_cdf((hi - mu) / sd_old)
+                    elif lo is not None and hi is None:
+                        pn = 1.0 - _norm_cdf((lo - mu) / sd_new)
+                        po = 1.0 - _norm_cdf((lo - mu) / sd_old)
+                    elif lo is not None and hi is not None:
+                        pn = _norm_cdf((hi - mu) / sd_new) - _norm_cdf((lo - mu) / sd_new)
+                        po = _norm_cdf((hi - mu) / sd_old) - _norm_cdf((lo - mu) / sd_old)
+                    else:
+                        pn = po = 0.0
+                    p_new = 0.001 if pn < 0.001 else (0.999 if pn > 0.999 else pn)
+                    p_old = 0.001 if po < 0.001 else (0.999 if po > 0.999 else po)
+                ticks.append((float(ts), p_raw, p_new, p_old, yb, ya, nb, na))
+
+            for r_idx, (_name, mode, margin, use_stop, p_idx, max_gap) in enumerate(rules):
+                ret = _sim_rule_fast(outcome, ticks, p_idx, mode, margin, use_stop, max_gap)
+                if ret is None:
+                    continue
+                if in_train:
+                    tr_by_all[r_idx].setdefault(ek, []).append(ret)
+                else:
+                    te_by_all[r_idx].setdefault(ek, []).append(ret)
 
     out_strats = []
-    for name, mode, margin, use_stop, calibrated, max_gap, old_kernel in rules:
-        tr_by: dict[str, list[float]] = {}
-        te_by: dict[str, list[float]] = {}
-        for m in mkts:
-            ret = sim_rule(
-                m, snaps_by_cid.get(m["condition_id"], []), mode, margin, use_stop,
-                calibrated=calibrated, max_gap=max_gap, old_kernel=old_kernel,
-            )
-            if ret is None:
-                continue
-            ek = m["event_key"]
-            if ek in train_keys:
-                tr_by.setdefault(ek, []).append(ret)
-            elif ek in test_keys:
-                te_by.setdefault(ek, []).append(ret)
+    for r_idx, (name, _mode, _margin, _use_stop, _p_idx, _max_gap) in enumerate(rules):
+        tr_by = tr_by_all[r_idx]
+        te_by = te_by_all[r_idx]
         tr = _agg_event_returns(tr_by)
         te = _agg_event_returns(te_by)
         tr_ok = tr["n"] >= MIN_CONFIRM and tr["roi_lo"] is not None and tr["roi_lo"] > 0
@@ -2163,7 +2292,7 @@ def _build_dashboard_summary(target: Path, now: float) -> dict:
         tot_ev = int(conn.execute("select count(distinct event_key) from markets").fetchone()[0])
         tot_bk = int(conn.execute("select count(*) from markets").fetchone()[0])
         res_ev = int(conn.execute("select count(distinct event_key) from markets where outcome in ('Yes','No')").fetchone()[0])
-        tot_sn = int(conn.execute("select count(*) from snapshots").fetchone()[0])
+        tot_sn = int(conn.execute("select coalesce(max(id), 0) from snapshots").fetchone()[0])
         last_ts = conn.execute("select max(ts) from snapshots").fetchone()[0]
         age_sec = None if last_ts is None else max(0.0, round(now - float(last_ts), 1))
 
@@ -2412,7 +2541,7 @@ def main() -> None:
         t0 = time.time()
         do_res = (t0 - last_resolve) >= RESOLVE_INTERVAL
         try:
-            res = run_once(store, http, do_resolve=do_res)
+            res = run_once(store, http, do_resolve=do_res, async_backtest=True)
             if do_res:
                 last_resolve = t0
             log.info("цикл weather: events=%d buckets=%d placed=%d filled=%d stopped=%d resolved=%d",

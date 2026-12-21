@@ -845,6 +845,67 @@ class TestWeatherLiveBook(unittest.TestCase):
             else:
                 os.environ["WEATHER_LIVE_BUDGET"] = saved
 
+    def test_weather_engine_backtest_background_and_bias_cache(self) -> None:
+        import json
+        source = self.tmp / "weather_bt.sqlite"
+        store = we.WeatherStore(source)
+        base_t = 1_750_000_000.0
+        # 9 событий (6 train / 3 test), по каждому 3 тика (постановка, пробой ask, стоп/удержание).
+        for idx in range(9):
+            td = f"2026-12-{10 + idx:02d}"
+            cid = f"c{idx}"
+            ek = f"london:{td}"
+            base = {
+                "condition_id": cid, "event_key": ek, "city": "London", "city_key": "london",
+                "target_date": td, "unit": "C", "bucket_label": "12°C",
+                "title": f"London 12°C {td}?", "yes_token": f"ty{idx}", "no_token": f"tn{idx}",
+                "liq": 3000.0, "hours_left": 24.0,
+                "p_ens_yes": 0.45, "ens_mean": 12.0, "ens_std": 0.7, "ens_n": 120,
+                "metar_max": None, "yes_bid": 0.25, "yes_ask": 0.27,
+                "no_bid": 0.73, "no_ask": 0.75, "edge_yes": 0.18, "edge_no": -0.20,
+            }
+            store.process_cycle([base], base_t + idx * 1000.0)
+            store.process_cycle(
+                [{**base, "yes_bid": 0.22, "yes_ask": 0.24, "no_bid": 0.76, "no_ask": 0.78}],
+                base_t + idx * 1000.0 + 300.0,
+            )
+            store.process_cycle(
+                [{**base, "p_ens_yes": 0.10, "ens_mean": 11.4, "yes_bid": 0.15, "yes_ask": 0.17}],
+                base_t + idx * 1000.0 + 600.0,
+            )
+            store.set_outcome(cid, "Yes" if idx % 2 == 0 else "No")
+
+        # Кэш bias: считается по Yes-рынкам и пересчитывается при добавлении нового Yes.
+        b1 = store.compute_city_biases()
+        self.assertIn("london", b1)
+        self.assertEqual(store._bias_cache_yes_cnt, 5)
+        b2 = store.compute_city_biases()
+        self.assertEqual(b1, b2)
+
+        # Синхронный и фоновый расчёт backtest дают одинаковую структуру и ревизию.
+        with store._connect(readonly=True) as conn:
+            bt_sync = we.compute_backtest_data(conn)
+        self.assertTrue(bt_sync["ready"])
+        self.assertEqual(bt_sync["rev"], we.BACKTEST_REV)
+        self.assertEqual(bt_sync["resolvedEvents"], 9)
+        self.assertEqual(bt_sync["trainEvents"], 6)
+        self.assertEqual(bt_sync["testEvents"], 3)
+        self.assertEqual(len(bt_sync["strategies"]), 6)
+        self.assertGreater(bt_sync["strategies"][0]["train"]["n"], 0)
+
+        started = we._schedule_backtest_refresh(source)
+        self.assertTrue(started)
+        deadline = time.time() + 10.0
+        cached_raw = None
+        while time.time() < deadline:
+            cached_raw = store.get_kv("backtest")
+            if cached_raw:
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(cached_raw)
+        bt_bg = json.loads(str(cached_raw))
+        self.assertEqual(bt_bg, bt_sync)
+
 
 if __name__ == "__main__":
     unittest.main()
