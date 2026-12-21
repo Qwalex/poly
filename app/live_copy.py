@@ -83,7 +83,8 @@ log = logging.getLogger("app.live_copy")
 DEFAULT_LEADER_WALLET = "0x92839e2d4f467ae41dc141913585afad1d474277"
 DEFAULT_LEADER_NAME = "wangyou1288"
 DEFAULT_LEADER_SLOT = "paper-4"
-DEFAULT_BUDGET = 20.0
+DEFAULT_BUDGET = 67.0
+DEFAULT_BUDGET_CAP = 67.0
 # Счёт 2 (_2) раньше вёл p_fair+; освобождён под живое копирование fountaim.
 THIRD_LEADER_WALLET = "0x4b72b21f7e9999d568d9b93f0be110257d9938d5"
 THIRD_LEADER_NAME = "fountaim"
@@ -94,7 +95,7 @@ THIRD_BUDGET_CAP = 50.0
 # реальный погодный ансамбль (app/weather_live.py). История justdance оставлена
 # в live_copy_2.sqlite как архив, книга не смешивается с новой стратегией.
 MIN_STAKE = 1.05          # $1.00 минимум CLOB V2 + буфер $0.05 на комиссию/округление
-ACCUM_FLOOR = 0.75        # на $20 округляем долю >= $0.75 до MIN_STAKE, чтобы не пропускать входы
+ACCUM_FLOOR = 0.75        # на малом бюджете округляем долю >= $0.75 до MIN_STAKE, чтобы не пропускать входы
 MAX_POS_SHARE = 0.35      # макс. 35% бюджета на один токен (чтобы 5× conviction-ставка лидера не обрезалась)
 MAX_EVENT_POSITIONS = 2   # макс. 2 активные позиции на одно событие
 MAX_EVENT_SHARE = 0.50    # макс. 50% бюджета на одно событие (многокартовые матчи)
@@ -163,13 +164,13 @@ def live_accounts() -> dict[str, LiveAccount]:
 
 
 def account_budget(account_id: str) -> float:
-    """Бюджет счёта 3 читается из LIVE_COPY_3_BUDGET, счёта 1 — из LIVE_COPY_1_BUDGET; потолок $50."""
+    """Бюджет счёта 3 читается из LIVE_COPY_3_BUDGET (потолок $50), счёта 1 — из LIVE_COPY_1_BUDGET (потолок $67)."""
     if str(account_id) == "3":
         raw = (os.environ.get("LIVE_COPY_3_BUDGET") or "").strip()
         default, cap = THIRD_BUDGET, THIRD_BUDGET_CAP
     elif str(account_id) == "1":
         raw = (os.environ.get("LIVE_COPY_1_BUDGET") or "").strip()
-        default, cap = DEFAULT_BUDGET, DEFAULT_BUDGET
+        default, cap = DEFAULT_BUDGET, DEFAULT_BUDGET_CAP
     else:
         return DEFAULT_BUDGET
     try:
@@ -1178,7 +1179,7 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
     ex = mock_cls()
     book.refresh_wallet(exchange=ex)
     s0 = book.summary()
-    assert s0["enabled"] is True and s0["budget"] == 20.0 and s0["walletBalance"] == 34.35
+    assert s0["enabled"] is True and s0["budget"] == 67.0 and s0["walletBalance"] == 34.35
 
     cmd = {
         "dedupeKey": "tx-1",
@@ -1190,7 +1191,7 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
         "title": "Will X happen?",
         "outcome": "Yes",
         "eventSlug": "ev-1",
-        "portfolioUsdc": 10000.0,
+        "portfolioUsdc": 33500.0,
         "usdcSize": 1500.0,
         "size": 2205.88,
     }
@@ -1227,7 +1228,7 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
     r_pause = book.apply([{**cmd, "dedupeKey": "tx-2", "tokenId": "tok-live-2"}], quotes={"tok-live-2": {"ask": 0.50}}, exchange=ex)[0]
     assert r_pause["decision"] == "paused" and ex.posts == 1 and len(sent) == paused_at
     s1 = book.summary()
-    assert len(s1["open"]) == 1 and s1["cash"] < 20.0 and s1["perf"]["roiPct"] is not None
+    assert len(s1["open"]) == 1 and s1["cash"] < 67.0 and s1["perf"]["roiPct"] is not None
 
     book.reconcile_orders = lambda exchange=None: 0
     saved_quotes = fetch_clob_quotes
