@@ -124,16 +124,40 @@ def compare(data_dir: Path) -> dict:
             ) if orders else None,
         }
 
-        # Сопоставление по (condition_id, side): бумага может иметь несколько строк на
-        # событие (разные вёдра), поэтому допустим совпадение по city+target_date+side+bucket_label.
-        live_keys = {
-            (str(r["condition_id"]), str(r["side"]), str(r["bucket_label"]))
-            for r in live_closed
-        }
-        paper_keys = {
-            (str(r["condition_id"]), str(r["side"]), str(r["bucket_label"]))
-            for r in paper_closed
-        }
+        # Сопоставление по (condition_id, side, bucket_label).
+        # Частичные стопы создают несколько закрытых строк на одну позицию — агрегируем их.
+        def _agg_live(rows: list[dict]) -> dict[tuple[str, str, str], dict]:
+            grouped: dict[tuple[str, str, str], dict] = {}
+            for r in rows:
+                key = (str(r["condition_id"]), str(r["side"]), str(r["bucket_label"]))
+                sh = float(r.get("shares") or 0.0)
+                st = float(r.get("stake") or 0.0)
+                px = float(r.get("price") or 0.0)
+                pnl = float(r.get("pnl") or 0.0)
+                fee = float(r.get("fee") or 0.0)
+                cur = grouped.get(key)
+                if cur is None:
+                    grouped[key] = {
+                        "shares": sh,
+                        "stake": st,
+                        "weighted_px": px * sh,
+                        "pnl": pnl,
+                        "fee": fee,
+                        "price": px,
+                    }
+                else:
+                    cur["shares"] += sh
+                    cur["stake"] += st
+                    cur["weighted_px"] += px * sh
+                    cur["pnl"] += pnl
+                    cur["fee"] += fee
+                    cur["price"] = (cur["weighted_px"] / cur["shares"]) if cur["shares"] > 1e-9 else px
+            return grouped
+
+        live_map = _agg_live(live_closed)
+        paper_map = {(str(r["condition_id"]), str(r["side"]), str(r["bucket_label"])): r for r in paper_closed}
+        live_keys = set(live_map.keys())
+        paper_keys = set(paper_map.keys())
         overlap = live_keys & paper_keys
         out["overlap"] = {
             "matched": len(overlap),
@@ -142,8 +166,6 @@ def compare(data_dir: Path) -> dict:
         }
 
         # Сравнение исполнения: цена входа live vs paper (entry_px) и комиссия.
-        live_map = {(str(r["condition_id"]), str(r["side"]), str(r["bucket_label"])): r for r in live_closed}
-        paper_map = {(str(r["condition_id"]), str(r["side"]), str(r["bucket_label"])): r for r in paper_closed}
         diffs_px: list[float] = []
         diffs_pnl: list[float] = []
         for key in overlap:

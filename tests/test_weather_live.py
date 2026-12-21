@@ -890,7 +890,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(bt_sync["resolvedEvents"], 9)
         self.assertEqual(bt_sync["trainEvents"], 6)
         self.assertEqual(bt_sync["testEvents"], 3)
-        self.assertEqual(len(bt_sync["strategies"]), 6)
+        self.assertEqual(len(bt_sync["strategies"]), 7)
         self.assertGreater(bt_sync["strategies"][0]["train"]["n"], 0)
 
         started = we._schedule_backtest_refresh(source)
@@ -905,6 +905,427 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertIsNotNone(cached_raw)
         bt_bg = json.loads(str(cached_raw))
         self.assertEqual(bt_bg, bt_sync)
+
+    def test_loss_and_stop_do_not_trigger_wallet_guard(self) -> None:
+        # Проигрыш / стоп в минус снижает баланс кошелька на |closed_pnl|,
+        # но walletShortfall обязан остаться 0 и не блокировать новые входы.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        stake = round(shares * 0.54, 4)
+        self.ex.balance = round(self.ex.balance - stake, 4)
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        # Стоп в минус: продаём по 0.30, кошелёк заметно меньше стартового бюджета 40.
+        self.ex.token_balances["ty1"] = shares
+        self.rows[0] = self.make_row(p_ens_yes=0.20, yes_bid=0.30, yes_ask=0.32, edge_yes=-0.12, edge_no=0.18)
+        self.ex.quotes["ty1"] = {"bid": 0.30, "ask": 0.32}
+        self.book.apply_snapshot_cycle(self.rows, self.now + 300)
+        self.book.refresh_wallet()
+        s = self.book.summary()
+        self.assertLess(float(s["walletBalance"]), float(s["budget"]))
+        self.assertLess(float(s["totalPnl"]), 0.0)
+        self.assertEqual(float(s["walletShortfall"]), 0.0)
+        # Новая сделка на другом рынке спокойно выставляется.
+        row2 = self.make_row(
+            condition_id="wc2", event_key="paris:2026-12-11", city="Paris", city_key="paris",
+            yes_token="ty2", no_token="tn2",
+        )
+        self.ex.quotes["ty2"] = {"bid": 0.54, "ask": 0.57}
+        res = self.book.apply_snapshot_cycle([row2], self.now + 600)
+        self.assertEqual(res["placed"], 1)
+
+    def test_recent_resolved_win_before_auto_redeem_does_not_block_entries(self) -> None:
+        # После resolved_win позиция уже закрыта, но USDC от Auto-Redeem ещё не пришли в кошелёк.
+        # В пределах REDEEM_SETTLE_GRACE_SEC wallet_guard не должен блокировать входы.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        stake = round(shares * 0.54, 4)
+        self.ex.balance = round(self.ex.balance - stake, 4)
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        saved_fetch = wl._fetch_resolution
+        try:
+            wl._fetch_resolution = lambda cid: {"ty1": 1.0, "tn1": 0.0}
+            self.assertEqual(self.book.settle_open_positions(self.now + 60), 1)
+        finally:
+            wl._fetch_resolution = saved_fetch
+        # Баланс кошелька всё ещё без выплаты выигрыша (Auto-Redeem в пути).
+        self.book.refresh_wallet()
+        s = self.book.summary()
+        self.assertEqual(float(s["walletShortfall"]), 0.0)
+        row2 = self.make_row(
+            condition_id="wc2", event_key="paris:2026-12-11", city="Paris", city_key="paris",
+            yes_token="ty2", no_token="tn2",
+        )
+        self.ex.quotes["ty2"] = {"bid": 0.54, "ask": 0.57}
+        res = self.book.apply_snapshot_cycle([row2], self.now + 120)
+        self.assertEqual(res["placed"], 1)
+
+    def test_old_cancelled_order_fill_is_captured_and_match_cache_reset(self) -> None:
+        # Лимитка простояла 2 часа (placed_at = now - 7200), была проверена кэшем _match_checked,
+        # затем отменена; в момент отмены исполнилась — sync обязан подхватить филл и перевести в filled.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        old_ts = time.time() - 7200.0
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update live_orders set placed_at = ? where order_id = ?", (old_ts, oid))
+        # Имитируем свежую проверку кэша _match_checked прямо перед отменой.
+        self.book._match_checked[oid.lower()] = time.time()
+        # Отмена ордера: в момент отмены биржа отдала полный size_matched.
+        self.ex.matched[oid.lower()] = {
+            "shares": shares, "price": 0.54, "token_id": "ty1", "status": "MATCHED",
+        }
+        cancelled = self.book.cancel_all_open_orders("test old order cancel")
+        self.assertEqual(cancelled, 1)
+        # Кэш был сброшен, и sync внутри/после отмены обязан забрать филл по updated_at.
+        self.book.sync_orders_and_fills()
+        s = self.book.summary()
+        self.assertEqual(len(s["open"]), 1)
+        self.assertAlmostEqual(float(s["open"][0]["shares"]), shares, places=2)
+        self.assertEqual(s["orders"][0]["status"], "filled")
+
+    def test_keep_open_despite_missing_v2_terminal_statuses(self) -> None:
+        # CLOB V2 терминальные статусы и MATCHED (даже с частичным филлом) не держат ордер открытым.
+        self.assertFalse(keep_open_despite_missing({"status": "CANCELED_MARKET_RESOLVED", "shares": 0.0}, 0.0, 10.0))
+        self.assertFalse(keep_open_despite_missing({"status": "CANCELLED_MARKET_RESOLVED", "shares": 0.0}, 0.0, 10.0))
+        self.assertFalse(keep_open_despite_missing({"status": "INVALID", "shares": 0.0}, 0.0, 10.0))
+        self.assertFalse(keep_open_despite_missing({"status": "MATCHED", "shares": 3.0}, 3.0, 10.0))
+        # LIVE / пустой статус при неполном исполнении продолжают держать ордер открытым.
+        self.assertTrue(keep_open_despite_missing({"status": "LIVE", "shares": 3.0}, 3.0, 10.0))
+        self.assertTrue(keep_open_despite_missing(None, 0.0, 10.0))
+
+    def test_stop_max_failures_auto_resumes_after_pause(self) -> None:
+        # После STOP_MAX_FAILURES стоп ставится на паузу STOP_PAUSE_SEC, а после её истечения снова пробует.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        self.ex.token_balances["ty1"] = shares
+        self.ex.sell_fail = True
+        stop_row = self.make_row(p_ens_yes=0.25, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.17, edge_no=0.17)
+        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        t = self.now + 300
+        for _ in range(wl.STOP_MAX_FAILURES):
+            self.book._stop_attempt_at.clear()
+            self.book.apply_snapshot_cycle([stop_row], t)
+            t += 120
+        self.assertIn("ty1", self.book._stop_paused_until)
+        # Пока пауза не истекла — продажа не выполняется даже при починенном FAK.
+        self.ex.sell_fail = False
+        self.book._stop_attempt_at.clear()
+        res_paused = self.book.apply_snapshot_cycle([stop_row], t + 60)
+        self.assertEqual(res_paused["stops"], 0)
+        self.assertEqual(len(self.ex.fak_sells), 0)
+        # Сдвигаем паузу в прошлое (истёк STOP_PAUSE_SEC): стоп автоматически возобновляется и закрывает позицию.
+        self.book._stop_paused_until["ty1"] = time.time() - 1.0
+        self.book._stop_attempt_at.clear()
+        res_resumed = self.book.apply_snapshot_cycle([stop_row], t + wl.STOP_PAUSE_SEC + 10)
+        self.assertEqual(res_resumed["stops"], 1)
+        self.assertEqual(len(self.book.summary()["open"]), 0)
+
+    def test_partial_fill_does_not_double_count_exposure(self) -> None:
+        # Частично исполненная лимитка (половина шаров в позиции, половина в открытом ордере)
+        # не должна удваивать active_event_cnt, active_city_no_cnt и total_open_stake.
+        row_no = self.make_row(
+            p_ens_yes=0.35, yes_bid=0.43, yes_ask=0.46,
+            no_bid=0.54, no_ask=0.57, edge_yes=-0.11, edge_no=0.08,
+        )
+        self.ex.quotes["tn1"] = {"bid": 0.54, "ask": 0.57}
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle([row_no], self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        total_sh = float(order["shares"])
+        part_sh = round(total_sh * 0.5, 4)
+        self.ex.fills_to_return.append({
+            "fill_key": f"part:{oid}", "trade_id": "part", "order_id": oid,
+            "token_id": "tn1", "side": "BUY", "shares": part_sh, "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        with self.book._lock, self.book._connect(readonly=True) as conn:
+            open_positions = [dict(r) for r in conn.execute("select * from positions where status = 'open'").fetchall()]
+            open_orders = [dict(r) for r in conn.execute("select * from live_orders where status = 'open'").fetchall()]
+            ev_cnt, day_stake, city_no, total_open = self.book._exposure_snapshot_conn(conn, open_positions, open_orders)
+        self.assertEqual(len(open_positions), 1)
+        self.assertEqual(len(open_orders), 1)
+        self.assertEqual(ev_cnt.get("london:2026-12-11"), 1)
+        self.assertEqual(city_no.get("london"), 1)
+        expected_total = round(total_sh * 0.54, 4)
+        self.assertAlmostEqual(total_open, expected_total, places=2)
+        self.assertAlmostEqual(day_stake.get("2026-12-11", 0.0), expected_total, places=2)
+
+    def test_p_ens_now_updates_without_book_and_risk_only_stops_on_empty_rows(self) -> None:
+        # 1) Даже если стакан пустой (bid=None, ask=None), p_ens_now в positions обязан обновиться.
+        # 2) В risk_only при rows=[] цикл обязан проверить стоп по сохранённому p_ens_now и живому стакану.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        self.ex.token_balances["ty1"] = shares
+        # Обновляем позицию снимком с пустым стаканом (yes_bid=None, yes_ask=None), но обвалившимся p_ens_yes.
+        empty_book_row = self.make_row(
+            p_ens_yes=0.25, yes_bid=None, yes_ask=None, no_bid=None, no_ask=None, edge_yes=None, edge_no=None,
+        )
+        self.book.apply_snapshot_cycle([empty_book_row], self.now + 300)
+        pos = self.book.summary()["open"][0]
+        self.assertAlmostEqual(float(pos["p_ens_now"]), 0.25, places=4)
+        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        # В risk_only передаём rows=[] — стоп должен сработать по сохранённому p_ens_now=0.25 и живому bid=0.40.
+        res = self.book.apply_snapshot_cycle([], self.now + 600, risk_only=True)
+        self.assertEqual(res["stops"], 1)
+        self.assertEqual(len(self.book.summary()["open"]), 0)
+
+    def test_stop_cancels_remaining_open_order_before_fak_sell(self) -> None:
+        # Если по позиции есть остаток открытой лимитки (частичный филл), стоп сначала снимает лимитку.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        part_sh = round(float(order["shares"]) * 0.6, 4)
+        self.ex.fills_to_return.append({
+            "fill_key": f"part:{oid}", "trade_id": "part", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": part_sh, "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        self.ex.token_balances["ty1"] = part_sh
+        self.assertEqual(len(self.book.summary()["openOrders"]), 1)
+        stop_row = self.make_row(p_ens_yes=0.20, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.22, edge_no=0.22)
+        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        res = self.book.apply_snapshot_cycle([stop_row], self.now + 300)
+        self.assertEqual(res["stops"], 1)
+        self.assertIn(oid, self.ex.cancelled)
+        self.assertEqual(self.book.summary()["openOrders"], [])
+        self.assertEqual(self.book.summary()["open"], [])
+
+    def test_set_enabled_false_persists_before_network_cancel(self) -> None:
+        # set_enabled(False) обязан сначала записать enabled=0 в SQLite, а уже потом вызывать сетевую отмену.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        observed_enabled: list[int] = []
+        orig_confirm = self.ex.confirm_cancelled
+
+        def _spy_confirm(order_ids: list[str]) -> set[str]:
+            with self.book._connect(readonly=True) as conn:
+                observed_enabled.append(int(self.book._cfg(conn)["enabled"]))
+            return orig_confirm(order_ids)
+
+        self.ex.confirm_cancelled = _spy_confirm  # type: ignore[method-assign]
+        self.book.set_enabled(False)
+        self.assertEqual(observed_enabled, [0])
+
+    def test_check_redeemable_skips_http_after_grace_expired(self) -> None:
+        # Для старых resolved_win (старше REDEEM_SETTLE_GRACE_SEC) _market_redeemable не должен вызываться.
+        from datetime import datetime, timezone
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]), "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        saved_fetch = wl._fetch_resolution
+        try:
+            wl._fetch_resolution = lambda cid: {"ty1": 1.0, "tn1": 0.0}
+            self.book.settle_open_positions(self.now + 60)
+        finally:
+            wl._fetch_resolution = saved_fetch
+        # Делаем closed_at старше REDEEM_SETTLE_GRACE_SEC.
+        old_iso = datetime.fromtimestamp(
+            time.time() - wl.REDEEM_SETTLE_GRACE_SEC - 120.0, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update positions set closed_at = ?", (old_iso,))
+        http_calls: list[str] = []
+        saved_redeem = wl._market_redeemable
+        try:
+            def _spy_redeem(cid: str) -> bool:
+                http_calls.append(cid)
+                return True
+            wl._market_redeemable = _spy_redeem
+            cnt = self.book.check_redeemable()
+        finally:
+            wl._market_redeemable = saved_redeem
+        self.assertEqual(cnt, [])
+        self.assertEqual(http_calls, [])
+
+    def test_weather_live_compare_aggregates_partial_stops(self) -> None:
+        # weather_live_compare.compare() должен суммировать частичные стопы одной позиции.
+        from scripts.analytics import weather_live_compare as wlc
+        cmp_dir = self.tmp / "cmp"
+        cmp_dir.mkdir(parents=True, exist_ok=True)
+        live_book = wl.WeatherLiveBook(cmp_dir / "weather_live.sqlite", executor=self.ex)
+        paper_store = we.WeatherStore(cmp_dir / "weather.sqlite")
+        with live_book._lock, live_book._connect() as conn:
+            for idx, (sh, st, pnl) in enumerate([(4.0, 2.16, -0.56), (6.0, 3.24, -0.84)], start=1):
+                conn.execute(
+                    """insert into positions (
+                           condition_id, event_key, city, city_key, target_date, bucket_label, title,
+                           side, token_id, price, p_ens_entry, p_ens_now, shares, stake, fee, mark,
+                           opened_at, status, closed_at, close_price, pnl, close_reason, order_id
+                       ) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'2026-12-11T10:00:00Z','closed',
+                                 '2026-12-11T11:00:00Z',0.40,?,'model_stop',?)""",
+                    (
+                        "wc1", "london:2026-12-11", "London", "london", "2026-12-11", "12°C",
+                        "London 12°C?", "Yes", f"ty1:stop:{idx}", 0.54, 0.65, 0.25, sh, st, 0.0, 0.40,
+                        pnl, "0xord1",
+                    ),
+                )
+        with paper_store._connect() as conn:
+            conn.execute(
+                """insert into paper_bets (
+                       condition_id, event_key, city, target_date, bucket_label, title,
+                       side, trigger, entry_px, p_ens_entry, stake, shares, fee, mark, opened_at,
+                       status, close_reason, closed_at, close_px, pnl, fill_reason
+                   ) values (?,?,?,?,?,?,'Yes','maker',0.54,0.65,5.40,10.0,0.0,0.40,
+                             '2026-12-11T10:00:00Z','closed','model_stop','2026-12-11T11:00:00Z',
+                             0.40,-1.40,'ask_touch')""",
+                ("wc1", "london:2026-12-11", "London", "2026-12-11", "12°C", "London 12°C?"),
+            )
+        res = wlc.compare(cmp_dir)
+        self.assertEqual(res["overlap"]["matched"], 1)
+        # Суммарный PnL двух частичных срезов (-0.56 + -0.84 = -1.40) совпадает с бумагой (-1.40).
+        self.assertAlmostEqual(res["execution"]["pnlDiff"]["sum"], 0.0, places=4)
+        self.assertAlmostEqual(res["execution"]["entryPxDiff"]["mean"], 0.0, places=4)
+
+    def test_partial_fill_size_matched_then_trade_does_not_double_book(self) -> None:
+        # Частичный филл сначала приходит через size_matched, затем этот же трейд доезжает
+        # в ленте get_trades: positions и clob_fills не должны удвоить шары.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        # Делаем заявку на 10 шаров для наглядности частичных филлов (4 + 3 = 7 < 10).
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update live_orders set shares = 10.0, stake = 5.40 where order_id = ?", (oid,))
+        # Шаг 1: get_order увидел частичный size_matched = 4.0, лента ещё пуста.
+        self.ex.matched[oid.lower()] = {"shares": 4.0, "price": 0.54, "token_id": "ty1", "status": "LIVE"}
+        self.book.sync_orders_and_fills()
+        s1 = self.book.summary()
+        self.assertEqual(len(s1["open"]), 1)
+        self.assertAlmostEqual(float(s1["open"][0]["shares"]), 4.0, places=4)
+        self.assertEqual(len(s1["openOrders"]), 1)
+        # Шаг 2: доезжает этот же трейд на 4.0 в ленте get_trades -> дубля нет, остаётся 4.0!
+        self.ex.fills_to_return.append({
+            "fill_key": f"tr1:{oid}:0", "trade_id": "tr1", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": 4.0, "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        s2 = self.book.summary()
+        self.assertAlmostEqual(float(s2["open"][0]["shares"]), 4.0, places=4)
+        self.assertEqual(len(s2["openOrders"]), 1)
+        # Шаг 3: приходит новый реальный частичный трейд на 3.0 -> итого ровно 7.0 (не 10 и не 11!).
+        self.ex.fills_to_return.append({
+            "fill_key": f"tr2:{oid}:0", "trade_id": "tr2", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": 3.0, "price": 0.54, "taker": False,
+        })
+        self.ex.matched[oid.lower()] = {"shares": 7.0, "price": 0.54, "token_id": "ty1", "status": "LIVE"}
+        self.book.sync_orders_and_fills()
+        s3 = self.book.summary()
+        self.assertAlmostEqual(float(s3["open"][0]["shares"]), 7.0, places=4)
+        self.assertEqual(len(s3["openOrders"]), 1)
+        with self.book._lock, self.book._connect(readonly=True) as conn:
+            cf_sum = float(
+                conn.execute("select coalesce(sum(shares), 0) from clob_fills where lower(order_id) = ?", (oid.lower(),)).fetchone()[0]
+            )
+        self.assertAlmostEqual(cf_sum, 7.0, places=4)
+
+    def test_day_exposure_cap_includes_new_order_stake(self) -> None:
+        # Бюджет 40$, лимит дня 20% = 8.00$. Три заявки по ~3.50$ на один день:
+        # две (7.00$) проходят, третья (7.00 + 3.50 = 10.50 > 8.00) обязана быть отклонена.
+        self.book.set_enabled(True)
+        rows = []
+        for idx, (city, ck) in enumerate([("London", "london"), ("Paris", "paris"), ("Berlin", "berlin")], start=1):
+            ty = f"ty_{idx}"
+            tn = f"tn_{idx}"
+            self.ex.quotes[ty] = {"bid": 0.70, "ask": 0.72}
+            rows.append(self.make_row(
+                condition_id=f"c_{idx}", event_key=f"{ck}:2026-12-11", city=city, city_key=ck,
+                yes_token=ty, no_token=tn, p_ens_yes=0.80, yes_bid=0.70, yes_ask=0.72,
+                no_bid=0.28, no_ask=0.30, edge_yes=0.08, edge_no=-0.10,
+            ))
+        res = self.book.apply_snapshot_cycle(rows, self.now)
+        self.assertEqual(res["placed"], 2)
+        total_day = sum(float(o["stake"]) for o in self.book.summary()["openOrders"])
+        self.assertLessEqual(total_day, 40.0 * we.MAX_DAY_EXPOSURE_PCT + 1e-9)
+
+    def test_refresh_marks_and_risk_stops_on_one_sided_book_without_ask(self) -> None:
+        # Односторонний стакан (bid есть, ask=None): refresh_marks_and_risk обязан выполнить стоп.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        self.ex.token_balances["ty1"] = shares
+        # Обновляем p_ens_now на просаженное значение без bid (пустой снимок).
+        self.book.apply_snapshot_cycle(
+            [self.make_row(p_ens_yes=0.25, yes_bid=None, yes_ask=None, no_bid=None, no_ask=None)],
+            self.now + 300,
+        )
+        # Живой стакан CLOB односторонний: bid=0.40, ask=None.
+        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": None}
+        res = self.book.refresh_marks_and_risk(self.now + 315)
+        self.assertEqual(res["stops"], 1)
+        self.assertEqual(self.book.summary()["open"], [])
+
+    def test_risk_only_does_not_stop_without_live_bid(self) -> None:
+        # В risk_only при отсутствии живого bid в CLOB стоп не отправляет слепой FAK по старому снимку.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        self.ex.token_balances["ty1"] = shares
+        stale_row = self.make_row(p_ens_yes=0.25, yes_bid=0.40, yes_ask=0.42)
+        self.ex.quotes["ty1"] = {}
+        res = self.book.apply_snapshot_cycle([stale_row], self.now + 900, risk_only=True)
+        self.assertEqual(res["stops"], 0)
+        self.assertEqual(len(self.ex.fak_sells), 0)
+        self.assertEqual(len(self.book.summary()["open"]), 1)
 
 
 if __name__ == "__main__":

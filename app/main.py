@@ -1126,30 +1126,31 @@ def weather_live_page() -> HTMLResponse:
 
 @app.get("/api/weather-live")
 async def weather_live_state() -> dict:
-    from app.weather_live import WeatherLiveBook
-    return await asyncio.to_thread(WeatherLiveBook().summary)
+    from app.weather_live import get_book
+    return await asyncio.to_thread(get_book().summary)
 
 
 @app.post("/api/weather-live/toggle")
 async def weather_live_toggle(request: Request) -> dict:
-    from app.weather_live import WeatherLiveBook
+    from app.weather_live import get_book
     body = await request.json()
     enabled = bool(body.get("enabled")) if isinstance(body, dict) else False
-    return await asyncio.to_thread(WeatherLiveBook().set_enabled, enabled)
+    return await asyncio.to_thread(get_book().set_enabled, enabled)
 
 
 @app.post("/api/weather-live/cancel-all")
 async def weather_live_cancel_all() -> dict:
-    from app.weather_live import WeatherLiveBook
-    book = WeatherLiveBook()
+    from app.weather_live import get_book
+    book = get_book()
     cancelled = await asyncio.to_thread(book.cancel_all_open_orders, "ручная отмена из дашборда")
     return {"cancelled": cancelled, "state": await asyncio.to_thread(book.summary)}
 
 
 @app.post("/api/weather-live/refresh")
 async def weather_live_refresh() -> dict:
-    from app.weather_live import SNAPSHOT_STALE_SEC, WeatherLiveBook, load_latest_snapshot_rows
-    book = WeatherLiveBook()
+    from app.weather_live import SNAPSHOT_STALE_SEC, get_book, load_latest_snapshot_rows
+    book = get_book()
+    book.reset_stop_pauses()
     await asyncio.to_thread(book.sync_budget)
     info = await asyncio.to_thread(book.refresh_wallet)
     await asyncio.to_thread(book.sync_orders_and_fills)
@@ -1157,9 +1158,8 @@ async def weather_live_refresh() -> dict:
     book.note_snapshot(ts)
     now = time.time()
     if ts is None or now - ts > SNAPSHOT_STALE_SEC:
-        first = await asyncio.to_thread(book.enter_risk_mode, None if ts is None else now - ts)
-        if first:
-            await asyncio.to_thread(book.apply_snapshot_cycle, [], now, True)
+        await asyncio.to_thread(book.enter_risk_mode, None if ts is None else now - ts)
+        await asyncio.to_thread(book.apply_snapshot_cycle, rows, now, True)
     else:
         await asyncio.to_thread(book.apply_snapshot_cycle, rows, now)
     return {"wallet": info, "state": await asyncio.to_thread(book.summary)}

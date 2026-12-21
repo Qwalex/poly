@@ -20,7 +20,14 @@ MIN_SHARES = 5.0
 ORDER_SLIPPAGE = 0.01
 
 LIVE_ORDER_STATUSES = {"LIVE", "OPEN", "UNMATCHED", "DELAYED"}
-CANCEL_ORDER_STATUSES = {"CANCELED", "CANCELLED", "EXPIRED"}
+CANCEL_ORDER_STATUSES = {
+    "CANCELED",
+    "CANCELLED",
+    "EXPIRED",
+    "CANCELED_MARKET_RESOLVED",
+    "CANCELLED_MARKET_RESOLVED",
+    "INVALID",
+}
 
 
 def _safe_text(text: Any) -> str:
@@ -63,7 +70,7 @@ def keep_open_despite_missing(snap: dict | None, filled_shares: float, order_sha
         return False
     if status in LIVE_ORDER_STATUSES:
         return True
-    if status in CANCEL_ORDER_STATUSES:
+    if status in CANCEL_ORDER_STATUSES or status == "MATCHED":
         return False
     if not status:
         return False
@@ -309,10 +316,7 @@ class CLOBLiveExecutor:
             opts = self._order_options(meta)
             with self.exchange._lock:
                 cl = self._client()
-                raw_bal = cl.get_balance_allowance(
-                    BalanceAllowanceParams(asset_type=AssetType.CONDITIONAL, token_id=str(token_id))
-                )
-                on_chain_sh = int(_field(raw_bal, "balance") or 0) / 1_000_000.0
+                on_chain_sh = self._read_conditional_balance_locked(cl, str(token_id)) or 0.0
                 sell_sh = math.floor(min(float(shares), on_chain_sh if on_chain_sh > 0 else float(shares)) * 100.0) / 100.0
                 if sell_sh <= 0.01:
                     return {
@@ -346,6 +350,13 @@ class CLOBLiveExecutor:
                 confirmed = self._confirm_taker_order(oid, attempts=2, pause_s=1.0)
                 if confirmed:
                     making, c_px, taking = confirmed
+                else:
+                    snap = self.fetch_order_matched(oid)
+                    if snap and float(snap.get("shares") or 0.0) > 0.0:
+                        making = float(snap["shares"])
+                        s_px = float(snap.get("price") or 0.0)
+                        c_px = s_px if 0.0 < s_px < 1.0 else floor_px
+                        taking = making * c_px
             if making > 0 and taking > 0:
                 return {
                     "ok": True,
@@ -455,18 +466,46 @@ class CLOBLiveExecutor:
         from app.copytrade import fetch_clob_quotes
         return fetch_clob_quotes([str(t) for t in token_ids if str(t or "").strip()])
 
+    def _read_conditional_balance_locked(self, cl: Any, token_id: str) -> float | None:
+        """Читает баланс условного токена (с поддержкой Protocol V2 CONDITIONAL-V2).
+
+        Вызывается под self.exchange._lock. Возвращает None, если ни один запрос не удался.
+        """
+        from py_clob_client_v2 import AssetType, BalanceAllowanceParams
+        from app.trading import _field
+
+        with self._meta_lock:
+            cached = self._meta_cache.get(token_id)
+            version = str(cached[1].get("version") or "v2").lower() if cached else "v2"
+        asset_types = (
+            [AssetType.CONDITIONAL]
+            if version != "v2"
+            else ["CONDITIONAL-V2", AssetType.CONDITIONAL]
+        )
+        got_zero = False
+        for asset_type in asset_types:
+            try:
+                raw = cl.get_balance_allowance(
+                    BalanceAllowanceParams(asset_type=asset_type, token_id=str(token_id))
+                )
+                bal = int(_field(raw, "balance") or 0) / 1_000_000.0
+                if bal > 0.0:
+                    return bal
+                got_zero = True
+            except Exception as exc:
+                log.info(
+                    "live_clob conditional balance %s (%s): %s",
+                    str(token_id)[:12], asset_type, _safe_text(exc),
+                )
+        return 0.0 if got_zero else None
+
     def conditional_balance(self, token_id: str) -> float | None:
-        """Баланс ERC-1155 токена на кошельке. None — биржа не ответила."""
+        """Баланс ERC-1155 / V2-позиции на кошельке. None — биржа не ответила."""
         if not token_id:
             return None
         try:
-            from py_clob_client_v2 import AssetType, BalanceAllowanceParams
-            from app.trading import _field
             with self.exchange._lock:
-                raw = self._client().get_balance_allowance(
-                    BalanceAllowanceParams(asset_type=AssetType.CONDITIONAL, token_id=str(token_id))
-                )
-            return int(_field(raw, "balance") or 0) / 1_000_000.0
+                return self._read_conditional_balance_locked(self._client(), str(token_id))
         except Exception as exc:
             log.info("live_clob conditional balance %s: %s", str(token_id)[:12], _safe_text(exc))
             return None

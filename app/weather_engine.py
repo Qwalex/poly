@@ -65,7 +65,7 @@ PX_MAX = 0.80
 MAKER_MARGIN = 0.08
 MAKER_MAX_GAP = 0.24       # p − лимитка шире 24¢ на проверке 1/3 убыточно (подбор по нижней границе ROI)
 MAKER_CANCEL_MARGIN = 0.04
-BACKTEST_REV = 4           # смена правила бэктеста: ask-only филл, кэш без этой ревизии пересчитывается
+BACKTEST_REV = 5           # смена правила бэктеста: добавлено реальное правило (потолок 24¢ + стоп модели)
 ALLOW_TAKER = False      # тейкер отключён по бэктесту 2/3 -> 1/3 (-40.6% train / -22.7% test)
 TAKER_EDGE = 0.14
 MAX_EDGE_SANITY = 0.32   # >32¢ расхождение с ликвидным рынком — почти всегда смещение станции, пропускаем
@@ -1900,6 +1900,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             train_city_bias[ck_l] = max(-clip, min(clip, sum(errs) / len(errs)))
 
     rules = (
+        ("weather_maker (чистый ансамбль, потолок 24¢ + стоп модели)", "maker", 0.08, True, 2, MAKER_MAX_GAP),
         ("weather_maker (чистый ансамбль, потолок 24¢)", "maker", 0.08, False, 2, MAKER_MAX_GAP),
         ("weather_maker (старое ядро 1.3x, потолок 24¢)", "maker", 0.08, False, 3, MAKER_MAX_GAP),
         ("weather_maker (чистый ансамбль, пробой ≥1¢)", "maker", 0.08, False, 2, None),
