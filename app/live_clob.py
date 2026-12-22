@@ -85,6 +85,7 @@ class CLOBLiveExecutor:
         self.exchange = Exchange(env_suffix=env_suffix)
         self._meta_cache: dict[str, tuple[float, dict]] = {}
         self._meta_lock = threading.Lock()
+        self.last_trades_ok: bool = True
 
     def balance_now(self) -> dict:
         return self.exchange.balance_now()
@@ -553,10 +554,13 @@ class CLOBLiveExecutor:
             with self.exchange._lock:
                 trades = self._client().get_trades(only_first_page=True)
         except Exception as exc:
+            self.last_trades_ok = False
             log.warning("live_clob get_trades error: %s", _safe_text(exc))
             return []
         if not isinstance(trades, list):
+            self.last_trades_ok = False
             return []
+        self.last_trades_ok = True
         fills: list[dict] = []
         for t in trades[:120]:
             if not isinstance(t, dict):

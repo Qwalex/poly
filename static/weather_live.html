@@ -300,7 +300,11 @@ async function paint() {
   const notices = [];
   if (data.lastError) notices.push(`Последнее сообщение биржи: ${data.lastError}`);
   if (data.budgetSynced === false) notices.push(`Лимит стратегии в базе ${money(data.budget)} расходится с .env ${money(data.configuredBudget)}; после refresh будет применён ${money(data.configuredBudget)}.`);
-  if (data.walletShortfall > 0) notices.push(`Нехватка бюджета: свободно ${money(data.walletBalance)} при лимите ${money(data.budget)} (${money(data.walletShortfall)}); новые входы заблокированы.`);
+  if (data.walletGuard && data.walletGuard !== data.lastError) {
+    notices.push(`Входы заблокированы: ${data.walletGuard}.`);
+  } else if (!data.walletGuard && data.walletShortfall > 0.5) {
+    notices.push(`Нехватка бюджета: свободно ${money(data.walletBalance)} + в позициях ${money(data.openStake)} при ожидаемом бюджете ${money(data.expectedBudget ?? data.budget)} (нехватка ${money(data.walletShortfall)}); новые входы заблокированы.`);
+  }
   if ((data.cancelErrors || 0) > 0) notices.push(`Отмен не подтверждено биржей: ${data.cancelErrors}. Такие заявки оставлены открытыми, повторная заявка не ставится.`);
   if ((data.redeemable || []).length) notices.push(`Auto-Redeem не выкупил шары: ${data.redeemable.length} рынков. Проверьте Settings → Trading → Auto redeem your wins или выкупите вручную.`);
   if (data.riskMode) notices.push(`Риск-режим: снимок модели устарел или пропал, новые входы запрещены, открытые лимитки сняты.`);

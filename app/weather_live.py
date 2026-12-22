@@ -409,6 +409,8 @@ class WeatherLiveBook:
         self._stop_alerted: set[str] = set()
         self._price_review_at: dict[str, float] = {}
         self._last_budget_alert: float | None = None
+        self._budget_alert_active: bool = False
+        self._budget_guard_streak: int = 0
         self._price_review_since: dict[str, float] = {}
         key = str(self.path.resolve())
         with _INIT_LOCK:
@@ -749,35 +751,10 @@ class WeatherLiveBook:
                 total += float(row["shares"] or 0.0)
         return total
 
-    def _wallet_guard_reason_conn(self, conn: sqlite3.Connection) -> str:
-        """Причина, по которой новые входы запрещены (другой счёт, нет баланса или блокировка по плану)."""
+    def _wallet_shortfall_details_conn(self, conn: sqlite3.Connection) -> dict[str, float]:
         cfg = self._cfg(conn)
         budget = float(cfg["budget"])
         wb = cfg.get("wallet_balance")
-        _cash, _equity, open_cost, _open_val = self._account(conn)
-        others = self._other_account_books_active()
-        if others:
-            return "на кошельке _3 включена другая книга: " + ", ".join(others)
-        if wb is None or not math.isfinite(float(wb)):
-            return ""
-        shortfall = self._wallet_shortfall_conn(conn)
-        if shortfall > WALLET_IDLE_TOLERANCE:
-            return (
-                f"кошелёк: свободно ${float(wb):.2f} + в позициях ${open_cost:.2f} "
-                f"< бюджета ${budget:.2f} (нехватка ${shortfall:.2f})"
-            )
-        return ""
-
-    def _set_risk_mode_conn(self, conn: sqlite3.Connection, active: bool) -> None:
-        conn.execute("update config set risk_mode = ? where id = 1", (1 if active else 0,))
-        self.risk_mode = bool(active)
-
-    def _wallet_shortfall_conn(self, conn: sqlite3.Connection) -> float:
-        cfg = self._cfg(conn)
-        budget = float(cfg["budget"])
-        wb = cfg.get("wallet_balance")
-        if wb is None or not math.isfinite(float(wb)):
-            return 0.0
         closed_pnl = float(
             conn.execute(
                 "select coalesce(sum(pnl), 0) from positions where status = 'closed'"
@@ -787,8 +764,58 @@ class WeatherLiveBook:
         _cash, _equity, open_cost, _open_val = self._account(conn)
         expected_total = min(budget, max(0.0, budget + closed_pnl))
         pending_redeem = self._pending_redeem_payout_conn(conn)
+        if wb is None or not math.isfinite(float(wb)):
+            return {
+                "budget": budget,
+                "closed_pnl": closed_pnl,
+                "expected_total": expected_total,
+                "open_cost": open_cost,
+                "pending_redeem": pending_redeem,
+                "actual": 0.0,
+                "shortfall": 0.0,
+            }
         actual = max(0.0, float(wb)) + max(0.0, open_cost) + pending_redeem
-        return round(max(0.0, expected_total - actual), 2)
+        shortfall = round(max(0.0, expected_total - actual), 2)
+        return {
+            "budget": budget,
+            "closed_pnl": closed_pnl,
+            "expected_total": expected_total,
+            "open_cost": open_cost,
+            "pending_redeem": pending_redeem,
+            "actual": actual,
+            "shortfall": shortfall,
+        }
+
+    def _wallet_guard_reason_conn(self, conn: sqlite3.Connection) -> str:
+        """Причина, по которой новые входы запрещены (другой счёт, нет баланса или блокировка по плану)."""
+        cfg = self._cfg(conn)
+        wb = cfg.get("wallet_balance")
+        others = self._other_account_books_active()
+        if others:
+            return "на кошельке _3 включена другая книга: " + ", ".join(others)
+        if wb is None or not math.isfinite(float(wb)):
+            return ""
+        d = self._wallet_shortfall_details_conn(conn)
+        shortfall = d["shortfall"]
+        if shortfall > WALLET_IDLE_TOLERANCE:
+            parts = f"свободно ${float(wb):.2f} + в позициях ${d['open_cost']:.2f}"
+            if d["pending_redeem"] > 0.005:
+                parts += f" + к выкупу ${d['pending_redeem']:.2f}"
+            if d["expected_total"] < d["budget"] - 0.005:
+                pnl_str = f"{'-' if d['closed_pnl'] < 0 else '+'}${abs(d['closed_pnl']):.2f}"
+                return (
+                    f"кошелёк: {parts} < ожидаемых ${d['expected_total']:.2f} "
+                    f"(бюджет ${d['budget']:.2f}, closed PnL {pnl_str}; нехватка ${shortfall:.2f})"
+                )
+            return f"кошелёк: {parts} < бюджета ${d['budget']:.2f} (нехватка ${shortfall:.2f})"
+        return ""
+
+    def _set_risk_mode_conn(self, conn: sqlite3.Connection, active: bool) -> None:
+        conn.execute("update config set risk_mode = ? where id = 1", (1 if active else 0,))
+        self.risk_mode = bool(active)
+
+    def _wallet_shortfall_conn(self, conn: sqlite3.Connection) -> float:
+        return self._wallet_shortfall_details_conn(conn)["shortfall"]
 
     def _exposure_snapshot_conn(
         self,
@@ -889,37 +916,108 @@ class WeatherLiveBook:
             out["cancelled"] = cancelled
         return out
 
+    def _has_tracked_orders_conn(self, conn: sqlite3.Connection, now: float) -> tuple[bool, bool]:
+        """Возвращает (has_open, has_tracked) — есть ли открытые или недавно снятые ордера с недофиллом."""
+        has_open = (
+            conn.execute("select 1 from live_orders where order_id <> '' and status = 'open' limit 1").fetchone()
+            is not None
+        )
+        if has_open:
+            return True, True
+        cancel_cutoff_iso = datetime.fromtimestamp(
+            now - ORDER_MATCH_AFTER_CANCEL_SEC, tz=timezone.utc
+        ).isoformat(timespec="seconds")
+        has_recent_cancelled = (
+            conn.execute(
+                """select 1 from live_orders
+                   where order_id <> '' and status = 'cancelled'
+                     and filled_shares + 0.05 < shares and updated_at >= ?
+                   limit 1""",
+                (cancel_cutoff_iso,),
+            ).fetchone()
+            is not None
+        )
+        return False, has_recent_cancelled
+
     def refresh_wallet(self) -> dict:
-        info = self._exec().balance_now()
-        now = _now_iso()
-        guard = ""
-        with self._lock, self._connect() as conn:
-            if info.get("ok"):
+        with self._op_lock:
+            info = self._exec().balance_now()
+            now_ts = time.time()
+            now = _now_iso()
+            if not info.get("ok"):
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        "update config set wallet_checked_at = ?, last_error = ? where id = 1",
+                        (now, _safe_text(info.get("message") or "wallet check failed")),
+                    )
+                return info
+
+            need_resync = False
+            with self._lock, self._connect() as conn:
                 conn.execute(
                     """update config set wallet_balance = ?, wallet_allowance = ?,
                        wallet_checked_at = ? where id = 1""",
                     (float(info["balance"]), float(info.get("allowance") or 0.0), now),
                 )
+                shortfall = self._wallet_shortfall_conn(conn)
+                if shortfall > WALLET_IDLE_TOLERANCE:
+                    _has_open, has_tracked = self._has_tracked_orders_conn(conn, now_ts)
+                    need_resync = has_tracked
+
+            if need_resync:
+                try:
+                    sync_res = self._sync_orders_and_fills_locked(force_match=True)
+                except Exception:
+                    log.warning("weather_live: пересинхронизация ордеров в refresh_wallet не удалась", exc_info=True)
+                    sync_res = {"fills": 0}
+                if sync_res.get("fills"):
+                    re_info = self._exec().balance_now()
+                    if re_info.get("ok"):
+                        info = re_info
+                        now = _now_iso()
+                        with self._lock, self._connect() as conn:
+                            conn.execute(
+                                """update config set wallet_balance = ?, wallet_allowance = ?,
+                                   wallet_checked_at = ? where id = 1""",
+                                (float(info["balance"]), float(info.get("allowance") or 0.0), now),
+                            )
+
+            guard = ""
+            ping_msg = ""
+            with self._lock, self._connect() as conn:
                 guard = self._wallet_guard_reason_conn(conn)
+                has_open, _has_tracked = self._has_tracked_orders_conn(conn, time.time())
                 if guard:
                     conn.execute("update config set last_error = ? where id = 1", (_safe_text(guard),))
+                    self._budget_guard_streak += 1
+                    is_other_book = guard.startswith("на кошельке _3 включена")
+                    ready_to_alert = is_other_book or (not has_open) or (self._budget_guard_streak >= 2)
+                    if ready_to_alert and (
+                        self._last_budget_alert is None
+                        or time.time() - self._last_budget_alert >= 3600.0
+                    ):
+                        self._last_budget_alert = time.time()
+                        self._budget_alert_active = True
+                        ping_msg = f"[Реал погода] входы заблокированы: {guard}"
                 else:
+                    self._budget_guard_streak = 0
                     # Причина блокировки ушла (пополнили кошелёк/выкупили шары) — старый
                     # guard-текст в last_error не должен висеть.
                     prev_err = str(self._cfg(conn).get("last_error") or "")
                     if prev_err.startswith(("кошелёк:", "на кошельке _3 включена")):
                         conn.execute("update config set last_error = '' where id = 1")
-                if guard and (
-                    self._last_budget_alert is None
-                    or time.time() - self._last_budget_alert >= 3600.0
-                ):
-                    self._last_budget_alert = time.time()
-                    _ping(f"[Реал погода] входы заблокированы: {guard}")
-            else:
-                conn.execute(
-                    "update config set wallet_checked_at = ?, last_error = ? where id = 1",
-                    (now, _safe_text(info.get("message") or "wallet check failed")),
-                )
+                    if self._budget_alert_active:
+                        self._budget_alert_active = False
+                        self._last_budget_alert = None
+                        _cash, _eq, open_cost, _ov = self._account(conn)
+                        wb = float(self._cfg(conn).get("wallet_balance") or 0.0)
+                        ping_msg = (
+                            f"[Реал погода] входы разблокированы: "
+                            f"кошелёк ${wb:.2f} + в позициях ${open_cost:.2f}"
+                        )
+
+        if ping_msg:
+            _ping(ping_msg)
         if guard:
             return {**info, "guard": guard, "walletBalance": info.get("balance"), "message": guard}
         return info
@@ -1473,12 +1571,12 @@ class WeatherLiveBook:
             )
         return ok
 
-    def sync_orders_and_fills(self) -> dict:
+    def sync_orders_and_fills(self, *, force_match: bool = False) -> dict:
         """Сверяет открытые и недавно снятые лимитки с биржей и фиксирует реальные филлы."""
         with self._op_lock:
-            return self._sync_orders_and_fills_locked()
+            return self._sync_orders_and_fills_locked(force_match=force_match)
 
-    def _sync_orders_and_fills_locked(self) -> dict:
+    def _sync_orders_and_fills_locked(self, *, force_match: bool = False) -> dict:
         now = time.time()
         cancel_cutoff_iso = datetime.fromtimestamp(
             now - ORDER_MATCH_AFTER_CANCEL_SEC, tz=timezone.utc
@@ -1504,21 +1602,23 @@ class WeatherLiveBook:
         ex = self._exec()
         open_on_exchange = ex.fetch_open_order_ids()
         recent_fills = ex.fetch_recent_fills_for_orders(set(order_by_oid.keys()))
+        trades_failed = getattr(ex, "last_trades_ok", True) is False
         matches: dict[str, dict | None] = {}
         if hasattr(ex, "fetch_order_matched"):
             for order in tracked:
                 oid = str(order.get("order_id") or "").strip().lower()
                 if not oid:
                     continue
-                last_chk = self._match_checked.get(oid)
-                if order["status"] != "open":
-                    if last_chk is not None and now - last_chk < MATCH_RECHECK_SEC:
-                        continue
-                elif open_on_exchange is not None and oid in open_on_exchange:
-                    # Ордер подтверждённо стоит в стакане: опрашиваем get_order реже,
-                    # чтобы не расходовать rate limit (лента get_trades идёт на каждом синке).
-                    if last_chk is not None and now - last_chk < MATCH_RECHECK_SEC:
-                        continue
+                if not force_match:
+                    last_chk = self._match_checked.get(oid)
+                    if order["status"] != "open":
+                        if last_chk is not None and now - last_chk < MATCH_RECHECK_SEC:
+                            continue
+                    elif not trades_failed and open_on_exchange is not None and oid in open_on_exchange:
+                        # Ордер подтверждённо стоит в стакане: опрашиваем get_order реже,
+                        # чтобы не расходовать rate limit (лента get_trades идёт на каждом синке).
+                        if last_chk is not None and now - last_chk < MATCH_RECHECK_SEC:
+                            continue
                 matches[oid] = ex.fetch_order_matched(str(order.get("order_id") or ""))
                 self._match_checked[oid] = now
 
@@ -2690,7 +2790,9 @@ class WeatherLiveBook:
             enabled = bool(int(cfg["enabled"]))
             cash, equity, open_cost, _open_val = self._account(conn)
             avail_cash = self._available_cash_conn(conn)
-            wallet_shortfall = self._wallet_shortfall_conn(conn)
+            shortfall_details = self._wallet_shortfall_details_conn(conn)
+            wallet_shortfall = shortfall_details["shortfall"]
+            wallet_guard = self._wallet_guard_reason_conn(conn)
             effective_budget = self._effective_budget_conn(conn)
             fees_paid = float(
                 conn.execute("select coalesce(sum(fee), 0) from positions").fetchone()[0] or 0.0
@@ -2800,6 +2902,8 @@ class WeatherLiveBook:
             "walletAllowance": cfg.get("wallet_allowance"),
             "walletCheckedAt": cfg.get("wallet_checked_at"),
             "walletShortfall": wallet_shortfall,
+            "walletGuard": wallet_guard,
+            "expectedBudget": round(shortfall_details["expected_total"], 2),
             "effectiveBudget": round(effective_budget, 2),
             "configuredBudget": round(configured_budget(), 2),
             "budgetSynced": abs(configured_budget() - budget) < 1e-9,
@@ -2837,6 +2941,13 @@ async def run_loop(resolve) -> None:
         await asyncio.to_thread(book.sync_budget)
     except Exception:
         log.warning("weather_live: sync_budget на старте не удался", exc_info=True)
+    book.sync_healthy = False
+    try:
+        await asyncio.to_thread(book.sync_orders_and_fills)
+        book.sync_healthy = True
+    except Exception:
+        log.warning("weather_live: стартовый sync не удался, новые заявки не ставятся", exc_info=True)
+        book.sync_healthy = False
     try:
         info = await asyncio.to_thread(book.refresh_wallet)
         log.info(
@@ -2845,14 +2956,6 @@ async def run_loop(resolve) -> None:
         )
     except Exception:
         log.warning("weather_live: не удалось прочитать баланс на старте", exc_info=True)
-
-    book.sync_healthy = False
-    try:
-        await asyncio.to_thread(book.sync_orders_and_fills)
-        book.sync_healthy = True
-    except Exception:
-        log.warning("weather_live: стартовый sync не удался, новые заявки не ставятся", exc_info=True)
-        book.sync_healthy = False
     # Выигрыши на кошельке, ждущие ручного redeem (клиент CLOB не умеет on-chain redeem).
     try:
         await asyncio.to_thread(book.check_redeemable)

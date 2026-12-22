@@ -1495,6 +1495,158 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(len(self.ex.fak_sells), 0)
         self.assertEqual(len(self.book.summary()["open"]), 1)
 
+    def test_race_refresh_wallet_resyncs_fill_before_guard(self) -> None:
+        # Гонка 15:45:49 UTC: биржа уже списала стоимость филла, но лента /data/trades отдала 500,
+        # а _match_checked свеж. refresh_wallet обязан принудительно сверить ордера, подтянуть
+        # филл по size_matched и не выставлять ложную блокировку/алерт.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        stake = round(shares * 0.54, 4)
+        # Баланс уже уменьшен на стоимость филла, ордер исполнен, но в БД филл ещё не записан.
+        self.ex.balance = round(self.ex.balance - stake, 4)
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return = []
+        self.ex.last_trades_ok = False
+        self.ex.matched[oid.lower()] = {
+            "shares": shares, "price": 0.54, "token_id": "ty1", "status": "MATCHED",
+        }
+        self.book._match_checked[oid.lower()] = time.time()
+        self.sent.clear()
+
+        self.book.refresh_wallet()
+
+        s = self.book.summary()
+        self.assertEqual(float(s["walletShortfall"]), 0.0)
+        self.assertEqual(s["lastError"], "")
+        self.assertEqual(len(s["open"]), 1)
+        self.assertAlmostEqual(float(s["open"][0]["shares"]), shares, places=2)
+        self.assertEqual(s["orders"][0]["status"], "filled")
+        self.assertFalse(any("входы заблокированы" in m for m in self.sent), self.sent)
+
+    def test_sync_uses_get_order_when_trades_feed_failed(self) -> None:
+        # При сбое get_trades (last_trades_ok=False) обычный sync обязан опрашивать get_order,
+        # даже если _match_checked ещё свеж, иначе филл ждёт 20 секунд.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        self.ex.fills_to_return = []
+        self.ex.last_trades_ok = False
+        self.ex.matched[oid.lower()] = {
+            "shares": shares, "price": 0.54, "token_id": "ty1", "status": "MATCHED",
+        }
+        self.book._match_checked[oid.lower()] = time.time()
+
+        self.book.sync_orders_and_fills()
+
+        s = self.book.summary()
+        self.assertEqual(len(s["open"]), 1)
+        self.assertAlmostEqual(float(s["open"][0]["shares"]), shares, places=2)
+        self.assertEqual(s["orders"][0]["status"], "filled")
+
+    def test_wallet_guard_text_shows_expected_total_and_closed_pnl(self) -> None:
+        # Инцидент 22.12: budget=30, closed_pnl=-1.71, кошелёк=15.01, позиции=11.65 -> нехватка 1.63.
+        # Текст guard обязан показывать expected_total и closed PnL, чтобы арифметика сходилась.
+        now_iso = "2026-12-22T15:27:25+00:00"
+        open_stakes = [2.60, 3.00, 3.15, 2.90]
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update config set budget = 30.0 where id = 1")
+            for idx, stake in enumerate(open_stakes, start=1):
+                conn.execute(
+                    """insert into positions (
+                         token_id, condition_id, event_key, city, city_key, target_date,
+                         bucket_label, title, side, p_ens_entry, price, shares, stake, mark, opened_at
+                       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        f"tok{idx}", f"cid{idx}", f"c{idx}:2026-12-22", f"C{idx}", f"c{idx}",
+                        "2026-12-22", "10°C", f"Title {idx}", "No", 0.7, 0.5,
+                        round(stake / 0.5, 4), stake, 0.5, now_iso,
+                    ),
+                )
+            conn.execute(
+                """insert into positions (
+                     token_id, condition_id, event_key, city, city_key, target_date,
+                     bucket_label, title, side, p_ens_entry, price, shares, stake, mark,
+                     opened_at, status, closed_at, close_price, pnl, close_reason
+                   ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?, ?, ?)""",
+                (
+                    "tok_closed", "cid_closed", "tokyo:2026-12-22", "Tokyo", "tokyo",
+                    "2026-12-22", "10°C", "Closed", "No", 0.77, 0.54, 5.0, 2.70, 0.0,
+                    now_iso, now_iso, 0.0, -1.71, "resolved_loss",
+                ),
+            )
+        self.ex.balance = 15.01
+        self.sent.clear()
+
+        self.book.refresh_wallet()
+
+        s = self.book.summary()
+        guard = s["walletGuard"]
+        self.assertEqual(guard, s["lastError"])
+        self.assertTrue(guard.startswith("кошелёк:"), guard)
+        self.assertIn("свободно $15.01", guard)
+        self.assertIn("в позициях $11.65", guard)
+        self.assertIn("ожидаемых $28.29", guard)
+        self.assertIn("бюджет $30.00", guard)
+        self.assertIn("closed PnL -$1.71", guard)
+        self.assertIn("нехватка $1.63", guard)
+        self.assertAlmostEqual(float(s["walletShortfall"]), 1.63, places=2)
+        self.assertAlmostEqual(float(s["expectedBudget"]), 28.29, places=2)
+        self.assertTrue(any("входы заблокированы: кошелёк:" in m for m in self.sent), self.sent)
+
+    def test_wallet_block_and_unblock_telegram_notifications(self) -> None:
+        # Реальная нехватка без ордеров шлёт алерт сразу; пополнение очищает last_error
+        # и один раз шлёт уведомление о разблокировке; повторный refresh молчит.
+        self.sent.clear()
+        self.ex.balance = 10.0
+        self.book.refresh_wallet()
+        s = self.book.summary()
+        self.assertTrue(s["lastError"].startswith("кошелёк:"), s["lastError"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith("[Реал погода] входы заблокированы:"), self.sent[0])
+        self.assertTrue(self.book._budget_alert_active)
+
+        self.ex.balance = 40.0
+        self.book.refresh_wallet()
+        s = self.book.summary()
+        self.assertEqual(s["lastError"], "")
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("входы разблокированы", self.sent[1])
+        self.assertIn("$40.00", self.sent[1])
+        self.assertFalse(self.book._budget_alert_active)
+
+        self.book.refresh_wallet()
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.book.summary()["lastError"], "")
+
+    def test_wallet_guard_delays_alert_with_open_order_for_eventual_consistency(self) -> None:
+        # При живой открытой лимитке (списание уже прошло, size_matched ещё не доехал)
+        # 1-й refresh выставляет last_error без спама, 2-й подряд — шлёт один алерт.
+        self.book.set_enabled(True)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        shares = float(order["shares"])
+        stake = round(shares * 0.54, 4)
+        self.ex.balance = round(self.ex.balance - stake, 4)
+        self.book._match_checked[oid.lower()] = time.time()
+        self.sent.clear()
+
+        self.book.refresh_wallet()
+        self.assertTrue(self.book.summary()["lastError"].startswith("кошелёк:"))
+        self.assertEqual(self.sent, [])
+
+        self.book.refresh_wallet()
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith("[Реал погода] входы заблокированы:"), self.sent[0])
+
+        self.book.refresh_wallet()
+        self.assertEqual(len(self.sent), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
