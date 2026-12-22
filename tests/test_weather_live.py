@@ -1161,23 +1161,102 @@ class TestWeatherLiveBook(unittest.TestCase):
             )
         saved_redeemed = wl._condition_redeemed
         saved_fetch = wl._market_redeemable
+        redeem_calls: list[str] = []
+        market_calls: list[str] = []
         try:
-            wl._condition_redeemed = lambda cid, funder=None: True
-            wl._market_redeemable = lambda cid: True
+            def _spy_redeemed(cid: str, funder: str | None = None) -> bool:
+                redeem_calls.append(cid)
+                return True
+
+            def _spy_market(cid: str) -> bool:
+                market_calls.append(cid)
+                return True
+
+            wl._condition_redeemed = _spy_redeemed
+            wl._market_redeemable = _spy_market
             self.book._redeem_checked.clear()
             out = self.book.check_redeemable()
             self.assertEqual(out, [])
             s = self.book.summary()
             self.assertEqual(s["redeemable"], [])
             self.assertEqual(s["redeemed"], ["wc_old"])
-            # Повторная проверка не дублирует подтверждение.
+            self.assertEqual(redeem_calls, ["wc_old"])
+            self.assertEqual(market_calls, [])
+            # Повторная проверка уже выкупленного рынка не делает повторных HTTP-вызовов.
             self.book._redeem_checked.clear()
             out2 = self.book.check_redeemable()
             self.assertEqual(out2, [])
             self.assertEqual(self.book.summary()["redeemed"], ["wc_old"])
+            self.assertEqual(redeem_calls, ["wc_old"])
+            self.assertEqual(market_calls, [])
         finally:
             wl._condition_redeemed = saved_redeemed
             wl._market_redeemable = saved_fetch
+
+    def test_redeem_funder_has_no_account1_fallback_and_ignores_zero_size(self) -> None:
+        # _redeem_funder читает только POLYMARKET_FUNDER_3 (не Счёт 1).
+        saved_f1 = os.environ.get("POLYMARKET_FUNDER")
+        saved_f3 = os.environ.get("POLYMARKET_FUNDER_3")
+        saved_get = wl.httpx.get
+        try:
+            os.environ["POLYMARKET_FUNDER"] = "0x1111111111111111111111111111111111111111"
+            os.environ.pop("POLYMARKET_FUNDER_3", None)
+            self.assertEqual(wl._redeem_funder(), "")
+            os.environ["POLYMARKET_FUNDER_3"] = "0x3333333333333333333333333333333333333333"
+            self.assertEqual(wl._redeem_funder(), "0x3333333333333333333333333333333333333333")
+
+            class _Resp:
+                def __init__(self, rows: list[dict]) -> None:
+                    self.status_code = 200
+                    self._rows = rows
+
+                def json(self) -> dict:
+                    return {"data": self._rows}
+
+            # REDEEM с нулевым размером не считается подтверждением выкупа.
+            wl.httpx.get = lambda *a, **kw: _Resp([
+                {"type": "REDEEM", "condition_id": "0xabc", "size": 0.0, "usdc_size": 0.0}
+            ])
+            self.assertFalse(wl._condition_redeemed("0xABC"))
+            # Положительный size / usdc_size подтверждает выкуп (регистронезависимо).
+            wl.httpx.get = lambda *a, **kw: _Resp([
+                {"type": "REDEEM", "condition_id": "0xabc", "size": 5.0, "usdc_size": 5.0}
+            ])
+            self.assertTrue(wl._condition_redeemed("0xABC"))
+        finally:
+            wl.httpx.get = saved_get
+            if saved_f1 is None:
+                os.environ.pop("POLYMARKET_FUNDER", None)
+            else:
+                os.environ["POLYMARKET_FUNDER"] = saved_f1
+            if saved_f3 is None:
+                os.environ.pop("POLYMARKET_FUNDER_3", None)
+            else:
+                os.environ["POLYMARKET_FUNDER_3"] = saved_f3
+
+    def test_prune_redeemable_trims_expired_redeemed_entries(self) -> None:
+        # Устаревшие записи config.redeemed (старше grace) чистятся, чтобы строка не росла бесконечно.
+        old = time.strftime(
+            "%Y-%m-%dT%H:%M:%S+00:00",
+            time.gmtime(time.time() - wl.REDEEM_SETTLE_GRACE_SEC - 3600),
+        )
+        recent = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 3600))
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update config set redeemed = 'wc_old,wc_new' where id = 1")
+            conn.execute(
+                """insert into positions (token_id, condition_id, event_key, city, city_key, target_date,
+                     bucket_label, title, side, p_ens_entry, p_ens_now, price, shares, stake, fee, mark,
+                     opened_at, status, closed_at, close_price, pnl, close_reason, order_id)
+                   values ('ty_old', 'wc_old', 'london:2026-12-08', 'London', 'london', '2026-12-08',
+                     '12°C', 't', 'Yes', 0.6, 1.0, 0.4, 5.0, 2.0, 0, 1, '2026-12-08T10:00:00+00:00',
+                     'closed', ?, 1, 3.0, 'resolved_win', 'oid1'),
+                   ('ty_new', 'wc_new', 'paris:2026-12-10', 'Paris', 'paris', '2026-12-10',
+                     '10°C', 't', 'Yes', 0.6, 1.0, 0.4, 5.0, 2.0, 0, 1, '2026-12-10T10:00:00+00:00',
+                     'closed', ?, 1, 3.0, 'resolved_win', 'oid2')""",
+                (old, recent),
+            )
+        self.book.prune_redeemable()
+        self.assertEqual(self.book.summary()["redeemed"], ["wc_new"])
 
     def test_check_redeemable_keeps_list_when_no_redeem_activity(self) -> None:
         # Grace ещё идёт, REDEEM в истории нет — рынок остаётся ждать выкупа.

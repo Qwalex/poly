@@ -292,15 +292,26 @@ def _market_redeemable(condition_id: str) -> bool | None:
 
 
 def _redeem_funder() -> str:
-    """Адрес кошелька Счёта 3 для проверки фактического REDEEM в Data API v2."""
+    """Адрес кошелька Счёта 3 для проверки фактического REDEEM в Data API v2.
+
+    Без fallback на основной POLYMARKET_FUNDER, чтобы не опрашивать чужой кошелёк.
+    """
     suffix = str(ENV_SUFFIX or "")
-    return (os.environ.get(f"POLYMARKET_FUNDER{suffix}") or os.environ.get("POLYMARKET_FUNDER") or "").strip()
+    return (os.environ.get(f"POLYMARKET_FUNDER{suffix}") or "").strip()
+
+
+def _positive_float(val: Any) -> bool:
+    try:
+        num = float(val)
+        return math.isfinite(num) and num > 0.0
+    except (TypeError, ValueError):
+        return False
 
 
 def _condition_redeemed(condition_id: str, funder: str | None = None) -> bool | None:
     """Фактически ли выкуплен resolved-рынок на кошельке (Data API v2 activity REDEEM).
 
-    True — в истории кошелька есть REDEEM по этому condition_id.
+    True — в истории кошелька есть REDEEM с положительным объёмом/выплатой по этому condition_id.
     False — API ответил, REDEEM по рынку ещё нет.
     None — адрес не задан или API недоступен: статус не меняем.
     """
@@ -322,9 +333,11 @@ def _condition_redeemed(condition_id: str, funder: str | None = None) -> bool | 
         rows = data.get("data") if isinstance(data, dict) else None
         if not isinstance(rows, list):
             return None
+        cid_lc = cid.lower()
         return any(
             str(row.get("type") or "").upper() == "REDEEM"
-            and str(row.get("condition_id") or "").lower() == cid.lower()
+            and str(row.get("condition_id") or "").strip().lower() == cid_lc
+            and (_positive_float(row.get("size")) or _positive_float(row.get("usdc_size")))
             for row in rows
             if isinstance(row, dict)
         )
@@ -716,14 +729,14 @@ class WeatherLiveBook:
         иначе она маскировала бы реальную нехватку бюджета.
         """
         cfg = self._cfg(conn)
-        redeemed = {c for c in str(cfg.get("redeemed") or "").split(",") if c}
+        redeemed = {c.strip().lower() for c in str(cfg.get("redeemed") or "").split(",") if c.strip()}
         now = time.time()
         total = 0.0
         for row in conn.execute(
             """select condition_id, shares, closed_at from positions
                where status = 'closed' and close_reason = 'resolved_win' and shares > 0.05"""
         ):
-            if str(row["condition_id"] or "") in redeemed:
+            if str(row["condition_id"] or "").strip().lower() in redeemed:
                 continue
             raw = str(row["closed_at"] or "")
             if not raw:
@@ -934,35 +947,44 @@ class WeatherLiveBook:
         Баланс CONDITIONAL через CLOB у _3 ненадёжен (0 и при открытых позициях),
         поэтому факт выкупа берём из Data API v2 (REDEEM в истории кошелька),
         а запасной критерий — истекший grace-период после резолва.
+        Устаревшие записи из config.redeemed (старше grace) тоже чистятся, чтобы
+        поле не росло бесконечно.
         """
         with self._lock, self._connect(readonly=True) as conn:
             cfg = self._cfg(conn)
-            stored = [c for c in str(cfg.get("redeemable") or "").split(",") if c]
-            redeemed = {c for c in str(cfg.get("redeemed") or "").split(",") if c}
-        if not stored:
+            stored = [c.strip() for c in str(cfg.get("redeemable") or "").split(",") if c.strip()]
+            redeemed_list = [c.strip() for c in str(cfg.get("redeemed") or "").split(",") if c.strip()]
+        if not stored and not redeemed_list:
             return []
+        redeemed_lc = {c.lower() for c in redeemed_list}
         keep: list[str] = []
         for cid in stored:
-            if cid in redeemed or self._redeem_grace_expired(cid):
+            if cid.lower() in redeemed_lc or self._redeem_grace_expired(cid):
                 continue
             keep.append(cid)
+        keep_redeemed: list[str] = [
+            cid for cid in redeemed_list if not self._redeem_grace_expired(cid)
+        ]
         dropped = [cid for cid in stored if cid not in keep]
         for cid in dropped:
             self._redeem_state.pop(cid, None)
-        if keep != stored:
+        if keep != stored or keep_redeemed != redeemed_list:
             with self._lock, self._connect() as conn:
                 conn.execute(
-                    "update config set redeemable = ?, redeem_checked_at = ? where id = 1",
-                    (",".join(keep), _now_iso()),
+                    "update config set redeemable = ?, redeemed = ?, redeem_checked_at = ? where id = 1",
+                    (",".join(keep), ",".join(keep_redeemed), _now_iso()),
                 )
         return keep
 
     def _mark_redeemed_conn(self, conn: sqlite3.Connection, cid: str) -> None:
-        cfg = self._cfg(conn)
-        redeemed = {c for c in str(cfg.get("redeemed") or "").split(",") if c}
-        if cid in redeemed:
+        cid_clean = str(cid or "").strip()
+        if not cid_clean:
             return
-        redeemed.add(cid)
+        cfg = self._cfg(conn)
+        redeemed = [c.strip() for c in str(cfg.get("redeemed") or "").split(",") if c.strip()]
+        if cid_clean.lower() in {c.lower() for c in redeemed}:
+            return
+        redeemed.append(cid_clean)
         conn.execute(
             "update config set redeemed = ?, redeem_checked_at = ? where id = 1",
             (",".join(sorted(redeemed)), _now_iso()),
@@ -971,7 +993,7 @@ class WeatherLiveBook:
             conn,
             "redeem",
             "выкуп подтверждён Data API v2 (REDEEM в истории кошелька)",
-            cid,
+            cid_clean,
         )
 
     def cancel_all_open_orders(self, reason: str = "отмена всех ордеров") -> int:
@@ -2566,6 +2588,11 @@ class WeatherLiveBook:
         except Exception:
             log.info("weather_live: prune_redeemable пропущен")
         with self._lock, self._connect(readonly=True) as conn:
+            already_redeemed = {
+                c.strip().lower()
+                for c in str(self._cfg(conn).get("redeemed") or "").split(",")
+                if c.strip()
+            }
             if condition_ids is None:
                 wins = [
                     dict(r)
@@ -2590,10 +2617,16 @@ class WeatherLiveBook:
         checked_any = False
         seen_cids: set[str] = set()
         for row in wins:
-            cid = str(row["condition_id"])
-            if cid in seen_cids:
+            cid = str(row["condition_id"]).strip()
+            cid_lc = cid.lower()
+            if not cid or cid_lc in seen_cids:
                 continue
-            seen_cids.add(cid)
+            seen_cids.add(cid_lc)
+            if cid_lc in already_redeemed:
+                # Выкуп уже подтверждён ранее — не дёргаем Data API v2 / CLOB повторно.
+                self._redeem_state[cid] = False
+                checked_any = True
+                continue
             if cid in self._redeem_checked and now - self._redeem_checked[cid] < REDEEM_INTERVAL_SEC:
                 continue
             self._redeem_checked[cid] = now
@@ -2610,6 +2643,7 @@ class WeatherLiveBook:
             if redeemed is True:
                 with self._lock, self._connect() as conn:
                     self._mark_redeemed_conn(conn, cid)
+                already_redeemed.add(cid_lc)
                 self._redeem_state[cid] = False
                 continue
             state = _market_redeemable(cid)
