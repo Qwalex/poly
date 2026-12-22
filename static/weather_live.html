@@ -321,8 +321,8 @@ async function paint() {
 
   const stats = [
     ["Кошелёк Счёта 3 (USDC)", money(data.walletBalance)],
-    ["Лимит стратегии", money(data.budget)],
-    ["Фактически доступно", money(data.effectiveBudget)],
+    ["Стартовый бюджет", money(data.budget)],
+    ["Капитал в работе", money(data.effectiveBudget)],
     ["Equity стратегии", money(data.equity)],
     ["Свободно / в позициях", `${money(data.availCash)} / ${money(data.openStake)}`],
     ["Итоговый PnL (Realized)", `${signed(data.totalPnl)} (${signed(data.closedPnl)})`],

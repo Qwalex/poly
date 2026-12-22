@@ -511,6 +511,25 @@ class LiveCopyBook:
         equity = max(0.0, cash + open_val)
         return cash, equity, open_cost, open_val
 
+    def _sizing_capital(
+        self, conn: sqlite3.Connection, cfg: dict, budget: float
+    ) -> tuple[float, float]:
+        """(cash, equity) для расчёта размера входа и лимитов позиции/события.
+
+        Для Счёта 1 (wangyou1288) задействует весь реальный баланс кошелька (`wallet_balance`):
+        при росте счёта (прибыль или пополнение) в работу сразу идут все средства и работает
+        сложный процент; `budget` остаётся базой отсчёта PnL/ROI. Если баланс кошелька ещё не
+        известен, используется книжный `(cash, equity)` от `budget`.
+        """
+        cash, equity, _open_cost, open_val = self._account(conn, budget)
+        if self.account_id == "1":
+            wb = cfg.get("wallet_balance")
+            if wb is not None and math.isfinite(float(wb)):
+                live_cash = max(0.0, float(wb))
+                live_equity = max(0.0, live_cash + open_val)
+                return live_cash, live_equity
+        return cash, equity
+
     def _record_snapshot(self, conn: sqlite3.Connection) -> None:
         cfg = self._cfg(conn)
         cash, equity, _, _ = self._account(conn, float(cfg["budget"]))
@@ -646,9 +665,9 @@ class LiveCopyBook:
             if portfolio <= 0 or his <= 0:
                 return _log_skip("no_size", "нет размера сделки лидера")
 
-            cash, equity, _, _ = self._account(conn, budget)
+            cash, equity = self._sizing_capital(conn, cfg, budget)
             if cash + 1e-9 < MIN_STAKE:
-                return _log_skip("no_cash", f"свободный остаток бюджета {cash:.2f} $ < {MIN_STAKE:.2f} $")
+                return _log_skip("no_cash", f"свободный остаток счёта {cash:.2f} $ < {MIN_STAKE:.2f} $")
 
             open_row = conn.execute(
                 "select status, shares, stake, coalesce(fee, 0) as fee from positions where token_id = ?", (token,)
@@ -780,9 +799,12 @@ class LiveCopyBook:
         # Фаза 3: фиксация результата в SQLite
         with self._lock, self._connect() as conn:
             if wallet_bal is not None:
+                # preview возвращает баланс ДО исполнения FAK; если ордер прошёл, вычитаем потраченное,
+                # чтобы следующая команда в том же батче видела актуальный свободный остаток.
+                post_wallet_bal = max(0.0, float(wallet_bal) - (filled_usd if decision == "filled" and filled_usd > 0 else 0.0))
                 conn.execute(
                     "update config set wallet_balance = ?, wallet_allowance = ?, wallet_checked_at = ?, last_error = ? where id = 1",
-                    (float(wallet_bal), float(wallet_allow or 0.0), _now(), "" if decision == "filled" else reason[:280]),
+                    (post_wallet_bal, float(wallet_allow or 0.0), _now(), "" if decision == "filled" else reason[:280]),
                 )
             elif decision == "error":
                 conn.execute("update config set last_error = ? where id = 1", (reason[:280],))
@@ -1061,6 +1083,13 @@ class LiveCopyBook:
         losses = len(closed_all) - wins
         cash = max(0.0, budget + closed_pnl - open_cost)
         equity = max(0.0, cash + open_val)
+        wb = cfg.get("wallet_balance")
+        if self.account_id == "1" and wb is not None and math.isfinite(float(wb)):
+            avail_cash = max(0.0, float(wb))
+            sizing_equity = max(0.0, avail_cash + open_val)
+        else:
+            avail_cash = cash
+            sizing_equity = equity
 
         curve = [{"observed_at": r["observed_at"], "equity": round(float(r["equity"]), 2)} for r in snaps]
         if not curve:
@@ -1075,7 +1104,10 @@ class LiveCopyBook:
             "budget": round(budget, 2),
             "start": round(budget, 2),
             "cash": round(cash, 2),
+            "availCash": round(avail_cash, 2),
             "equity": round(equity, 2),
+            "sizingEquity": round(sizing_equity, 2),
+            "fullWalletBalance": self.account_id == "1",
             "openStake": round(open_cost, 2),
             "openPnl": round(open_pnl, 2),
             "closedPnl": round(closed_pnl, 2),
@@ -1144,19 +1176,21 @@ def _self_check() -> None:
     _ping = sent.append
 
     class MockExchange:
-        def __init__(self) -> None:
+        def __init__(self, balance: float = 67.0) -> None:
             self.posts = 0
+            self.balance = float(balance)
 
         def balance_now(self) -> dict:
-            return {"ok": True, "balance": 34.35, "allowance": 1_000_000.0, "message": "ok"}
+            return {"ok": True, "balance": self.balance, "allowance": 1_000_000.0, "message": "ok"}
 
         def preview(self, token: str, ask: float, slippage: float, stake: float) -> dict:
-            return {"token": token, "stake": stake, "limit": ask + slippage, "balance": 34.35, "allowance": 1_000_000.0, "skip": None}
+            return {"token": token, "stake": stake, "limit": ask + slippage, "balance": self.balance, "allowance": 1_000_000.0, "skip": None}
 
         def post(self, preview: dict) -> dict:
             self.posts += 1
             px = preview["limit"] - 0.01
             st = preview["stake"]
+            self.balance = max(0.0, round(self.balance - st, 4))
             return {"status": "filled", "order_id": f"ord-{self.posts}", "filled_usd": st, "shares": st / px, "fill_price": px}
 
     class SkipExchange(MockExchange):
@@ -1179,7 +1213,8 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
     ex = mock_cls()
     book.refresh_wallet(exchange=ex)
     s0 = book.summary()
-    assert s0["enabled"] is True and s0["budget"] == 67.0 and s0["walletBalance"] == 34.35
+    assert s0["enabled"] is True and s0["budget"] == 67.0 and s0["walletBalance"] == 67.0
+    assert s0["fullWalletBalance"] is True and s0["sizingEquity"] == 67.0 and s0["availCash"] == 67.0
 
     cmd = {
         "dedupeKey": "tx-1",
@@ -1248,6 +1283,9 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
 
     # 6. Пропорциональность 5×-ставки и игнорирование уже решённой карты (mark <= 0.03) в event_cap
     book.set_enabled(True)
+    # Возвращаем выигрыш на баланс кошелька (как после Auto-Redeem).
+    ex.balance = 68.35
+    book.refresh_wallet(exchange=ex)
     r_m3 = book.apply(
         [{
             **cmd,
@@ -1289,6 +1327,30 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
     assert r_m4["decision"] == "filled"
     # Ставка на Map 4 (5× лидера) должна быть не меньше 4× от Map 3 и не упираться в старый event_cap!
     assert r_m4["stake"] >= r_m3["stake"] * 4.0, f"m3={r_m3['stake']}, m4={r_m4['stake']}"
+
+    # 7. Рост баланса кошелька выше стартового budget (сложный процент):
+    # при кошельке 200 $ (и budget=67) ставка считается от 200 $ + открытые позиции (~9.00 $ при доле 1500/33500),
+    # а не режется стартовым budget=67 (~3.00 $).
+    folder_grow = Path(tempfile.mkdtemp())
+    book_grow = LiveCopyBook(folder_grow / "live_grow.sqlite", account="1")
+    ex_grow = mock_cls(balance=200.0)
+    book_grow.refresh_wallet(exchange=ex_grow)
+    sg = book_grow.summary()
+    assert sg["budget"] == 67.0 and sg["sizingEquity"] == 200.0 and sg["availCash"] == 200.0
+    r_grow = book_grow.apply(
+        [{**cmd, "dedupeKey": "grow-1", "tokenId": "tok-grow-1"}],
+        quotes={"tok-grow-1": {"ask": 0.69}},
+        exchange=ex_grow,
+    )[0]
+    # 1500 / 33500 * 200 = 8.95 $ (против 3.00 $ при budget=67)
+    assert r_grow["decision"] == "filled" and 8.90 <= float(r_grow["stake"]) <= 9.00, r_grow
+    # И при большой ставке лидера (30% его портфеля) потолок на позицию 35% считается от 200 $ (70 $), а не от 67 $ (23.45 $).
+    r_grow_big = book_grow.apply(
+        [{**cmd, "dedupeKey": "grow-2", "tokenId": "tok-grow-2", "eventSlug": "ev-grow-2", "usdcSize": 10050.0, "size": 14779.0}],
+        quotes={"tok-grow-2": {"ask": 0.69}},
+        exchange=ex_grow,
+    )[0]
+    assert r_grow_big["decision"] == "filled" and float(r_grow_big["stake"]) >= 55.0, r_grow_big
 
     late = fill_text(title="Will X happen?", outcome="Yes", side="BUY", stake=1.05, price=0.42, leader=0.40, delayed=True)
     assert late.startswith("Живая копия: отложенный ордер исполнился")

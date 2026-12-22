@@ -663,24 +663,41 @@ class WeatherLiveBook:
         return cash, equity, open_cost, open_val
 
     def _effective_budget_conn(self, conn: sqlite3.Connection) -> float:
-        """Фактически выделенный капитал: min(бюджет, USDC кошелька + стоимость открытых позиций)."""
+        """Фактический капитал счёта для сайзинга и лимитов: весь баланс кошелька + открытые позиции.
+
+        Потолок `config.budget` не режет рост счёта (прибыль и пополнения сразу работают
+        через сложный процент); при неизвестном балансе кошелька используется `equity` книги.
+        """
         cfg = self._cfg(conn)
-        budget = float(cfg["budget"])
+        _cash, equity, open_cost, _open_val = self._account(conn)
         if not self._use_wallet_budget:
-            return budget
+            return equity
         wb = cfg.get("wallet_balance")
         if wb is None or not math.isfinite(float(wb)):
-            return budget
-        _cash, _equity, open_cost, _open_val = self._account(conn)
+            return equity
         allocated = max(0.0, float(wb)) + max(0.0, open_cost)
-        return max(0.0, min(budget, allocated))
+        return max(0.0, allocated)
 
     def _risk_equity_conn(self, conn: sqlite3.Connection) -> float:
-        """Equity для лимитов риска: не выше фактически доступного капитала."""
-        _cash, equity, _oc, _ov = self._account(conn)
-        return max(0.0, min(equity, self._effective_budget_conn(conn)))
+        """Equity для сайзинга (2%) и лимитов экспозиции (20%/60%): весь капитал счёта.
+
+        Когда известен баланс кошелька, считаем по живым средствам (`wallet_balance + mark открытых`),
+        чтобы при росте счёта (прибыль или пополнение) в работу шли все средства без обрезки по `budget`.
+        """
+        cfg = self._cfg(conn)
+        _cash, equity, _oc, open_val = self._account(conn)
+        if not self._use_wallet_budget:
+            return equity
+        wb = cfg.get("wallet_balance")
+        if wb is None or not math.isfinite(float(wb)):
+            return equity
+        return max(0.0, max(0.0, float(wb)) + max(0.0, open_val))
 
     def _available_cash_conn(self, conn: sqlite3.Connection) -> float:
+        """Свободный USDC под новые заявки за вычетом открытых лимиток.
+
+        Задействует весь свободный баланс кошелька (включая прибыль и пополнения сверх стартового бюджета).
+        """
         budget_cash, _equity, _oc, _ov = self._account(conn)
         cfg = self._cfg(conn)
         ord_locked = float(
@@ -690,11 +707,10 @@ class WeatherLiveBook:
             ).fetchone()[0]
             or 0.0
         )
-        eff_budget = max(0.0, min(budget_cash, self._effective_budget_conn(conn)) - ord_locked)
         wb = cfg.get("wallet_balance")
         if self._use_wallet_budget and wb is not None and math.isfinite(float(wb)):
-            return max(0.0, min(eff_budget, max(0.0, float(wb) - ord_locked)))
-        return eff_budget
+            return max(0.0, float(wb) - ord_locked)
+        return max(0.0, budget_cash - ord_locked)
 
     def _other_account_books_active(self) -> list[str]:
         """Другие живые книги на том же кошельке _3, которые сейчас включены.

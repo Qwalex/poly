@@ -277,8 +277,11 @@ async function paint() {
   currentEnabled = Boolean(data.enabled);
   renderAccounts(data);
   const leaderName = (data.leader && data.leader.userName) || "лидер";
+  const budgetModeNote = data.fullWalletBalance
+    ? `весь баланс кошелька (старт ${money(data.budget)})`
+    : `лимит ${money(data.budget)}`;
   document.getElementById("live-note").textContent =
-    `Живое копирование на реальном кошельке Polymarket CLOB V2. Сейчас ${data.label || "счёт"} · ${leaderName}, лимит ${money(data.budget)}. Рыночные BUY (FAK), мин. ставка 1,05 $, слиппедж ≤ 3 ¢, коридор 0,03–0,90.`;
+    `Живое копирование на реальном кошельке Polymarket CLOB V2. Сейчас ${data.label || "счёт"} · ${leaderName}, ${budgetModeNote}. Рыночные BUY (FAK), мин. ставка 1,05 $, слиппедж ≤ 3 ¢, коридор 0,03–0,90.`;
   const banner = document.getElementById("live-banner");
   banner.className = `live-banner ${currentEnabled ? "on" : "off"}`;
   document.getElementById("live-status-text").textContent = currentEnabled
@@ -309,9 +312,10 @@ async function paint() {
 
   const stats = [
     ["Кошелёк Polymarket (USDC)", money(data.walletBalance)],
-    ["Лимит эксперимента", money(data.budget)],
+    [data.fullWalletBalance ? "Стартовый бюджет" : "Лимит эксперимента", money(data.budget)],
+    ...(data.fullWalletBalance ? [["Капитал в работе", money(data.sizingEquity ?? data.equity)]] : []),
     ["Баланс стратегии (Equity)", money(data.equity)],
-    ["Свободно / в позициях", `${money(data.cash)} / ${money(data.openStake)}`],
+    ["Свободно / в позициях", `${money(data.availCash ?? data.cash)} / ${money(data.openStake)}`],
     ["Итоговый PnL", signed(data.totalPnl)],
     ["Открыто / Закрыто (W/L)", `${(data.open || []).length} / ${(data.wins || 0) + (data.losses || 0)} (${data.wins || 0}/${data.losses || 0})`],
   ];

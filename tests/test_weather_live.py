@@ -1647,6 +1647,48 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.book.refresh_wallet()
         self.assertEqual(len(self.sent), 1)
 
+    def test_compounding_uses_full_wallet_balance_above_budget(self) -> None:
+        # При росте счёта выше стартового budget (30 -> 200 $) в работу идёт весь баланс
+        # кошелька: ставка 2% считается от фактического капитала (200 * 2% = 4.00 $),
+        # а дневной/общий лимиты экспозиции и availCash не режутся по budget.
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update config set budget = 30.0 where id = 1")
+        self.ex.balance = 200.0
+        self.book.refresh_wallet()
+        s = self.book.summary()
+        self.assertAlmostEqual(float(s["effectiveBudget"]), 200.0, places=2)
+        self.assertAlmostEqual(float(s["availCash"]), 200.0, places=2)
+
+        self.book.set_enabled(True)
+        # Лимитка по 0.54: 5 шаров = 2.70 $, но 2% от 200 $ = 4.00 $ -> ставка должна быть ~4.00 $ (7.41 шаров).
+        res = self.book.apply_snapshot_cycle(self.rows, self.now)
+        self.assertEqual(res["placed"], 1)
+        order = self.book.summary()["openOrders"][0]
+        stake = round(float(order["shares"]) * float(order["limit_px"]), 2)
+        self.assertGreaterEqual(stake, 4.0)
+        self.assertLessEqual(stake, 4.05)
+
+    def test_compounding_uses_full_wallet_exposure_above_budget(self) -> None:
+        # При росте кошелька до 120 $ (при budget=30) дневной лимит 20% = 24 $ (а не 6 $ от budget=30),
+        # поэтому на один день можно поставить несколько заявок суммарно больше 6 $.
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update config set budget = 30.0 where id = 1")
+        self.ex.balance = 120.0
+        self.book.refresh_wallet()
+        self.book.set_enabled(True)
+        rows = []
+        for idx, (city, ck) in enumerate([("London", "london"), ("Paris", "paris"), ("Munich", "munich"), ("Madrid", "madrid")], start=1):
+            rows.append(
+                self.make_row(
+                    condition_id=f"wc{idx}", event_key=f"{ck}:2026-12-11",
+                    city=city, city_key=ck, yes_token=f"ty{idx}", no_token=f"tn{idx}",
+                )
+            )
+            self.ex.quotes[f"ty{idx}"] = {"bid": 0.54, "ask": 0.57}
+        res = self.book.apply_snapshot_cycle(rows, self.now)
+        # 4 заявки по ~2.70 $ = ~10.80 $ (> 6 $ от старого budget=30, но <= 24 $ от 120 $).
+        self.assertEqual(res["placed"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()
