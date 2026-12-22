@@ -1144,6 +1144,92 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.book.set_enabled(False)
         self.assertEqual(observed_enabled, [0])
 
+    def test_check_redeemable_detects_actual_redeem_via_data_api(self) -> None:
+        # Рынок resolved_win, grace ещё не истёк, но в Data API v2 уже есть REDEEM:
+        # плашка и список redeemable должны сняться сразу, без ожидания 48 часов.
+        recent = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 3600))
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update config set redeemable = 'wc_old' where id = 1")
+            conn.execute(
+                """insert into positions (token_id, condition_id, event_key, city, city_key, target_date,
+                     bucket_label, title, side, p_ens_entry, p_ens_now, price, shares, stake, fee, mark,
+                     opened_at, status, closed_at, close_price, pnl, close_reason, order_id)
+                   values ('ty_win', 'wc_old', 'london:2026-12-10', 'London', 'london', '2026-12-10',
+                     '12°C', 't', 'Yes', 0.6, 1.0, 0.4, 5.0, 2.0, 0, 1, '2026-12-10T10:00:00+00:00',
+                     'closed', ?, 1, 3.0, 'resolved_win', 'oid')""",
+                (recent,),
+            )
+        saved_redeemed = wl._condition_redeemed
+        saved_fetch = wl._market_redeemable
+        try:
+            wl._condition_redeemed = lambda cid, funder=None: True
+            wl._market_redeemable = lambda cid: True
+            self.book._redeem_checked.clear()
+            out = self.book.check_redeemable()
+            self.assertEqual(out, [])
+            s = self.book.summary()
+            self.assertEqual(s["redeemable"], [])
+            self.assertEqual(s["redeemed"], ["wc_old"])
+            # Повторная проверка не дублирует подтверждение.
+            self.book._redeem_checked.clear()
+            out2 = self.book.check_redeemable()
+            self.assertEqual(out2, [])
+            self.assertEqual(self.book.summary()["redeemed"], ["wc_old"])
+        finally:
+            wl._condition_redeemed = saved_redeemed
+            wl._market_redeemable = saved_fetch
+
+    def test_check_redeemable_keeps_list_when_no_redeem_activity(self) -> None:
+        # Grace ещё идёт, REDEEM в истории нет — рынок остаётся ждать выкупа.
+        recent = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 3600))
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update config set redeemable = 'wc_old' where id = 1")
+            conn.execute(
+                """insert into positions (token_id, condition_id, event_key, city, city_key, target_date,
+                     bucket_label, title, side, p_ens_entry, p_ens_now, price, shares, stake, fee, mark,
+                     opened_at, status, closed_at, close_price, pnl, close_reason, order_id)
+                   values ('ty_win', 'wc_old', 'london:2026-12-10', 'London', 'london', '2026-12-10',
+                     '12°C', 't', 'Yes', 0.6, 1.0, 0.4, 5.0, 2.0, 0, 1, '2026-12-10T10:00:00+00:00',
+                     'closed', ?, 1, 3.0, 'resolved_win', 'oid')""",
+                (recent,),
+            )
+        saved_redeemed = wl._condition_redeemed
+        saved_fetch = wl._market_redeemable
+        try:
+            wl._condition_redeemed = lambda cid, funder=None: False
+            wl._market_redeemable = lambda cid: True
+            self.book._redeem_checked.clear()
+            out = self.book.check_redeemable()
+            self.assertEqual(out, ["wc_old"])
+            self.assertEqual(self.book.summary()["redeemable"], ["wc_old"])
+            self.assertEqual(self.book.summary()["redeemed"], [])
+        finally:
+            wl._condition_redeemed = saved_redeemed
+            wl._market_redeemable = saved_fetch
+
+    def test_redeemed_market_not_counted_as_pending_redeem_payout(self) -> None:
+        # Подтверждённый REDEEM снимает pending-выплату: она уже в кошельке и не должна
+        # маскировать реальную нехватку бюджета.
+        recent = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 3600))
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute(
+                """insert into positions (token_id, condition_id, event_key, city, city_key, target_date,
+                     bucket_label, title, side, p_ens_entry, p_ens_now, price, shares, stake, fee, mark,
+                     opened_at, status, closed_at, close_price, pnl, close_reason, order_id)
+                   values ('ty_win', 'wc_old', 'london:2026-12-10', 'London', 'london', '2026-12-10',
+                     '12°C', 't', 'Yes', 0.6, 1.0, 0.4, 5.0, 2.0, 0, 1, '2026-12-10T10:00:00+00:00',
+                     'closed', ?, 1, 3.0, 'resolved_win', 'oid')""",
+                (recent,),
+            )
+        with self.book._lock, self.book._connect(readonly=True) as conn:
+            before = self.book._pending_redeem_payout_conn(conn)
+        self.assertGreaterEqual(before, 5.0)
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute("update config set redeemed = 'wc_old' where id = 1")
+        with self.book._lock, self.book._connect(readonly=True) as conn:
+            after = self.book._pending_redeem_payout_conn(conn)
+        self.assertAlmostEqual(before - after, 5.0, places=2)
+
     def test_check_redeemable_skips_http_after_grace_expired(self) -> None:
         # Для старых resolved_win (старше REDEEM_SETTLE_GRACE_SEC) _market_redeemable не должен вызываться.
         from datetime import datetime, timezone
@@ -1171,14 +1257,17 @@ class TestWeatherLiveBook(unittest.TestCase):
             conn.execute("update positions set closed_at = ?", (old_iso,))
         http_calls: list[str] = []
         saved_redeem = wl._market_redeemable
+        saved_redeemed = wl._condition_redeemed
         try:
             def _spy_redeem(cid: str) -> bool:
                 http_calls.append(cid)
                 return True
             wl._market_redeemable = _spy_redeem
+            wl._condition_redeemed = lambda cid, funder=None: (http_calls.append(cid), True)[1]
             cnt = self.book.check_redeemable()
         finally:
             wl._market_redeemable = saved_redeem
+            wl._condition_redeemed = saved_redeemed
         self.assertEqual(cnt, [])
         self.assertEqual(http_calls, [])
 

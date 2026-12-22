@@ -291,6 +291,47 @@ def _market_redeemable(condition_id: str) -> bool | None:
         return None
 
 
+def _redeem_funder() -> str:
+    """Адрес кошелька Счёта 3 для проверки фактического REDEEM в Data API v2."""
+    suffix = str(ENV_SUFFIX or "")
+    return (os.environ.get(f"POLYMARKET_FUNDER{suffix}") or os.environ.get("POLYMARKET_FUNDER") or "").strip()
+
+
+def _condition_redeemed(condition_id: str, funder: str | None = None) -> bool | None:
+    """Фактически ли выкуплен resolved-рынок на кошельке (Data API v2 activity REDEEM).
+
+    True — в истории кошелька есть REDEEM по этому condition_id.
+    False — API ответил, REDEEM по рынку ещё нет.
+    None — адрес не задан или API недоступен: статус не меняем.
+    """
+    cid = str(condition_id or "").strip()
+    user = str(funder if funder is not None else _redeem_funder() or "").strip()
+    if not cid or not user:
+        return None
+    try:
+        r = httpx.get(
+            "https://data-api.polymarket.com/v2/activity",
+            params={"user": user, "type": "REDEEM", "condition_id": cid},
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            timeout=8.0,
+            trust_env=False,
+        )
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        rows = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            return None
+        return any(
+            str(row.get("type") or "").upper() == "REDEEM"
+            and str(row.get("condition_id") or "").lower() == cid.lower()
+            for row in rows
+            if isinstance(row, dict)
+        )
+    except Exception:
+        return None
+
+
 def _fetch_resolution(condition_id: str) -> dict[str, float] | None:
     """Запасной резолв по CLOB (если бумажный сборщик ещё не записал outcome)."""
     if not condition_id:
@@ -404,7 +445,8 @@ class WeatherLiveBook:
                   risk_since text,
                   cancel_errors integer not null default 0,
                   redeemable text not null default '',
-                  redeem_checked_at text
+                  redeem_checked_at text,
+                  redeemed text not null default ''
                 );
                 create table if not exists positions (
                   token_id text primary key,
@@ -496,6 +538,7 @@ class WeatherLiveBook:
                 ("cancel_errors", "alter table config add column cancel_errors integer not null default 0"),
                 ("redeemable", "alter table config add column redeemable text not null default ''"),
                 ("redeem_checked_at", "alter table config add column redeem_checked_at text"),
+                ("redeemed", "alter table config add column redeemed text not null default ''"),
             ):
                 if name not in cols:
                     conn.execute(ddl)
@@ -667,13 +710,21 @@ class WeatherLiveBook:
         return active
 
     def _pending_redeem_payout_conn(self, conn: sqlite3.Connection) -> float:
-        """Сумма выплат ($1/шар) по недавним resolved_win позициям в пределах grace Auto-Redeem."""
+        """Сумма выплат ($1/шар) по недавним resolved_win в пределах grace Auto-Redeem.
+
+        Уже подтверждённые REDEEM-активностью рынки не считаем: выплата уже в кошельке,
+        иначе она маскировала бы реальную нехватку бюджета.
+        """
+        cfg = self._cfg(conn)
+        redeemed = {c for c in str(cfg.get("redeemed") or "").split(",") if c}
         now = time.time()
         total = 0.0
         for row in conn.execute(
-            """select shares, closed_at from positions
+            """select condition_id, shares, closed_at from positions
                where status = 'closed' and close_reason = 'resolved_win' and shares > 0.05"""
         ):
+            if str(row["condition_id"] or "") in redeemed:
+                continue
             raw = str(row["closed_at"] or "")
             if not raw:
                 continue
@@ -878,16 +929,23 @@ class WeatherLiveBook:
         return (time.time() - ts) >= REDEEM_SETTLE_GRACE_SEC
 
     def prune_redeemable(self) -> list[str]:
-        """Убирает из диагностического списка рынки, которые Auto-Redeem платформы уже закрыл.
+        """Убирает из диагностического списка рынки с подтверждённым REDEEM или истёкшим grace.
 
         Баланс CONDITIONAL через CLOB у _3 ненадёжен (0 и при открытых позициях),
-        поэтому основной критерий — истекший grace-период после резолва.
+        поэтому факт выкупа берём из Data API v2 (REDEEM в истории кошелька),
+        а запасной критерий — истекший grace-период после резолва.
         """
         with self._lock, self._connect(readonly=True) as conn:
-            stored = [c for c in str(self._cfg(conn).get("redeemable") or "").split(",") if c]
+            cfg = self._cfg(conn)
+            stored = [c for c in str(cfg.get("redeemable") or "").split(",") if c]
+            redeemed = {c for c in str(cfg.get("redeemed") or "").split(",") if c}
         if not stored:
             return []
-        keep: list[str] = [cid for cid in stored if not self._redeem_grace_expired(cid)]
+        keep: list[str] = []
+        for cid in stored:
+            if cid in redeemed or self._redeem_grace_expired(cid):
+                continue
+            keep.append(cid)
         dropped = [cid for cid in stored if cid not in keep]
         for cid in dropped:
             self._redeem_state.pop(cid, None)
@@ -898,6 +956,23 @@ class WeatherLiveBook:
                     (",".join(keep), _now_iso()),
                 )
         return keep
+
+    def _mark_redeemed_conn(self, conn: sqlite3.Connection, cid: str) -> None:
+        cfg = self._cfg(conn)
+        redeemed = {c for c in str(cfg.get("redeemed") or "").split(",") if c}
+        if cid in redeemed:
+            return
+        redeemed.add(cid)
+        conn.execute(
+            "update config set redeemed = ?, redeem_checked_at = ? where id = 1",
+            (",".join(sorted(redeemed)), _now_iso()),
+        )
+        self._log_event_conn(
+            conn,
+            "redeem",
+            "выкуп подтверждён Data API v2 (REDEEM в истории кошелька)",
+            cid,
+        )
 
     def cancel_all_open_orders(self, reason: str = "отмена всех ордеров") -> int:
         """Снять открытые лимитки и отметить снятыми только подтверждённые биржей."""
@@ -2480,6 +2555,10 @@ class WeatherLiveBook:
         запись в `redeemable` — только диагностика, если платформа не выкупила шары
         (или Auto-Redeem выключили). Программа сама on-chain redeem не вызывает:
         для этого нужны релеер/CTF-адаптер, в CLOB-клиенте проекта их нет.
+
+        Факт выкупа проверяется по Data API v2 (REDEEM в истории кошелька): CLOB-рынок
+        остаётся closed+winner и после выкупа, поэтому только CLOB-статус не снимает
+        плашку до grace-периода. Запасной критерий — REDEEM_SETTLE_GRACE_SEC.
         """
         now = time.time()
         try:
@@ -2524,6 +2603,15 @@ class WeatherLiveBook:
                 checked_any = True
                 continue
             checked_any = True
+            # Сначала — фактический REDEEM в истории кошелька (Data API v2).
+            # Рынок ещё виден в CLOB как closed+winner и после выкупа, поэтому без
+            # этой проверки плашка висела бы до grace-периода 48 ч.
+            redeemed = _condition_redeemed(cid)
+            if redeemed is True:
+                with self._lock, self._connect() as conn:
+                    self._mark_redeemed_conn(conn, cid)
+                self._redeem_state[cid] = False
+                continue
             state = _market_redeemable(cid)
             if state is None:
                 # Ответа биржи нет — статус рынка не меняем.
@@ -2690,6 +2778,7 @@ class WeatherLiveBook:
             "riskSince": self.risk_since,
             "cancelErrors": int(cfg.get("cancel_errors") or 0),
             "redeemable": [c for c in str(cfg.get("redeemable") or "").split(",") if c],
+            "redeemed": [c for c in str(cfg.get("redeemed") or "").split(",") if c],
             "redeemCheckedAt": cfg.get("redeem_checked_at"),
             "open": open_rows,
             "closed": closed,
