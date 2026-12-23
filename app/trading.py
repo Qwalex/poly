@@ -34,8 +34,8 @@ _SECRET_BASES = (
     "POLYMARKET_PRIVATE_KEY", "POLYMARKET_API_KEY",
     "POLYMARKET_API_SECRET", "POLYMARKET_API_PASSPHRASE",
 )
-# Второй и третий реальные счета читают те же имена с суффиксом _2 / _3. Все наборы маскируются в логах.
-_SECRET_ENV = tuple(f"{base}{suffix}" for base in _SECRET_BASES for suffix in ("", "_2", "_3"))
+# Второй, третий и четвёртый реальные счета читают те же имена с суффиксом _2 / _3 / _4. Все наборы маскируются в логах.
+_SECRET_ENV = tuple(f"{base}{suffix}" for base in _SECRET_BASES for suffix in ("", "_2", "_3", "_4"))
 
 
 def utc_day_start(now: float | None = None) -> int:

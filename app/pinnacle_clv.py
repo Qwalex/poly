@@ -59,6 +59,7 @@ POLY_TAGS = ("nba", "nhl", "nfl", "esports", "cs2", "lol", "dota-2", "tennis", "
 MIN_LIQ = 1000.0
 POLL_INTERVAL = 60.0
 RESOLVE_INTERVAL = 900.0
+BACKTEST_REFRESH_MIN_SEC = 3600.0  # фоновый пересчёт бэктеста в collect не чаще раза в час
 MIN_CONFIRM = 30
 
 # Параметры бумажного счёта (минимально необходимый баланс 50 $: 2% = 1 $ = минимум рынка)
@@ -464,13 +465,20 @@ class ClvStore:
                 (START_CASH, _now_iso()),
             )
 
-    def refresh_backtest_cache(self, now: float) -> bool:
-        """Пересчитывает кэш бэктеста только при изменении числа закрытых матчей (в процессе коллектора)."""
-        with self._connect() as conn:
+    def refresh_backtest_cache(self, now: float, async_mode: bool = False) -> bool:
+        """Пересчитывает кэш бэктеста при изменении числа закрытых матчей (в collect — в фоне не чаще раза в час)."""
+        with self._connect(readonly=async_mode) as conn:
             res_m = int(conn.execute("select count(*) from matches where outcome in ('0','1')").fetchone()[0])
-            row = conn.execute("select resolved_n from backtest_cache where id = 1").fetchone()
+            row = conn.execute("select resolved_n, updated_at from backtest_cache where id = 1").fetchone()
             if row is not None and int(row["resolved_n"]) == res_m:
                 return False
+            if async_mode:
+                updated_at = float(row["updated_at"] or 0.0) if row is not None else 0.0
+                if row is not None and (float(now) - updated_at) < BACKTEST_REFRESH_MIN_SEC:
+                    return False
+        if async_mode:
+            return _schedule_backtest_refresh(self.path)
+        with self._connect() as conn:
             bt = compute_backtest_data(conn)
             conn.execute(
                 """insert into backtest_cache (id, resolved_n, updated_at, payload)
@@ -495,6 +503,16 @@ class ClvStore:
     def record_batch(self, items: list[dict], now: float) -> int:
         if not items:
             return 0
+        # Сортируем по убыванию максимального края — как в pinnacle_live.py,
+        # чтобы при правиле «одна ставка на pin_matchup_id» бумага и реал выбирали один и тот же рынок матча.
+        ordered_items = sorted(
+            items,
+            key=lambda x: max(
+                float(x["edge0_ask"]) if x.get("edge0_ask") is not None else -9.0,
+                float(x["edge1_ask"]) if x.get("edge1_ask") is not None else -9.0,
+            ),
+            reverse=True,
+        )
         with self._connect() as conn:
             existing_cids = {r[0] for r in conn.execute("select condition_id from paper_bets")}
             existing_matchups = {int(r[0]) for r in conn.execute("select pin_matchup_id from paper_bets")}
@@ -503,7 +521,7 @@ class ClvStore:
                 for r in conn.execute("select condition_id, side_idx from paper_bets where status = 'open'")
             }
 
-            for item in items:
+            for item in ordered_items:
                 cid = item["condition_id"]
                 conn.execute(
                     """insert into matches (
@@ -990,7 +1008,65 @@ def resolve_finished(http: httpx.Client, store: ClvStore, now: float) -> int:
     return resolved
 
 
-def run_once(store: ClvStore, http: httpx.Client, do_resolve: bool = True) -> dict:
+_BT_BG_LOCK = threading.Lock()
+_BT_BG_RUNNING: set[str] = set()
+
+
+def _schedule_backtest_refresh(db_file: Path) -> bool:
+    """Запускает пересчёт backtest_cache в отдельном фоновом потоке, не блокируя сбор снимков."""
+    key = str(db_file.resolve())
+    with _BT_BG_LOCK:
+        if key in _BT_BG_RUNNING:
+            return False
+        _BT_BG_RUNNING.add(key)
+
+    def _worker() -> None:
+        t0 = time.time()
+        try:
+            ro = sqlite3.connect(f"file:{db_file.resolve().as_posix()}?mode=ro", uri=True, timeout=15)
+            ro.row_factory = sqlite3.Row
+            ro.execute("pragma busy_timeout=10000")
+            try:
+                bt = compute_backtest_data(ro)
+            finally:
+                ro.close()
+            res_m = int(bt.get("resolvedMatches") or 0)
+            rw = sqlite3.connect(db_file, timeout=30)
+            rw.execute("pragma busy_timeout=15000")
+            try:
+                rw.execute(
+                    """insert into backtest_cache (id, resolved_n, updated_at, payload)
+                       values (1, ?, ?, ?)
+                       on conflict(id) do update set
+                         resolved_n = excluded.resolved_n,
+                         updated_at = excluded.updated_at,
+                         payload = excluded.payload""",
+                    (res_m, time.time(), json.dumps(bt, ensure_ascii=False)),
+                )
+                rw.commit()
+            finally:
+                rw.close()
+            log.info(
+                "pinnacle_clv: фоновый пересчёт backtest_cache завершён за %.1f с (matches=%d)",
+                time.time() - t0,
+                res_m,
+            )
+        except Exception:
+            log.warning("pinnacle_clv: ошибка фонового пересчёта backtest_cache", exc_info=True)
+        finally:
+            with _BT_BG_LOCK:
+                _BT_BG_RUNNING.discard(key)
+
+    threading.Thread(target=_worker, daemon=True, name="pinnacle-backtest").start()
+    return True
+
+
+def run_once(
+    store: ClvStore,
+    http: httpx.Client,
+    do_resolve: bool = True,
+    async_backtest: bool = False,
+) -> dict:
     now = time.time()
     pin_lines = fetch_pinnacle_pregame(http, now)
     poly_mkts = fetch_poly_pregame(http)
@@ -1000,9 +1076,14 @@ def run_once(store: ClvStore, http: httpx.Client, do_resolve: bool = True) -> di
     saved = store.record_batch(matched, now)
     resolved = resolve_finished(http, store, now) if do_resolve else 0
     try:
-        store.refresh_backtest_cache(now)
+        store.refresh_backtest_cache(now, async_mode=async_backtest)
     except Exception:
         log.warning("pinnacle_clv: не удалось обновить backtest_cache", exc_info=True)
+    try:
+        with store._connect() as conn:
+            conn.execute("pragma wal_checkpoint(PASSIVE)")
+    except Exception:
+        log.debug("pinnacle_clv: wal_checkpoint skipped", exc_info=True)
     return {"pin_lines": len(pin_lines), "poly_mkts": len(poly_mkts), "matched": saved, "resolved": resolved, "items": matched}
 
 
@@ -1036,15 +1117,15 @@ def _finite_or_none(value) -> float | None:
 
 
 def compute_backtest_data(conn: sqlite3.Connection) -> dict:
-    """Считает 2/3 подбор -> 1/3 проверка (единица = матч) и возвращает JSON-готовую структуру."""
-    matches = [
-        dict(r)
-        for r in conn.execute(
-            """select * from matches
-               where outcome in ('0', '1')
-               order by start_ts asc, condition_id asc"""
-        ).fetchall()
-    ]
+    """Считает 2/3 подбор -> 1/3 проверка (единица = матч) потоково батчами на кортежах."""
+    cur = conn.cursor()
+    cur.row_factory = None
+    matches = cur.execute(
+        """select condition_id, outcome, close_p0, close_p1
+           from matches
+           where outcome in ('0', '1')
+           order by start_ts asc, condition_id asc"""
+    ).fetchall()
     total_resolved = len(matches)
     if total_resolved < 6:
         return {
@@ -1056,57 +1137,62 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             "strategies": [],
         }
 
-    cids = [m["condition_id"] for m in matches]
-    ph = ",".join("?" for _ in cids)
-    snaps_by_cid: dict[str, list[dict]] = {}
-    for r in conn.execute(
-        f"select * from snapshots where condition_id in ({ph}) order by condition_id, ts asc",
-        cids,
-    ):
-        snaps_by_cid.setdefault(r["condition_id"], []).append(dict(r))
-
     cut = (2 * total_resolved) // 3
-    train_m, test_m = matches[:cut], matches[cut:]
+    train_n = cut
+    test_n = total_resolved - cut
 
-    def sim_value_taker(m: dict, snaps: list[dict], min_edge: float, min_steam: float = 0.0):
+    # Кортеж снимка: (cid, ts, pin_p0, pin_p1, bid0, ask0, bid1, ask1, edge0_ask, edge1_ask, steam0_10m, steam1_10m)
+    def sim_value_taker(
+        outcome: str,
+        close_p0: float | None,
+        close_p1: float | None,
+        snaps: list[tuple],
+        min_edge: float,
+        min_steam: float = 0.0,
+    ):
         for s in snaps:
             for side_idx in (0, 1):
-                edge = s[f"edge{side_idx}_ask"]
-                steam = s[f"steam{side_idx}_10m"] or 0.0
-                ask = s[f"ask{side_idx}"]
+                edge = s[8 + side_idx]
+                steam = s[10 + side_idx] or 0.0
+                ask = s[5] if side_idx == 0 else s[7]
                 if edge is None or ask is None or ask <= 0.05 or ask >= 0.95:
                     continue
                 edge_net = float(edge) - fee_per_share(float(ask), FEE_RATE_SPORTS)
                 if edge_net >= min_edge and steam >= min_steam:
-                    won = (m["outcome"] == str(side_idx))
+                    won = (outcome == str(side_idx))
                     ret = taker_buy_net_return(won, float(ask), FEE_RATE_SPORTS)
-                    close_p = m[f"close_p{side_idx}"]
-                    clv = (float(close_p) - ask) if close_p is not None else None
+                    close_p = close_p0 if side_idx == 0 else close_p1
+                    clv = (float(close_p) - float(ask)) if close_p is not None else None
                     return (ret, clv)
         return None
 
-    def sim_pinnacle_maker(m: dict, snaps: list[dict], margin: float = 0.02):
-        order = None
+    def sim_pinnacle_maker(
+        outcome: str,
+        close_p0: float | None,
+        close_p1: float | None,
+        snaps: list[tuple],
+        margin: float = 0.02,
+    ):
+        order = None  # (side_idx, limit_px, placed_at)
         for s in snaps:
-            ts = float(s["ts"])
-            if order is not None and ts > order["placed_at"] + 1e-9:
-                idx = order["side"]
-                b = s[f"bid{idx}"]
-                a = s[f"ask{idx}"]
-                lim = order["limit_px"]
+            ts = float(s[1])
+            if order is not None and ts > order[2] + 1e-9:
+                idx, lim, _placed = order
+                b = s[4] if idx == 0 else s[6]
+                a = s[5] if idx == 0 else s[7]
                 if (a is not None and a <= lim + 1e-9) or (b is not None and b < lim - 1e-9):
-                    won = (m["outcome"] == str(idx))
+                    won = (outcome == str(idx))
                     ret = (1.0 / lim - 1.0) if won else -1.0
-                    close_p = m[f"close_p{idx}"]
+                    close_p = close_p0 if idx == 0 else close_p1
                     clv = (float(close_p) - lim) if close_p is not None else None
                     return (ret, clv)
-                if s[f"pin_p{idx}"] < lim + 0.01 - 1e-9:
+                if s[2 + idx] < lim + 0.01 - 1e-9:
                     order = None
             if order is None:
                 best = None
                 for idx in (0, 1):
-                    pf = s[f"pin_p{idx}"]
-                    b = s[f"bid{idx}"]
+                    pf = s[2 + idx]
+                    b = s[4] if idx == 0 else s[6]
                     if pf is None or b is None or pf <= 0.10 or pf >= 0.90:
                         continue
                     lim = int(min(b, pf - margin) * 100 + 1e-6) / 100.0
@@ -1114,15 +1200,64 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                         if best is None or (pf - lim) > best[0]:
                             best = (pf - lim, idx, lim)
                 if best is not None:
-                    order = {"side": best[1], "limit_px": best[2], "placed_at": ts}
+                    order = (best[1], best[2], ts)
         return None
 
     rules = (
-        ("value_taker (edge >= 2.0c)", lambda m, sn: sim_value_taker(m, sn, 0.02, 0.0)),
-        ("value_taker (edge >= 3.0c)", lambda m, sn: sim_value_taker(m, sn, 0.03, 0.0)),
-        ("steam_taker (steam >= 2.5c & edge >= 2.0c)", lambda m, sn: sim_value_taker(m, sn, 0.02, 0.025)),
-        ("pinnacle_maker (лимитка PinFair - 2c, консерв.)", lambda m, sn: sim_pinnacle_maker(m, sn, 0.02)),
+        ("value_taker (edge >= 2.0c)", lambda o, c0, c1, sn: sim_value_taker(o, c0, c1, sn, 0.02, 0.0)),
+        ("value_taker (edge >= 3.0c)", lambda o, c0, c1, sn: sim_value_taker(o, c0, c1, sn, 0.03, 0.0)),
+        ("steam_taker (steam >= 2.5c & edge >= 2.0c)", lambda o, c0, c1, sn: sim_value_taker(o, c0, c1, sn, 0.02, 0.025)),
+        ("pinnacle_maker (лимитка PinFair - 2c, консерв.)", lambda o, c0, c1, sn: sim_pinnacle_maker(o, c0, c1, sn, 0.02)),
     )
+
+    tr_all: list[list[tuple[float, float | None]]] = [[] for _ in rules]
+    te_all: list[list[tuple[float, float | None]]] = [[] for _ in rules]
+
+    def _eval_match(match_idx: int, outcome: str, close_p0: float | None, close_p1: float | None, snaps: list[tuple]) -> None:
+        if not snaps:
+            return
+        is_train = match_idx < cut
+        for r_idx, (_name, fn) in enumerate(rules):
+            res = fn(outcome, close_p0, close_p1, snaps)
+            if res is not None:
+                if is_train:
+                    tr_all[r_idx].append(res)
+                else:
+                    te_all[r_idx].append(res)
+
+    batch_size = 200
+    for start in range(0, total_resolved, batch_size):
+        batch = matches[start : start + batch_size]
+        meta = {
+            cid: (start + offset, outcome, close_p0, close_p1)
+            for offset, (cid, outcome, close_p0, close_p1) in enumerate(batch)
+        }
+        part = [m[0] for m in batch]
+        ph = ",".join("?" for _ in part)
+        cur_cid: str | None = None
+        cur_snaps: list[tuple] = []
+        for row in cur.execute(
+            f"""select condition_id, ts, pin_p0, pin_p1, bid0, ask0, bid1, ask1,
+                       edge0_ask, edge1_ask, steam0_10m, steam1_10m
+                from snapshots
+                where condition_id in ({ph})
+                order by condition_id, ts asc""",
+            part,
+        ):
+            rcid = row[0]
+            if rcid != cur_cid:
+                if cur_cid is not None:
+                    m_info = meta.get(cur_cid)
+                    if m_info is not None:
+                        _eval_match(m_info[0], m_info[1], m_info[2], m_info[3], cur_snaps)
+                cur_cid = rcid
+                cur_snaps = [row]
+            else:
+                cur_snaps.append(row)
+        if cur_cid is not None:
+            m_info = meta.get(cur_cid)
+            if m_info is not None:
+                _eval_match(m_info[0], m_info[1], m_info[2], m_info[3], cur_snaps)
 
     def _clean(block: dict) -> dict:
         return {
@@ -1134,9 +1269,9 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
         }
 
     strategies = []
-    for name, fn in rules:
-        tr_e = [res for m in train_m if (res := fn(m, snaps_by_cid.get(m["condition_id"], []))) is not None]
-        te_e = [res for m in test_m if (res := fn(m, snaps_by_cid.get(m["condition_id"], []))) is not None]
+    for r_idx, (name, _fn) in enumerate(rules):
+        tr_e = tr_all[r_idx]
+        te_e = te_all[r_idx]
         tr = _clean(_agg_returns(tr_e))
         te = _clean(_agg_returns(te_e))
         tr_ok = tr["n"] >= MIN_CONFIRM and tr["roi_lo"] is not None and tr["roi_lo"] > 0
@@ -1156,8 +1291,8 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
 
     return {
         "resolvedMatches": total_resolved,
-        "trainMatches": len(train_m),
-        "testMatches": len(test_m),
+        "trainMatches": train_n,
+        "testMatches": test_n,
         "minConfirm": MIN_CONFIRM,
         "ready": True,
         "strategies": strategies,
@@ -1295,7 +1430,7 @@ def _dashboard_summary_uncached(target: Path, now: float) -> dict:
         tot_m = int(conn.execute("select count(*) from matches").fetchone()[0])
         res_m = int(conn.execute("select count(*) from matches where outcome in ('0','1')").fetchone()[0])
         act_m = int(conn.execute("select count(*) from matches where outcome is null and start_ts > ?", (int(now),)).fetchone()[0])
-        tot_s = int(conn.execute("select count(*) from snapshots").fetchone()[0])
+        tot_s = int(conn.execute("select coalesce(max(id), 0) from snapshots").fetchone()[0])
         last_ts = conn.execute("select max(ts) from snapshots").fetchone()[0]
         age_sec = None if last_ts is None else max(0.0, round(now - float(last_ts), 1))
 
@@ -1318,14 +1453,18 @@ def _dashboard_summary_uncached(target: Path, now: float) -> dict:
             ).fetchall()
         ]
 
-        # Текущие живые перекосы по всем активным pre-game матчам
+        # Текущие живые перекосы по всем активным pre-game матчам (через индекс snap_cid_ts_idx без full-scan)
         latest_rows = conn.execute(
             """select m.condition_id, m.sport, m.league, m.market_type, m.line, m.title, m.o0, m.o1, m.liq, m.start_ts,
                       s.ts, s.pin_p0, s.pin_p1, s.pin_vig, s.bid0, s.ask0, s.bid1, s.ask1,
                       s.edge0_ask, s.edge1_ask, s.steam0_10m, s.steam1_10m
-               from snapshots s
-               join (select condition_id, max(id) as max_id from snapshots group by condition_id) last on last.max_id = s.id
-               join matches m on m.condition_id = s.condition_id
+               from matches m
+               join snapshots s on s.id = (
+                 select s2.id from snapshots s2
+                 where s2.condition_id = m.condition_id
+                 order by s2.ts desc, s2.id desc
+                 limit 1
+               )
                where m.outcome is null and m.start_ts > ?
                order by max(ifnull(s.edge0_ask, -9), ifnull(s.edge1_ask, -9)) desc
                limit 80""",
@@ -1398,16 +1537,21 @@ def _dashboard_summary_uncached(target: Path, now: float) -> dict:
                 "ts": float(r["ts"]),
             })
 
-        # Недавно закрытые матчи с исходом
+        # Недавно закрытые матчи с исходом (сначала отбираем 30 матчей, затем best_edge только по ним)
         resolved_rows = conn.execute(
-            """select m.sport, m.market_type, m.title, m.o0, m.o1, m.outcome,
+            """with top30 as (
+                 select condition_id, sport, market_type, title, o0, o1, outcome,
+                        close_p0, close_p1, resolved_at, start_ts
+                 from matches
+                 where outcome in ('0', '1')
+                 order by resolved_at desc, start_ts desc
+                 limit 30
+               )
+               select m.sport, m.market_type, m.title, m.o0, m.o1, m.outcome,
                       m.close_p0, m.close_p1, m.resolved_at, m.start_ts,
                       (select max(max(ifnull(s.edge0_ask, -9), ifnull(s.edge1_ask, -9)))
                        from snapshots s where s.condition_id = m.condition_id) as best_edge
-               from matches m
-               where m.outcome in ('0', '1')
-               order by m.resolved_at desc, m.start_ts desc
-               limit 30"""
+               from top30 m"""
         ).fetchall()
         recent_resolved = [
             {
@@ -1489,7 +1633,7 @@ def print_status(store: ClvStore) -> None:
     with store._connect(readonly=True) as conn:
         tot_m = conn.execute("select count(*) from matches").fetchone()[0]
         res_m = conn.execute("select count(*) from matches where outcome in ('0','1')").fetchone()[0]
-        tot_s = conn.execute("select count(*) from snapshots").fetchone()[0]
+        tot_s = conn.execute("select coalesce(max(id), 0) from snapshots").fetchone()[0]
         by_sport = conn.execute(
             "select sport, market_type, count(*), count(outcome) from matches group by 1, 2 order by 3 desc"
         ).fetchall()
@@ -1497,9 +1641,13 @@ def print_status(store: ClvStore) -> None:
             """select m.sport, m.market_type, m.title, m.o0, m.o1, m.liq,
                       s.ts, s.pin_p0, s.pin_p1, s.bid0, s.ask0, s.bid1, s.ask1,
                       s.edge0_ask, s.edge1_ask, s.steam0_10m, s.steam1_10m
-               from snapshots s
-               join (select condition_id, max(id) as max_id from snapshots group by condition_id) last on last.max_id = s.id
-               join matches m on m.condition_id = s.condition_id
+               from matches m
+               join snapshots s on s.id = (
+                 select s2.id from snapshots s2
+                 where s2.condition_id = m.condition_id
+                 order by s2.ts desc, s2.id desc
+                 limit 1
+               )
                where m.outcome is null
                order by max(ifnull(s.edge0_ask, -9), ifnull(s.edge1_ask, -9)) desc
                limit 15"""
@@ -1627,7 +1775,7 @@ def main() -> None:
         t0 = time.time()
         do_res = (t0 - last_resolve) >= RESOLVE_INTERVAL
         try:
-            res = run_once(store, http, do_resolve=do_res)
+            res = run_once(store, http, do_resolve=do_res, async_backtest=True)
             if do_res:
                 last_resolve = t0
             log.info(
