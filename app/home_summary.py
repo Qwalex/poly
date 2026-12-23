@@ -187,10 +187,12 @@ def _read_live_copy(account_id: str = "1") -> dict[str, Any]:
     href = "/live" if spec.id == "1" else f"/live?account={spec.id}"
     key = "live" if spec.id == "1" else f"live-{spec.id}"
     path = db_path() if spec.id == "1" else db_path(spec.db_name)
+    extra_leaders = [name for _w, name, _s in spec.leaders]
+    fallback_leader = " + ".join([spec.leader_name] + extra_leaders)
     conn = _open_ro(path)
     if conn is None:
         return _offline_card(
-            key, f"Реальный счёт · {spec.leader_name}", href, "live", "Живой CLOB FAK", budget_default,
+            key, f"Реальный счёт · {fallback_leader}", href, "live", "Живой CLOB FAK", budget_default,
         )
     try:
         cfg = conn.execute(
@@ -198,12 +200,12 @@ def _read_live_copy(account_id: str = "1") -> dict[str, Any]:
         ).fetchone()
         if not cfg:
             return _offline_card(
-                key, f"Реальный счёт · {spec.leader_name}", href, "live", "Живой CLOB FAK", budget_default,
+                key, f"Реальный счёт · {fallback_leader}", href, "live", "Живой CLOB FAK", budget_default,
             )
 
         enabled = bool(int(cfg["enabled"]))
         budget = float(cfg["budget"] or budget_default)
-        leader = cfg["leader_name"] or spec.leader_name or "—"
+        leader = " + ".join([cfg["leader_name"] or spec.leader_name or "—"] + extra_leaders)
         slot = cfg["leader_slot"] or ""
         wallet_bal = float(cfg["wallet_balance"]) if cfg["wallet_balance"] is not None else None
         last_error = str(cfg["last_error"] or "").strip()
@@ -266,6 +268,92 @@ def _read_live_copy(account_id: str = "1") -> dict[str, Any]:
             "sparkline": spark,
             "startedAt": cfg["started_at"],
             "updatedAt": (last_ord["ts"] if last_ord else None) or cl["last_at"] or cfg["started_at"],
+        }
+    finally:
+        conn.close()
+
+
+def _read_barrier_live() -> dict[str, Any]:
+    """Реальный Deribit IV на кошельке Счёта 2 (data/barrier_live.sqlite)."""
+    from app.barrier_live import configured_budget, db_path
+
+    budget_default = configured_budget()
+    conn = _open_ro(db_path())
+    if conn is None:
+        return _offline_card(
+            "barrier-live", "Реальный Deribit IV (Счёт 2)", "/barrier-live", "live",
+            "One-Touch барьеры · мейкер/тейкер", budget_default,
+        )
+    try:
+        cfg = conn.execute(
+            "SELECT enabled, budget, started_at, wallet_balance, last_error FROM config WHERE id = 1"
+        ).fetchone()
+        if not cfg:
+            return _offline_card(
+                "barrier-live", "Реальный Deribit IV (Счёт 2)", "/barrier-live", "live",
+                "One-Touch барьеры · мейкер/тейкер", budget_default,
+            )
+        enabled = bool(int(cfg["enabled"]))
+        budget = float(cfg["budget"] or budget_default)
+        wallet_bal = float(cfg["wallet_balance"]) if cfg["wallet_balance"] is not None else None
+        last_error = str(cfg["last_error"] or "").strip()
+        op = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(stake + COALESCE(fee, 0)), 0) AS cost,
+                      COALESCE(SUM(shares * COALESCE(mark, price)), 0) AS val
+               FROM positions WHERE status = 'open'"""
+        ).fetchone()
+        cl = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN COALESCE(pnl, 0) > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                      MAX(closed_at) AS last_at
+               FROM positions WHERE status = 'closed'"""
+        ).fetchone()
+        ord_cnt = int(
+            conn.execute("SELECT COUNT(*) FROM live_orders WHERE status = 'open'").fetchone()[0] or 0
+        ) if _table_exists(conn, "live_orders") else 0
+        last_ev = conn.execute("SELECT MAX(created_at) AS ts FROM events_log").fetchone() if _table_exists(conn, "events_log") else None
+        open_cnt = int(op["cnt"] or 0)
+        open_cost = float(op["cost"] or 0.0)
+        open_val = float(op["val"] or 0.0)
+        closed_cnt = int(cl["cnt"] or 0)
+        wins = int(cl["wins"] or 0)
+        closed_pnl = float(cl["pnl"] or 0.0)
+        cash = max(0.0, budget + closed_pnl - open_cost)
+        equity = max(0.0, cash + open_val)
+        pnl = equity - budget
+        spark = _append_current(_sparkline(conn, "equity"), budget, equity)
+        note = "Счёт 2 · Deribit IV (реал)" + ("" if enabled else ", на паузе")
+        if wallet_bal is not None:
+            note += f" · кошелёк ${wallet_bal:.2f}"
+        if last_error:
+            note += " · есть ошибка"
+        return {
+            "key": "barrier-live",
+            "title": "Реальный Deribit IV (Счёт 2)",
+            "href": "/barrier-live",
+            "mode": "live",
+            "status": "active" if enabled else "paused",
+            "available": True,
+            "subtitle": "One-Touch барьеры · мейкер/тейкер",
+            "note": note,
+            "start": round(budget, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "locked": round(open_val, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, budget),
+            "openPositions": open_cnt,
+            "openOrders": ord_cnt,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "сделок",
+            "walletBalance": round(wallet_bal, 2) if wallet_bal is not None else None,
+            "sparkline": spark,
+            "startedAt": cfg["started_at"],
+            "updatedAt": (last_ev["ts"] if last_ev else None) or cl["last_at"] or cfg["started_at"],
         }
     finally:
         conn.close()
@@ -1161,7 +1249,7 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
     cards: list[dict[str, Any]] = []
     collectors = (
         ("live", lambda: _read_live_copy("1")),
-        ("live-3", lambda: _read_live_copy("3")),
+        ("barrier-live", _read_barrier_live),
         ("weather-live", _read_weather_live),
         ("pinnacle-live", _read_pinnacle_live),
         ("momoney-live", _read_momoney_live),
@@ -1228,9 +1316,10 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
             log.warning("home_summary %s failed: %r", key, exc)
             if key == "live":
                 cards.append(_offline_card("live", "Реальный счёт", "/live", "live", "Ошибка чтения", 0.0, str(exc)[:80]))
-            elif key == "live-3":
+            elif key == "barrier-live":
                 cards.append(_offline_card(
-                    "live-3", "Реальный счёт", "/live?account=3", "live", "Ошибка чтения", 0.0, str(exc)[:80],
+                    "barrier-live", "Реальный Deribit IV (Счёт 2)", "/barrier-live", "live",
+                    "Ошибка чтения", 0.0, str(exc)[:80],
                 ))
             elif key == "weather-live":
                 cards.append(_offline_card(
@@ -1272,15 +1361,16 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
     live_pnl = live_equity - live_start
     live_active = sum(1 for c in live_cards if c.get("status") == "active")
     live_enabled = live_active > 0
-    # Кошелёк _2 принадлежит live-3 (fountaim, бывший p_fair+), Счёт 3 общий для weather-live и momoney-live —
-    # один кошелёк не суммируем дважды. Архив justdance (live_copy_2.sqlite) больше не торгует.
+    # Кошелёк _2 принадлежит barrier-live (реал Deribit IV, бывший fountaim/p_fair+),
+    # Счёт 3 общий для weather-live и momoney-live — один кошелёк не суммируем дважды.
+    # Архивы justdance (live_copy_2) и fountaim (live_copy_3) больше не торгуют.
     wallet_by_slot: dict[str, float] = {}
     for c in live_cards:
         wb = c.get("walletBalance")
         if wb is None:
             continue
         key = c.get("key")
-        if key in ("pfair-live", "live-3"):
+        if key in ("pfair-live", "barrier-live"):
             slot_key = "2"
         elif key in ("weather-live", "momoney-live"):
             slot_key = "3"

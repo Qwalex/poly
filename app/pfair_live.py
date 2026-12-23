@@ -603,7 +603,7 @@ class PFairLiveBook:
         folder = Path(raw_dir) if raw_dir else self.path.parent
         own = self.path.resolve()
         active: list[str] = []
-        for name in ("weather_live", "momoney_live", "live_copy", "live_copy_2", "live_copy_3", "pfair_live"):
+        for name in ("weather_live", "momoney_live", "live_copy", "live_copy_2", "live_copy_3", "pfair_live", "barrier_live"):
             path = folder / f"{name}.sqlite"
             if not path.exists():
                 continue
@@ -638,6 +638,7 @@ class PFairLiveBook:
             "live_copy_2": "_3",
             "live_copy_3": "_2",
             "pfair_live": "_2",
+            "barrier_live": "_2",
         }
         return defaults.get(name) == suffix
 

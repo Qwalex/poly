@@ -54,6 +54,7 @@
     <a class="overview-link" href="/pinnacle">pinnacle</a>
     <a class="overview-link" href="/weather">погода</a>
     <a class="overview-link" href="/barrier">барьеры</a>
+    <a class="overview-link" href="/barrier-live">реал барьеры</a>
   </div>
   <div class="muted small" id="live-note">Живое копирование на реальном кошельке Polymarket CLOB V2. У каждого счёта своя база и свой лимит. Рыночные BUY (FAK), мин. ставка 1,05 $, слиппедж ≤ 3 ¢, коридор 0,03–0,90.</div>
 </header>
@@ -276,27 +277,33 @@ async function paint() {
   const data = await fetch(`/api/live-copy?${accountQuery()}`, { cache: "no-store" }).then((r) => r.json());
   currentEnabled = Boolean(data.enabled);
   renderAccounts(data);
-  const leaderName = (data.leader && data.leader.userName) || "лидер";
+  const leadersList = (data.leaders && data.leaders.length ? data.leaders : [(data.leader || {})]);
+  const leaderName = leadersList.map((item) => item.userName).filter(Boolean).join(" + ") || "лидер";
   const budgetModeNote = data.fullWalletBalance
     ? `весь баланс кошелька (старт ${money(data.budget)})`
     : `лимит ${money(data.budget)}`;
+  const archivedNote = data.archived ? " Архив: кошелёк занят другой стратегией, ордера не отправляются." : "";
   document.getElementById("live-note").textContent =
-    `Живое копирование на реальном кошельке Polymarket CLOB V2. Сейчас ${data.label || "счёт"} · ${leaderName}, ${budgetModeNote}. Рыночные BUY (FAK), мин. ставка 1,05 $, слиппедж ≤ 3 ¢, коридор 0,03–0,90.`;
+    `Живое копирование на реальном кошельке Polymarket CLOB V2. Сейчас ${data.label || "счёт"} · ${leaderName}, ${budgetModeNote}. Рыночные BUY (FAK), мин. ставка 1,05 $, слиппедж ≤ 3 ¢, коридор 0,03–0,90.${archivedNote}`;
   const banner = document.getElementById("live-banner");
   banner.className = `live-banner ${currentEnabled ? "on" : "off"}`;
-  document.getElementById("live-status-text").textContent = currentEnabled
-    ? "РЕАЛЬНАЯ ТОРГОВЛЯ: ВКЛЮЧЕНА"
-    : "РЕАЛЬНАЯ ТОРГОВЛЯ: НА ПАУЗЕ";
+  document.getElementById("live-status-text").textContent = data.archived
+    ? "АРХИВ (НЕ ТОРГУЕТ)"
+    : (currentEnabled ? "РЕАЛЬНАЯ ТОРГОВЛЯ: ВКЛЮЧЕНА" : "РЕАЛЬНАЯ ТОРГОВЛЯ: НА ПАУЗЕ");
 
   const ldr = data.leader || {};
-  const profileUrl = ldr.wallet ? `https://polymarket.com/profile/${ldr.wallet}` : "#";
-  document.getElementById("leader-badge").innerHTML = `Лидер: <a href="${profileUrl}" target="_blank" rel="noreferrer"><strong>${ldr.userName || "—"}</strong></a> (${ldr.slot || ""})`;
+  const leaderLinks = leadersList.map((item) => {
+    const profileUrl = item.wallet ? `https://polymarket.com/profile/${item.wallet}` : "#";
+    return `<a href="${profileUrl}" target="_blank" rel="noreferrer"><strong>${item.userName || "—"}</strong></a>${item.slot ? ` (${item.slot})` : ""}`;
+  }).join(" + ");
+  document.getElementById("leader-badge").innerHTML = `Лидер${leadersList.length > 1 ? "ы" : ""}: ${leaderLinks || "—"}`;
   const wb = data.walletBalance == null ? "не проверен" : money(data.walletBalance);
   document.getElementById("wallet-badge").innerHTML = `Кошелёк Polymarket: <strong>${wb}</strong>` + (data.walletCheckedAt ? ` <span class="muted small">(${whenIso(data.walletCheckedAt)})</span>` : "");
 
   const toggleBtn = document.getElementById("btn-toggle");
-  toggleBtn.textContent = currentEnabled ? "Поставить на паузу" : "Включить торговлю";
+  toggleBtn.textContent = data.archived ? "Архив" : (currentEnabled ? "Поставить на паузу" : "Включить торговлю");
   toggleBtn.className = `live-btn ${currentEnabled ? "danger" : "primary"}`;
+  toggleBtn.disabled = Boolean(data.archived);
 
   const errBox = document.getElementById("err-box");
   if (data.lastError) {
@@ -324,7 +331,7 @@ async function paint() {
 
   document.getElementById("open-meta").textContent = `открыто ${(data.open || []).length}`;
   document.getElementById("open").innerHTML = table([
-    { label: "Рынок", cell: (r) => `${r.title || r.token_id}<div class="muted small">${r.outcome || ""} · <span class="mono">${shortId(r.order_id)}</span></div>` },
+    { label: "Рынок", cell: (r) => `${r.title || r.token_id}<div class="muted small">${r.outcome || ""}${r.leader_name ? " · лидер " + r.leader_name : ""} · <span class="mono">${shortId(r.order_id)}</span></div>` },
     { label: "Цена входа", num: true, cell: (r) => px(r.price) },
     { label: "Сейчас (mark)", num: true, cell: (r) => px(r.mark ?? r.price) },
     { label: "Акции", num: true, cell: (r) => Number(r.shares).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) },
@@ -337,6 +344,7 @@ async function paint() {
   document.getElementById("orders").innerHTML = table([
     { label: "Время", cell: (r) => whenIso(r.traded_at || r.created_at) },
     { label: "Статус", cell: (r) => `<strong>${r.decision}</strong><div class="muted small">${r.reason || ""}</div>` },
+    { label: "Лидер", cell: (r) => r.leader_name || (r.leader_wallet ? String(r.leader_wallet).slice(0, 10) + "…" : "—") },
     { label: "Рынок", cell: (r) => `${r.title || r.token_id || "—"}<div class="muted small">${r.outcome || ""}</div>` },
     { label: "Лидер → Ask → Факт", num: true, cell: (r) => `${px(r.leader_price)} → ${px(r.ask_price)} → ${px(r.fill_price)}` },
     { label: "Сумма", num: true, cell: (r) => r.stake == null ? "—" : money(r.stake) },

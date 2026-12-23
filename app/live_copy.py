@@ -2,8 +2,8 @@
 
 Изолирована от бумажных баз (собственная БД live_copy.sqlite).
 Жёсткие предохранители:
-- Торгует ТОЛЬКО белый список (по умолчанию wangyou1288, paper-4).
-- Жёсткий потолок бюджета эксперимента (по умолчанию $10.00), даже если на кошельке больше USDC.
+- Торгует ТОЛЬКО белый список Счёта 1: wangyou1288 (paper-4) и fountaim (paper-26).
+- Размер входа — от всего свободного баланса кошелька Счёта 1; кто раньше прислал сигнал, тот занимает остаток. `budget` — база PnL/ROI.
 - Идемпотентность по dedupe_key (сначала запись-резерв в SQLite, затем ордер на биржу).
 - Только рыночный BUY (FAK) с защитой от слиппеджа (<= 3¢ от цены лидера, лимит ask + 1¢).
 - Рубильник ВКЛ / ПАУЗА через API и дашборд /live.
@@ -17,7 +17,7 @@ import os
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -85,7 +85,9 @@ DEFAULT_LEADER_NAME = "wangyou1288"
 DEFAULT_LEADER_SLOT = "paper-4"
 DEFAULT_BUDGET = 67.0
 DEFAULT_BUDGET_CAP = 67.0
-# Счёт 2 (_2) раньше вёл p_fair+; освобождён под живое копирование fountaim.
+# Счёт 2 (_2): до 23.12.2026 вёл живое копирование fountaim. С 23.12.2026
+# fountaim копируется вместе с wangyou1288 на Счёте 1, а кошелёк _2 отдан
+# реальному Deribit IV (app/barrier_live.py). live_copy_3.sqlite — архив.
 THIRD_LEADER_WALLET = "0x4b72b21f7e9999d568d9b93f0be110257d9938d5"
 THIRD_LEADER_NAME = "fountaim"
 THIRD_LEADER_SLOT = "paper-26"
@@ -128,12 +130,14 @@ class LiveAccount:
     max_pos_share: float
     max_event_share: float
     max_event_positions: int
+    # Дополнительные разрешённые лидеры: (wallet, name, slot). Первый лидер — leader_wallet/name/slot.
+    leaders: tuple[tuple[str, str, str], ...] = field(default_factory=tuple)
 
 
 def live_accounts() -> dict[str, LiveAccount]:
-    """Активные счета живой копии. Счёт 2 (justdance, live_copy_2.sqlite) отключён:
-    кошелёк _3 с 20.12.2026 занят реальным погодным ансамблем (weather_live.sqlite),
-    а архив justdance остаётся в live_copy_2.sqlite и в дашборде не торгует."""
+    """Активные счета живой копии. Счёт 1 копирует wangyou1288 и fountaim в один кошелёк.
+    Счёт 2 (justdance, live_copy_2.sqlite) и Счёт 3 (fountaim, live_copy_3.sqlite) — архивы:
+    кошелёк _3 занят погодным ансамблем, кошелёк _2 — реальным Deribit IV (barrier_live)."""
     return {
         "1": LiveAccount(
             id="1",
@@ -142,29 +146,17 @@ def live_accounts() -> dict[str, LiveAccount]:
             leader_name=DEFAULT_LEADER_NAME,
             leader_slot=DEFAULT_LEADER_SLOT,
             env_suffix="",
-            label="Счёт 1 · wangyou1288",
+            label="Счёт 1 · wangyou1288 + fountaim",
             max_pos_share=MAX_POS_SHARE,
             max_event_share=MAX_EVENT_SHARE,
             max_event_positions=MAX_EVENT_POSITIONS,
-        ),
-        "3": LiveAccount(
-            id="3",
-            db_name="live_copy_3.sqlite",
-            leader_wallet=THIRD_LEADER_WALLET,
-            leader_name=THIRD_LEADER_NAME,
-            leader_slot=THIRD_LEADER_SLOT,
-            # Тот же кошелёк _2, который раньше вёл p_fair+.
-            env_suffix="_2",
-            label="Счёт 2 · fountaim",
-            max_pos_share=MAX_POS_SHARE,
-            max_event_share=MAX_EVENT_SHARE,
-            max_event_positions=MAX_EVENT_POSITIONS,
+            leaders=((THIRD_LEADER_WALLET, THIRD_LEADER_NAME, THIRD_LEADER_SLOT),),
         ),
     }
 
 
 def account_budget(account_id: str) -> float:
-    """Бюджет счёта 3 читается из LIVE_COPY_3_BUDGET (потолок $50), счёта 1 — из LIVE_COPY_1_BUDGET (потолок $67)."""
+    """Бюджет архивного счёта 3 читается из LIVE_COPY_3_BUDGET (потолок $50), счёта 1 — из LIVE_COPY_1_BUDGET (потолок $67)."""
     if str(account_id) == "3":
         raw = (os.environ.get("LIVE_COPY_3_BUDGET") or "").strip()
         default, cap = THIRD_BUDGET, THIRD_BUDGET_CAP
@@ -183,16 +175,18 @@ def account_budget(account_id: str) -> float:
 
 
 def account_choices() -> list[dict]:
-    return [
-        {
+    out = []
+    for spec in live_accounts().values():
+        names = [spec.leader_name] + [name for _w, name, _s in spec.leaders]
+        out.append({
             "id": spec.id,
             "label": spec.label,
-            "leader": spec.leader_name,
+            "leader": " + ".join(names),
             "wallet": spec.leader_wallet,
+            "wallets": [spec.leader_wallet] + [w for w, _n, _s in spec.leaders],
             "budget": account_budget(spec.id),
-        }
-        for spec in live_accounts().values()
-    ]
+        })
+    return out
 
 
 def _lock_for(path: Path) -> threading.Lock:
@@ -343,12 +337,12 @@ def _ping(text: str) -> None:
 class LiveCopyBook:
     """Изолированная книга реальной торговли по одному проверенному лидеру.
 
-    account="1" — wangyou1288, live_copy.sqlite, ключи Счёта 1.
-    account="3" — fountaim, live_copy_3.sqlite, ключи Счёта 2 (_2, бывший p_fair+).
-    account="2" (justdance) отключён: его кошелёк _3 с 20.12.2026 ведёт
-    реальный погодный ансамбль (app/weather_live.py, weather_live.sqlite).
-    Старый book account="2" можно открыть по явному пути для чтения/тестов,
-    но по умолчанию он больше не создаётся.
+    account="1" — wangyou1288 + fountaim, live_copy.sqlite, ключи Счёта 1.
+    account="3" (fountaim) — архив live_copy_3.sqlite: кошелёк _2 с 23.12.2026
+    ведёт реальный Deribit IV (app/barrier_live.py).
+    account="2" (justdance) — архив live_copy_2.sqlite: кошелёк _3 с 20.12.2026
+    ведёт реальный погодный ансамбль (app/weather_live.py).
+    Архивные книги не торгуют: команды не исполняют, settle пустой.
     """
 
     def __init__(self, path: Path | None = None, account: str = "1") -> None:
@@ -363,6 +357,7 @@ class LiveCopyBook:
             spec = accounts[key]
         self.account_id = spec.id
         self.spec = spec
+        self.archived = self.account_id in ARCHIVED_LIVE_ACCOUNTS
         self.max_pos_share = spec.max_pos_share
         self.max_event_share = spec.max_event_share
         self.max_event_positions = spec.max_event_positions
@@ -427,7 +422,9 @@ class LiveCopyBook:
                   pnl real,
                   close_reason text not null default '',
                   mark real,
-                  order_id text not null default ''
+                  order_id text not null default '',
+                  leader_wallet text not null default '',
+                  leader_name text not null default ''
                 );
                 create table if not exists orders (
                   id integer primary key autoincrement,
@@ -446,13 +443,17 @@ class LiveCopyBook:
                   shares real,
                   order_id text not null default '',
                   decision text not null,
-                  reason text not null default ''
+                  reason text not null default '',
+                  leader_wallet text not null default '',
+                  leader_name text not null default ''
                 );
                 create table if not exists follows (
-                  token_id text primary key,
+                  token_id text not null,
+                  leader_wallet text not null default '',
                   leader_usdc real not null,
                   copied_usdc real not null,
-                  leader_shares real not null default 0
+                  leader_shares real not null default 0,
+                  primary key (token_id, leader_wallet)
                 );
                 create table if not exists equity_snapshots (
                   id integer primary key autoincrement,
@@ -464,6 +465,37 @@ class LiveCopyBook:
                 create index if not exists live_orders_created_idx on orders(created_at desc);
                 """
             )
+            # Миграция старых баз: колонки лидера и составной ключ follows (по лидеру и токену).
+            for table in ("positions", "orders"):
+                cols = {r[1] for r in conn.execute(f"pragma table_info({table})")}
+                if "leader_wallet" not in cols:
+                    conn.execute(f"alter table {table} add column leader_wallet text not null default ''")
+                if "leader_name" not in cols:
+                    conn.execute(f"alter table {table} add column leader_name text not null default ''")
+            fcols = conn.execute("pragma table_info(follows)").fetchall()
+            fpk = [r[1] for r in sorted(fcols, key=lambda r: r[5]) if int(r[5] or 0) > 0]
+            if "leader_wallet" not in fpk:
+                conn.execute(
+                    """create table if not exists follows_v2 (
+                         token_id text not null,
+                         leader_wallet text not null default '',
+                         leader_usdc real not null,
+                         copied_usdc real not null,
+                         leader_shares real not null default 0,
+                         primary key (token_id, leader_wallet)
+                       )"""
+                )
+                connected = conn.execute(
+                    "select leader_wallet from config where id = 1"
+                ).fetchone()
+                old_wallet = str(connected["leader_wallet"] if connected else self.spec.leader_wallet).strip().lower()
+                conn.execute(
+                    """insert or ignore into follows_v2 (token_id, leader_wallet, leader_usdc, copied_usdc, leader_shares)
+                       select token_id, ?, leader_usdc, copied_usdc, leader_shares from follows""",
+                    (old_wallet,),
+                )
+                conn.execute("drop table follows")
+                conn.execute("alter table follows_v2 rename to follows")
             now = _now()
             conn.execute(
                 """insert or ignore into config (
@@ -477,6 +509,9 @@ class LiveCopyBook:
                     now,
                 ),
             )
+            if self.archived:
+                # Архивный кошелёк занят другой стратегией: книга не торгует даже если enabled=1 остался в базе.
+                conn.execute("update config set enabled = 0 where id = 1")
             if conn.execute("select count(*) from equity_snapshots").fetchone()[0] == 0:
                 cfg = conn.execute("select budget, started_at from config where id = 1").fetchone()
                 b = float(cfg["budget"])
@@ -494,6 +529,30 @@ class LiveCopyBook:
     def _cfg(self, conn: sqlite3.Connection) -> dict:
         row = conn.execute("select * from config where id = 1").fetchone()
         return dict(row)
+
+    def _leaders(self) -> list[dict]:
+        """Белый список лидеров счёта: основной + дополнительные."""
+        out = [{
+            "wallet": str(self.spec.leader_wallet or "").strip().lower(),
+            "name": self.spec.leader_name,
+            "slot": self.spec.leader_slot,
+        }]
+        for wallet, name, slot in self.spec.leaders:
+            out.append({"wallet": str(wallet or "").strip().lower(), "name": name, "slot": slot})
+        return out
+
+    def _leader_for_wallet(self, wallet: str) -> dict | None:
+        target = str(wallet or "").strip().lower()
+        for item in self._leaders():
+            if item["wallet"] == target:
+                return item
+        return None
+
+    def _primary_leader_name(self) -> str:
+        for item in self._leaders():
+            if item["wallet"] == str(self.spec.leader_wallet or "").strip().lower():
+                return item["name"]
+        return self.spec.leader_name
 
     def _account(self, conn: sqlite3.Connection, budget: float) -> tuple[float, float, float, float]:
         """Возвращает (cash, equity, open_cost, open_val) внутри выделенного бюджета."""
@@ -516,7 +575,7 @@ class LiveCopyBook:
     ) -> tuple[float, float]:
         """(cash, equity) для расчёта размера входа и лимитов позиции/события.
 
-        Для Счёта 1 (wangyou1288) задействует весь реальный баланс кошелька (`wallet_balance`):
+        Для Счёта 1 (wangyou1288 + fountaim) задействует весь реальный баланс кошелька (`wallet_balance`):
         при росте счёта (прибыль или пополнение) в работу сразу идут все средства и работает
         сложный процент; `budget` остаётся базой отсчёта PnL/ROI. Если баланс кошелька ещё не
         известен, используется книжный `(cash, equity)` от `budget`.
@@ -539,6 +598,10 @@ class LiveCopyBook:
         )
 
     def set_enabled(self, enabled: bool) -> dict:
+        if self.archived:
+            with self._lock, self._connect() as conn:
+                conn.execute("update config set enabled = 0 where id = 1")
+            return self.summary()
         with self._lock, self._connect() as conn:
             conn.execute("update config set enabled = ? where id = 1", (1 if enabled else 0,))
         _ping(toggle_text(enabled, prefix=self._prefix()))
@@ -546,6 +609,14 @@ class LiveCopyBook:
 
     def refresh_wallet(self, exchange: Any | None = None) -> dict:
         """Обновляет реальный баланс USDC и allowance кошелька Polymarket (ордер не ставит)."""
+        if self.archived:
+            return {
+                "ok": True,
+                "balance": None,
+                "allowance": None,
+                "archived": True,
+                "message": "архивный счёт: кошелёк не читается",
+            }
         ex = exchange or get_exchange(self.spec.env_suffix)
         info = ex.balance_now()
         now = _now()
@@ -568,12 +639,12 @@ class LiveCopyBook:
         quotes: dict[str, dict] | None = None,
         exchange: Any | None = None,
     ) -> list[dict]:
-        """Обрабатывает команды от worker: исполняет живые BUY только для разрешённого лидера."""
+        """Обрабатывает команды от worker: исполняет живые BUY только для разрешённых лидеров."""
         results: list[dict] = []
-        with self._lock, self._connect() as conn:
-            cfg = self._cfg(conn)
-            target_wallet = str(cfg["leader_wallet"] or "").strip().lower()
-            matching = [c for c in commands if str(c.get("wallet") or "").strip().lower() == target_wallet]
+        if self.archived:
+            return results
+        allowed = {item["wallet"] for item in self._leaders()}
+        matching = [c for c in commands if str(c.get("wallet") or "").strip().lower() in allowed]
         if not matching:
             return results
 
@@ -593,6 +664,9 @@ class LiveCopyBook:
             return {"decision": "no_key", "duplicate": False}
 
         side = str(command.get("side") or "").upper()
+        leader = self._leader_for_wallet(str(command.get("wallet") or command.get("leader_wallet") or ""))
+        if leader is None:
+            leader = {"wallet": str(command.get("wallet") or "").strip().lower(), "name": "", "slot": ""}
         token = str(command.get("tokenId") or command.get("token_id") or "").strip()
         condition = str(command.get("conditionId") or command.get("condition_id") or "").strip()
         title = str(command.get("title") or "").strip()
@@ -633,12 +707,17 @@ class LiveCopyBook:
                 conn.execute(
                     """insert into orders (
                          dedupe_key, created_at, traded_at, side, token_id, condition_id, title, outcome,
-                         leader_price, ask_price, decision, reason
-                       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (key, _now(), str(traded_at), side, token, condition, title, outcome, leader_price, ask_px, decision, reason),
+                         leader_price, ask_price, decision, reason, leader_wallet, leader_name
+                       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        key, _now(), str(traded_at), side, token, condition, title, outcome, leader_price, ask_px,
+                        decision, reason, leader["wallet"], leader["name"],
+                    ),
                 )
                 return {"dedupeKey": key, "decision": decision, "reason": reason, "duplicate": False}
 
+            if self.archived:
+                return _log_skip("paused", "архивный счёт: кошелёк занят другой стратегией")
             if not int(cfg["enabled"]):
                 return _log_skip("paused", "реальная торговля на паузе")
             if command.get("isCombo") or command.get("is_combo"):
@@ -704,7 +783,8 @@ class LiveCopyBook:
                     return _log_skip("event_cap", f"лимит на событие ({max_event:.2f} $)")
 
             frow = conn.execute(
-                "select leader_usdc, copied_usdc, leader_shares from follows where token_id = ?", (token,)
+                "select leader_usdc, copied_usdc, leader_shares from follows where token_id = ? and leader_wallet = ?",
+                (token, leader["wallet"]),
             ).fetchone()
             leader_usdc = (float(frow["leader_usdc"]) if frow else 0.0) + his
             copied = float(frow["copied_usdc"]) if frow else 0.0
@@ -713,13 +793,13 @@ class LiveCopyBook:
             desired = pending / portfolio * equity if portfolio > 0 else 0.0
             if desired < ACCUM_FLOOR:
                 conn.execute(
-                    """insert into follows (token_id, leader_usdc, copied_usdc, leader_shares)
-                       values (?, ?, ?, ?)
-                       on conflict(token_id) do update set
+                    """insert into follows (token_id, leader_wallet, leader_usdc, copied_usdc, leader_shares)
+                       values (?, ?, ?, ?, ?)
+                       on conflict(token_id, leader_wallet) do update set
                          leader_usdc = excluded.leader_usdc,
                          copied_usdc = excluded.copied_usdc,
                          leader_shares = excluded.leader_shares""",
-                    (token, leader_usdc, copied, leader_shares),
+                    (token, leader["wallet"], leader_usdc, copied, leader_shares),
                 )
                 return _log_skip("accum", f"накопленная доля {desired:.2f} $ < {ACCUM_FLOOR:.2f} $")
 
@@ -732,9 +812,12 @@ class LiveCopyBook:
             conn.execute(
                 """insert into orders (
                      dedupe_key, created_at, traded_at, side, token_id, condition_id, title, outcome,
-                     leader_price, ask_price, stake, decision, reason
-                   ) values (?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, 'sending', 'отправка ордера на Polymarket CLOB')""",
-                (key, _now(), str(traded_at), token, condition, title, outcome, leader_price, ask_px, stake),
+                     leader_price, ask_price, stake, decision, reason, leader_wallet, leader_name
+                   ) values (?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, 'sending', 'отправка ордера на Polymarket CLOB', ?, ?)""",
+                (
+                    key, _now(), str(traded_at), token, condition, title, outcome, leader_price, ask_px, stake,
+                    leader["wallet"], leader["name"],
+                ),
             )
             plan = {
                 "token": token,
@@ -747,6 +830,8 @@ class LiveCopyBook:
                 "leader_usdc": leader_usdc,
                 "copied": copied,
                 "leader_shares": leader_shares,
+                "leader_wallet": leader["wallet"],
+                "leader_name": leader["name"],
                 "portfolio": portfolio,
                 "equity": equity,
             }
@@ -799,9 +884,18 @@ class LiveCopyBook:
         # Фаза 3: фиксация результата в SQLite
         with self._lock, self._connect() as conn:
             if wallet_bal is not None:
-                # preview возвращает баланс ДО исполнения FAK; если ордер прошёл, вычитаем потраченное,
-                # чтобы следующая команда в том же батче видела актуальный свободный остаток.
-                post_wallet_bal = max(0.0, float(wallet_bal) - (filled_usd if decision == "filled" and filled_usd > 0 else 0.0))
+                # preview возвращает баланс ДО исполнения FAK; если ордер прошёл, вычитаем потраченное
+                # и комиссию тейкера, чтобы следующая команда в том же батче видела актуальный остаток.
+                spent = 0.0
+                if decision == "filled" and filled_usd > 0:
+                    spent = filled_usd
+                    if fill_price is not None and fill_price > 0:
+                        spent += calc_taker_fee(
+                            filled_usd,
+                            fill_price,
+                            estimate_taker_fee_rate(plan["event_slug"], plan["title"]),
+                        )
+                post_wallet_bal = max(0.0, float(wallet_bal) - spent)
                 conn.execute(
                     "update config set wallet_balance = ?, wallet_allowance = ?, wallet_checked_at = ?, last_error = ? where id = 1",
                     (post_wallet_bal, float(wallet_allow or 0.0), _now(), "" if decision == "filled" else reason[:280]),
@@ -829,13 +923,13 @@ class LiveCopyBook:
                 est_fee = calc_taker_fee(filled_usd, fill_price, fee_rate)
                 covered = min(plan["leader_usdc"] - plan["copied"], filled_usd / max(plan["equity"], 1e-6) * plan["portfolio"])
                 conn.execute(
-                    """insert into follows (token_id, leader_usdc, copied_usdc, leader_shares)
-                       values (?, ?, ?, ?)
-                       on conflict(token_id) do update set
+                    """insert into follows (token_id, leader_wallet, leader_usdc, copied_usdc, leader_shares)
+                       values (?, ?, ?, ?, ?)
+                       on conflict(token_id, leader_wallet) do update set
                          leader_usdc = excluded.leader_usdc,
                          copied_usdc = excluded.copied_usdc,
                          leader_shares = excluded.leader_shares""",
-                    (plan["token"], plan["leader_usdc"], plan["copied"] + covered, plan["leader_shares"]),
+                    (plan["token"], plan["leader_wallet"], plan["leader_usdc"], plan["copied"] + covered, plan["leader_shares"]),
                 )
                 existing = conn.execute("select * from positions where token_id = ?", (plan["token"],)).fetchone()
                 if existing is None or existing["status"] != "open":
@@ -843,11 +937,13 @@ class LiveCopyBook:
                         """insert or replace into positions (
                              token_id, condition_id, title, outcome, event_slug,
                              shares, price, stake, fee, opened_at, status,
-                             closed_at, close_price, pnl, close_reason, mark, order_id
-                           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', null, null, null, '', ?, ?)""",
+                             closed_at, close_price, pnl, close_reason, mark, order_id,
+                             leader_wallet, leader_name
+                           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', null, null, null, '', ?, ?, ?, ?)""",
                         (
                             plan["token"], plan["condition"], plan["title"], plan["outcome"], plan["event_slug"],
                             filled_shares, fill_price, filled_usd, est_fee, _now(), fill_price, order_id,
+                            plan["leader_wallet"], plan["leader_name"],
                         ),
                     )
                 else:
@@ -856,9 +952,13 @@ class LiveCopyBook:
                     tot_fee = float(existing["fee"] or 0.0) + est_fee
                     conn.execute(
                         """update positions
-                           set shares = ?, stake = ?, fee = ?, price = ?, mark = ?, order_id = ?
+                           set shares = ?, stake = ?, fee = ?, price = ?, mark = ?, order_id = ?,
+                               leader_wallet = ?, leader_name = ?
                            where token_id = ? and status = 'open'""",
-                        (tot_sh, tot_st, tot_fee, tot_st / tot_sh, fill_price, order_id or existing["order_id"], plan["token"]),
+                        (
+                            tot_sh, tot_st, tot_fee, tot_st / tot_sh, fill_price, order_id or existing["order_id"],
+                            plan["leader_wallet"], plan["leader_name"], plan["token"],
+                        ),
                     )
                 self._record_snapshot(conn)
 
@@ -935,6 +1035,8 @@ class LiveCopyBook:
 
     def reconcile_orders(self, exchange: Any | None = None) -> int:
         """Сверяет недавние ордера с order_id против get_trades(), чтобы подтянуть delayed-филлы."""
+        if self.archived:
+            return 0
         with self._lock, self._connect(readonly=True) as conn:
             suspect = [
                 dict(r)
@@ -968,11 +1070,13 @@ class LiveCopyBook:
                         """insert or replace into positions (
                              token_id, condition_id, title, outcome, event_slug,
                              shares, price, stake, fee, opened_at, status,
-                             closed_at, close_price, pnl, close_reason, mark, order_id
-                           ) values (?, ?, ?, ?, '', ?, ?, ?, ?, ?, 'open', null, null, null, '', ?, ?)""",
+                             closed_at, close_price, pnl, close_reason, mark, order_id,
+                             leader_wallet, leader_name
+                           ) values (?, ?, ?, ?, '', ?, ?, ?, ?, ?, 'open', null, null, null, '', ?, ?, ?, ?)""",
                         (
                             row["token_id"], row["condition_id"], row["title"], row["outcome"],
                             sh, px, usd, est_fee, row["created_at"] or _now(), px, row["order_id"],
+                            row.get("leader_wallet") or "", row.get("leader_name") or "",
                         ),
                     )
                 self._record_snapshot(conn)
@@ -991,6 +1095,8 @@ class LiveCopyBook:
 
     def settle(self) -> int:
         """Сверяет delayed-ордера, обновляет mark-to-market и закрывает решённые рынки."""
+        if self.archived:
+            return 0
         try:
             self.reconcile_orders()
         except Exception:
@@ -1063,6 +1169,13 @@ class LiveCopyBook:
                 for r in conn.execute("select decision, count(*) as n from orders group by decision")
             }
             snaps = conn.execute("select observed_at, equity from equity_snapshots order by id asc").fetchall()
+        # Старые строки до мультилидера писались без лидера — это сделки основного лидера.
+        for rows in (opened, closed_all, recent):
+            for item in rows:
+                if not item.get("leader_name"):
+                    item["leader_name"] = self._primary_leader_name()
+                if not item.get("leader_wallet"):
+                    item["leader_wallet"] = str(self.spec.leader_wallet or "").strip().lower()
 
         open_cost = 0.0
         open_val = 0.0
@@ -1122,7 +1235,16 @@ class LiveCopyBook:
                 "wallet": cfg["leader_wallet"],
                 "userName": cfg["leader_name"],
                 "slot": cfg["leader_slot"],
+                "leaders": [
+                    {"wallet": item["wallet"], "userName": item["name"], "slot": item["slot"]}
+                    for item in self._leaders()
+                ],
             },
+            "archived": self.archived,
+            "leaders": [
+                {"wallet": item["wallet"], "userName": item["name"], "slot": item["slot"]}
+                for item in self._leaders()
+            ],
             "limits": {
                 "minStake": MIN_STAKE,
                 "maxPosShare": self.max_pos_share,
@@ -1155,18 +1277,43 @@ ARCHIVED_LIVE_ACCOUNTS = {
         max_event_share=MAX_EVENT_SHARE,
         max_event_positions=MAX_EVENT_POSITIONS,
     ),
+    "3": LiveAccount(
+        id="3",
+        db_name="live_copy_3.sqlite",
+        leader_wallet=THIRD_LEADER_WALLET,
+        leader_name=THIRD_LEADER_NAME,
+        leader_slot=THIRD_LEADER_SLOT,
+        # Кошелёк _2 с 23.12.2026 ведёт реальный Deribit IV (barrier_live); архив ключей не трогает.
+        env_suffix="_archived",
+        label="Счёт 2 · fountaim (архив)",
+        max_pos_share=MAX_POS_SHARE,
+        max_event_share=MAX_EVENT_SHARE,
+        max_event_positions=MAX_EVENT_POSITIONS,
+    ),
 }
 
 
 def book_for(account: str | None = None) -> LiveCopyBook:
+    """Книга счёта. Архивный счёт (2/3) открывается только для чтения сводки и не торгует."""
     key = str(account or "1").strip() or "1"
-    if key not in live_accounts():
-        key = "1"
-    return LiveCopyBook(account=key)
+    if key in live_accounts():
+        return LiveCopyBook(account=key)
+    if key in ARCHIVED_LIVE_ACCOUNTS:
+        spec = ARCHIVED_LIVE_ACCOUNTS[key]
+        return LiveCopyBook(path=db_path(spec.db_name), account=key)
+    return LiveCopyBook(account="1")
 
 
 def all_live_books() -> list[LiveCopyBook]:
     return [LiveCopyBook(account=key) for key in live_accounts()]
+
+
+def pause_archived_books() -> None:
+    """Гасит архивные книги 2/3 на старте сервера, даже если `_init` уже прошёл в этом процессе."""
+    for key in ARCHIVED_LIVE_ACCOUNTS:
+        book = book_for(key)
+        with book._lock, book._connect() as conn:
+            conn.execute("update config set enabled = 0 where id = 1")
 
 
 def _self_check() -> None:
@@ -1389,7 +1536,8 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
         raise AssertionError("account 2 must be disabled")
     except KeyError:
         pass
-    assert set(live_accounts()) == {"1", "3"}
+    assert set(live_accounts()) == {"1"}
+    assert set(ARCHIVED_LIVE_ACCOUNTS) == {"2", "3"}
     folder2 = Path(tempfile.mkdtemp())
     saved_budget = os.environ.get("LIVE_COPY_2_BUDGET")
     os.environ["LIVE_COPY_2_BUDGET"] = "40"
@@ -1399,16 +1547,15 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
         book2 = LiveCopyBook(folder2 / "live_copy_2.sqlite", account="2")
         s2 = book2.summary()
         assert s2["account"] == "2" and s2["label"].startswith("Счёт 3 · justdance (архив)")
+        assert s2["archived"] is True and s2["enabled"] is False
         assert book2.path.resolve() != book.path.resolve()
         ex2 = mock_cls()
-        copied = book2.apply(
+        archived = book2.apply(
             [{**cmd, "dedupeKey": "wx-1", "wallet": book2.spec.leader_wallet}],
             quotes={"tok-live-1": {"ask": 0.69}},
             exchange=ex2,
-        )[0]
-        assert copied["decision"] == "filled" and ex2.posts == 1
-        assert book.summary()["account"] == "1"
-        assert any(row["token_id"] == "tok-live-1" for row in book2.summary()["open"])
+        )
+        assert archived == [] and ex2.posts == 0
         assert all(row["token_id"] != "tok-live-1" for row in book.summary()["open"])
     finally:
         if saved_budget is None:
@@ -1420,33 +1567,127 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
         else:
             os.environ["LIVE_COPY_3_BUDGET"] = saved_budget3
 
-    # Счёт 3 (ключи _2) — живое копирование fountaim с бюджетом 42 $.
+    # Счёт 3 (ключи _2) — архив fountaim: fountaim теперь копируется на Счёте 1.
     folder3 = Path(tempfile.mkdtemp())
     os.environ.pop("LIVE_COPY_3_BUDGET", None)
     try:
         book3 = LiveCopyBook(folder3 / "live_copy_3.sqlite", account="3")
         s3 = book3.summary()
         assert s3["account"] == "3" and s3["budget"] == 42.0
-        assert live_accounts()["3"].env_suffix == "_2"
-        assert s3["label"] == "Счёт 2 · fountaim"
+        assert s3["archived"] is True and s3["enabled"] is False
+        assert s3["label"] == "Счёт 2 · fountaim (архив)"
         assert s3["leader"]["wallet"].lower() == THIRD_LEADER_WALLET
         assert s3["leader"]["userName"] == THIRD_LEADER_NAME
-        assert s3["leader"]["slot"] == THIRD_LEADER_SLOT
         assert s3["limits"]["maxPosShare"] == 0.35
+        try:
+            LiveCopyBook(account="3")
+            raise AssertionError("account 3 must be archived without explicit path")
+        except KeyError:
+            pass
         ex3 = mock_cls()
         before3 = len(sent)
-        copied3 = book3.apply(
+        archived3 = book3.apply(
             [{**cmd, "dedupeKey": "fnt-1", "wallet": THIRD_LEADER_WALLET}],
             quotes={"tok-live-1": {"ask": 0.69}},
             exchange=ex3,
-        )[0]
-        assert copied3["decision"] == "filled" and ex3.posts == 1
-        assert sent[-1].startswith("[Счёт 2 · fountaim] Живая копия: купил BUY")
-        assert len(sent) == before3 + 1
-        assert book3.path.resolve() != book2.path.resolve()
+        )
+        assert archived3 == [] and ex3.posts == 0 and len(sent) == before3
+        archived_wallet = book3.refresh_wallet()
+        assert archived_wallet.get("archived") is True and archived_wallet.get("balance") is None
+        with book3._connect() as conn:
+            conn.execute("update config set enabled = 1 where id = 1")
+        saved_data = os.environ.get("POLY_DATA_DIR")
+        os.environ["POLY_DATA_DIR"] = str(folder3)
+        try:
+            pause_archived_books()
+        finally:
+            if saved_data is None:
+                os.environ.pop("POLY_DATA_DIR", None)
+            else:
+                os.environ["POLY_DATA_DIR"] = saved_data
+        assert book3.summary()["enabled"] is False
     finally:
         if saved_budget3 is not None:
             os.environ["LIVE_COPY_3_BUDGET"] = saved_budget3
+
+    # Счёт 1 копирует обоих лидеров; follows считается отдельно по лидеру и токену.
+    folder_dual = Path(tempfile.mkdtemp())
+    book_dual = LiveCopyBook(folder_dual / "live_copy.sqlite", account="1")
+    ex_dual = mock_cls(balance=67.0)
+    book_dual.refresh_wallet(exchange=ex_dual)
+    assert [item["wallet"] for item in book_dual._leaders()] == [DEFAULT_LEADER_WALLET, THIRD_LEADER_WALLET]
+    r_w = book_dual.apply(
+        [{**cmd, "dedupeKey": "dual-w", "tokenId": "tok-dual", "conditionId": "cond-dual", "usdcSize": 1500.0, "portfolioUsdc": 33500.0}],
+        quotes={"tok-dual": {"ask": 0.69}},
+        exchange=ex_dual,
+    )[0]
+    assert r_w["decision"] == "filled"
+    r_f_small = book_dual.apply(
+        [{**cmd, "dedupeKey": "dual-f0", "wallet": THIRD_LEADER_WALLET, "tokenId": "tok-dual-f", "conditionId": "cond-dual-f",
+          "usdcSize": 12.0, "portfolioUsdc": 3000.0}],
+        quotes={"tok-dual-f": {"ask": 0.50}},
+        exchange=ex_dual,
+    )[0]
+    assert r_f_small["decision"] == "accum", r_f_small
+    r_f = book_dual.apply(
+        [{**cmd, "dedupeKey": "dual-f1", "wallet": THIRD_LEADER_WALLET, "tokenId": "tok-dual-f", "conditionId": "cond-dual-f",
+          "usdcSize": 30.0, "portfolioUsdc": 3000.0}],
+        quotes={"tok-dual-f": {"ask": 0.50}},
+        exchange=ex_dual,
+    )[0]
+    assert r_f["decision"] == "filled", r_f
+    dual_summary = book_dual.summary()
+    assert [item["userName"] for item in dual_summary["leaders"]] == ["wangyou1288", "fountaim"]
+    row_f = next(row for row in dual_summary["open"] if row["token_id"] == "tok-dual-f")
+    assert row_f["leader_name"] == "fountaim" and row_f["leader_wallet"] == THIRD_LEADER_WALLET
+    with book_dual._connect(readonly=True) as conn:
+        follows_keys = {(r["token_id"], r["leader_wallet"]) for r in conn.execute("select * from follows")}
+    assert ("tok-dual", DEFAULT_LEADER_WALLET) in follows_keys
+    assert ("tok-dual-f", THIRD_LEADER_WALLET) in follows_keys
+
+    # Общий банк: fountaim считает размер от остатка после филла wangyou1288, без квоты 50/50.
+    folder_cash = Path(tempfile.mkdtemp())
+    book_cash = LiveCopyBook(folder_cash / "live_copy.sqlite", account="1")
+    ex_cash = mock_cls(balance=12.0)
+    book_cash.refresh_wallet(exchange=ex_cash)
+    r_cash_w = book_cash.apply(
+        [{**cmd, "dedupeKey": "cash-w", "tokenId": "tok-cash-w", "conditionId": "cond-cash-w",
+          "eventSlug": "ev-cash-w", "usdcSize": 4000.0, "portfolioUsdc": 33500.0}],
+        quotes={"tok-cash-w": {"ask": 0.69}},
+        exchange=ex_cash,
+    )[0]
+    assert r_cash_w["decision"] == "filled", r_cash_w
+    left = float(book_cash.summary()["walletBalance"])
+    assert left < 12.0 - float(r_cash_w["stake"]) + 1e-9, (left, r_cash_w)
+    r_cash_f = book_cash.apply(
+        [{**cmd, "dedupeKey": "cash-f", "wallet": THIRD_LEADER_WALLET, "tokenId": "tok-cash-f",
+          "conditionId": "cond-cash-f", "eventSlug": "ev-cash-f",
+          "usdcSize": 20000.0, "portfolioUsdc": 3000.0, "price": 0.49}],
+        quotes={"tok-cash-f": {"ask": 0.50}},
+        exchange=ex_cash,
+    )[0]
+    assert r_cash_f["decision"] == "filled", r_cash_f
+    assert float(r_cash_f["stake"]) <= left + 1e-9, (r_cash_f, left)
+
+    # Тот же батч: вторая команда видит уже уменьшенный остаток.
+    folder_batch = Path(tempfile.mkdtemp())
+    book_batch = LiveCopyBook(folder_batch / "live_copy.sqlite", account="1")
+    ex_batch = mock_cls(balance=2.00)
+    book_batch.refresh_wallet(exchange=ex_batch)
+    batch = book_batch.apply(
+        [
+            {**cmd, "dedupeKey": "batch-w", "tokenId": "tok-batch-w", "conditionId": "cond-batch-w",
+             "eventSlug": "ev-batch-w", "usdcSize": 15000.0, "portfolioUsdc": 33500.0},
+            {**cmd, "dedupeKey": "batch-f", "wallet": THIRD_LEADER_WALLET, "tokenId": "tok-batch-f",
+             "conditionId": "cond-batch-f", "eventSlug": "ev-batch-f",
+             "usdcSize": 20000.0, "portfolioUsdc": 3000.0, "price": 0.49},
+        ],
+        quotes={"tok-batch-w": {"ask": 0.69}, "tok-batch-f": {"ask": 0.50}},
+        exchange=ex_batch,
+    )
+    assert batch[0]["decision"] == "filled", batch
+    assert batch[1]["decision"] == "no_cash", batch
+    assert ex_batch.posts == 1
 
     from app import telegram_bot as tg
     saved_creds = tg.credentials

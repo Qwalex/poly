@@ -38,6 +38,12 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "start": 0.0,
         "dims": ["close_reason", "outcome"],
     },
+    "barrier-live": {
+        "title": "Deribit IV (реал, Счёт 2)", "db": "barrier_live.sqlite", "table": "positions", "unit": "row",
+        "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
+        "opened": "opened_at", "closed": "closed_at", "start": 42.0,
+        "dims": ["asset", "horizon", "trigger", "close_reason", "side"],
+    },
     "weather-live": {
         "title": "Weather (реал, Счёт 3)", "db": "weather_live.sqlite", "table": "positions", "unit": "row",
         "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
@@ -165,6 +171,10 @@ def start_cash(key: str, conn: sqlite3.Connection, override: float | None) -> fl
             return float(configured_budget())
         if key == "weather-live":
             from app.weather_live import configured_budget  # type: ignore
+
+            return float(configured_budget())
+        if key == "barrier-live":
+            from app.barrier_live import configured_budget  # type: ignore
 
             return float(configured_budget())
         if key == "ai-paper":

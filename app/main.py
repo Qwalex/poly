@@ -756,17 +756,24 @@ async def lifespan(app: FastAPI):
         tasks = [asyncio.create_task(feed.run()) for feed in feeds.values()]
     tasks.append(asyncio.create_task(_balance_loop(traders)))
     tasks.append(asyncio.create_task(_copy_loop(resolve)))
+    from app.live_copy import pause_archived_books
+    pause_archived_books()
     from app.momoney import run_loop as momoney_loop
     tasks.append(asyncio.create_task(momoney_loop(resolve)))
     from app.pfair_v2 import run_loop as pfair_loop
     tasks.append(asyncio.create_task(pfair_loop(resolve)))
-    # Реальный p_fair+ на _2 заменён живым копированием fountaim (account=3, live_copy_3.sqlite).
-    # PFairLiveBook оставлен для истории/дашборда и не торгует на _2.
+    # С 23.12.2026 fountaim копируется вместе с wangyou1288 на Счёте 1 (live_copy.sqlite),
+    # а кошелёк _2 (ключи _2) закреплён за реальным Deribit IV (barrier_live.sqlite).
+    # Архивные live_copy_3 (fountaim) и pfair_live на _2 не торгуют.
     # Кошелёк _3 (ключи _3) закреплён за реальным погодным ансамблем: momoney_live
     # и live copy justdance на нём не запускаются. Книги остаются архивом/дашбордом.
     # Счёт 3 (_3): с 20.12.2026 реальный погодный ансамбль. Своя база weather_live.sqlite.
     from app.weather_live import run_loop as weather_live_loop
     tasks.append(asyncio.create_task(weather_live_loop(resolve)))
+    # Счёт 2 (_2): реальный Deribit IV по сигналам бумажного barrier.sqlite.
+    # Своя база barrier_live.sqlite, тумблер по умолчанию выключен.
+    from app.barrier_live import run_loop as barrier_live_loop
+    tasks.append(asyncio.create_task(barrier_live_loop(resolve)))
     # Счёт 4 (_4): реальный Pinnacle CLV по сигналам бумажного pinnacle_clv.sqlite.
     # Своя база pinnacle_live.sqlite, тумблер по умолчанию выключен.
     from app.pinnacle_live import run_loop as pinnacle_live_loop
@@ -861,7 +868,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/barrier", "/ai-paper") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/barrier", "/barrier-live", "/ai-paper") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -948,9 +955,11 @@ def live_copy_page() -> HTMLResponse:
 
 
 def _live_account_id(raw: str | None) -> str:
-    from app.live_copy import live_accounts
+    from app.live_copy import ARCHIVED_LIVE_ACCOUNTS, live_accounts
     key = str(raw or "1").strip() or "1"
-    return key if key in live_accounts() else "1"
+    if key in live_accounts() or key in ARCHIVED_LIVE_ACCOUNTS:
+        return key
+    return "1"
 
 
 @app.get("/api/live-copy")
@@ -1173,6 +1182,51 @@ def barrier_page() -> HTMLResponse:
 @app.get("/api/barrier")
 async def barrier_state() -> dict:
     return await _dashboard_get("barrier")
+
+
+@app.get("/barrier-live")
+def barrier_live_page() -> HTMLResponse:
+    return _html_page("barrier_live.html")
+
+
+@app.get("/api/barrier-live")
+async def barrier_live_state() -> dict:
+    from app.barrier_live import get_book
+    return await asyncio.to_thread(get_book().summary)
+
+
+@app.post("/api/barrier-live/toggle")
+async def barrier_live_toggle(request: Request) -> dict:
+    from app.barrier_live import get_book
+    body = await request.json()
+    enabled = bool(body.get("enabled")) if isinstance(body, dict) else False
+    return await asyncio.to_thread(get_book().set_enabled, enabled)
+
+
+@app.post("/api/barrier-live/cancel-all")
+async def barrier_live_cancel_all() -> dict:
+    from app.barrier_live import get_book
+    book = get_book()
+    cancelled = await asyncio.to_thread(book.cancel_all_open_orders, "ручная отмена из дашборда")
+    return {"cancelled": cancelled, "state": await asyncio.to_thread(book.summary)}
+
+
+@app.post("/api/barrier-live/refresh")
+async def barrier_live_refresh() -> dict:
+    from app.barrier_live import SNAPSHOT_STALE_SEC, get_book, load_latest_snapshot_rows
+    book = get_book()
+    await asyncio.to_thread(book.sync_budget)
+    await asyncio.to_thread(book.sync_orders_and_fills)
+    info = await asyncio.to_thread(book.refresh_wallet)
+    ts, rows = await asyncio.to_thread(load_latest_snapshot_rows, book.source_path)
+    book.note_snapshot(ts)
+    now = time.time()
+    if ts is None or now - ts > SNAPSHOT_STALE_SEC:
+        await asyncio.to_thread(book.enter_risk_mode, None if ts is None else now - ts)
+        await asyncio.to_thread(book.apply_snapshot_cycle, rows, now, ts)
+    else:
+        await asyncio.to_thread(book.apply_snapshot_cycle, rows, now, ts)
+    return {"wallet": info, "state": await asyncio.to_thread(book.summary)}
 
 
 @app.get("/ai-paper")
