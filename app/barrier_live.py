@@ -803,7 +803,7 @@ class BarrierLiveBook:
                 open_on_exchange = ex.fetch_open_order_ids()
             recent_fills: list[dict] = []
             if hasattr(ex, "fetch_recent_fills_for_orders"):
-                recent_fills = ex.fetch_recent_fills_for_orders(set(order_by_oid.keys()), strict=False)
+                recent_fills = ex.fetch_recent_fills_for_orders(set(order_by_oid.keys()))
             trades_failed = getattr(ex, "last_trades_ok", True) is False
             matches: dict[str, dict | None] = {}
             if hasattr(ex, "fetch_order_matched"):

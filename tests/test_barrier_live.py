@@ -80,7 +80,7 @@ class MockExecutor:
     def fetch_order_matched(self, order_id: str) -> dict | None:
         return self.matched.get(str(order_id).lower())
 
-    def fetch_recent_fills_for_orders(self, order_ids: set[str], *, strict: bool = False) -> list[dict]:
+    def fetch_recent_fills_for_orders(self, order_ids: set[str]) -> list[dict]:
         wanted = {str(o).lower() for o in order_ids}
         return [f for f in self.fills if str(f.get("order_id") or "").lower() in wanted]
 
