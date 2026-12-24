@@ -51,6 +51,11 @@ def _normalize_tick(tick: float) -> float:
     return value
 
 
+def maker_size(shares: float, price: float) -> float:
+    """Лот мейкера с округлением вверх до денежного минимума."""
+    return max(MIN_SHARES, round(shares, 2), math.ceil(MIN_STAKE / price * 100 - 1e-9) / 100)
+
+
 def keep_open_despite_missing(snap: dict | None, filled_shares: float, order_shares: float) -> bool:
     """Пустой стакан не закрывает строку, если заявка ещё LIVE или ответ не пришёл.
 
@@ -307,7 +312,7 @@ class CLOBLiveExecutor:
                 "reason": _safe_text(exc),
             }
 
-    def market_sell_fak(self, token_id: str, shares: float, min_px: float) -> dict:
+    def market_sell_fak(self, token_id: str, shares: float, min_px: float, *, require_balance: bool = False) -> dict:
         """Рыночная продажа FAK (стоп-продажа односторонней ноги)."""
         from py_clob_client_v2 import AssetType, BalanceAllowanceParams, MarketOrderArgs, OrderType, Side
         from app.trading import _field, _plain
@@ -318,7 +323,8 @@ class CLOBLiveExecutor:
             with self.exchange._lock:
                 cl = self._client()
                 on_chain_sh = self._read_conditional_balance_locked(cl, str(token_id)) or 0.0
-                sell_sh = math.floor(min(float(shares), on_chain_sh if on_chain_sh > 0 else float(shares)) * 100.0) / 100.0
+                available = on_chain_sh if require_balance or on_chain_sh > 0 else float(shares)
+                sell_sh = math.floor(min(float(shares), available) * 100.0) / 100.0
                 if sell_sh <= 0.01:
                     return {
                         "ok": False,
@@ -347,10 +353,18 @@ class CLOBLiveExecutor:
                 making /= 1_000_000.0
             if taking > max(sell_sh * 50, 1000.0):
                 taking /= 1_000_000.0
+            # Для мейкеров сверяем выручку с валовой суммой по фактическим ценам
+            # трейдов: takingAmount сам по себе не говорит, удержана ли комиссия.
+            gross = None
+            if require_balance and making > 0 and oid:
+                trade = self._confirm_taker_order(oid, attempts=2, pause_s=0.25)
+                if trade and abs(trade[0] - making) < 1e-6:
+                    gross = trade[2]
             if making <= 0 and oid:
                 confirmed = self._confirm_taker_order(oid, attempts=2, pause_s=1.0)
                 if confirmed:
                     making, c_px, taking = confirmed
+                    gross = taking
                 else:
                     snap = self.fetch_order_matched(oid)
                     if snap and float(snap.get("shares") or 0.0) > 0.0:
@@ -364,8 +378,9 @@ class CLOBLiveExecutor:
                     "status": "filled",
                     "order_id": oid,
                     "proceeds_usd": taking,
+                    "gross_usd": gross,
                     "shares": making,
-                    "fill_price": taking / making,
+                    "fill_price": (gross or taking) / making,
                     "reason": "",
                 }
             return {
@@ -521,7 +536,7 @@ class CLOBLiveExecutor:
             with self.exchange._lock:
                 rows = self._client().get_open_orders(only_first_page=only_first_page)
             if not isinstance(rows, list):
-                return []
+                return None
             out: list[dict] = []
             for r in rows:
                 if not isinstance(r, dict):
@@ -545,7 +560,7 @@ class CLOBLiveExecutor:
             return None
         return {str(r.get("order_id") or "").lower() for r in rows if r.get("order_id")}
 
-    def fetch_recent_fills_for_orders(self, order_ids: set[str]) -> list[dict]:
+    def fetch_recent_fills_for_orders(self, order_ids: set[str], *, strict: bool = False) -> list[dict]:
         """Возвращает список подтверждённых трейдов с биржи для указанных order_id (и maker, и taker)."""
         if not order_ids:
             return []
@@ -556,9 +571,13 @@ class CLOBLiveExecutor:
         except Exception as exc:
             self.last_trades_ok = False
             log.warning("live_clob get_trades error: %s", _safe_text(exc))
+            if strict:
+                raise
             return []
         if not isinstance(trades, list):
             self.last_trades_ok = False
+            if strict:
+                raise RuntimeError("Некорректный ответ ленты сделок")
             return []
         self.last_trades_ok = True
         fills: list[dict] = []
@@ -617,6 +636,17 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _stop_proceeds(result: dict, sold: float, frame: str) -> tuple[float, float]:
+    """Не списывать комиссию повторно, если биржа уже вычла её из выручки."""
+    from app.poly_fees import calc_taker_fee, fee_rate_for_frame
+    received = float(result["proceeds_usd"])
+    gross = float(result.get("gross_usd") or sold * result["fill_price"])
+    fee = calc_taker_fee(gross, gross / sold, fee_rate_for_frame(frame))
+    if result.get("proceeds_net") or received < gross - 1e-5:
+        return received, max(0.0, gross - received)
+    return received - fee, fee
+
+
 def execute_phase2(
     book,
     *,
@@ -638,13 +668,6 @@ def execute_phase2(
     from app import momoney as base_mm
 
     # Фаза 2: сетевые вызовы на Polymarket CLOB (вне блокировки SQLite!)
-    if not book.sync_healthy:
-        if plan_places or plan_snipe is not None or plan_take is not None:
-            events.append("sync down: новые заявки не ставятся")
-        plan_places = []
-        plan_snipe = None
-        plan_take = None
-    ex = book._exec()
     notices: list[str] = []
     changed = False
 
@@ -652,52 +675,109 @@ def execute_phase2(
     # остаётся открытой, пока sync не увидит филл или отсутствие в стакане:
     # иначе тейкер уходит поверх ещё живой лимитки.
     cancel_rows = list(stale_orders_to_cancel) + [o for o, _reason in plan_cancels]
-    cancel_ids = [str(o.get("order_id") or "") for o in cancel_rows if o.get("order_id")]
-    if hasattr(ex, "confirm_cancelled"):
-        still_open = ex.confirm_cancelled(cancel_ids)
-    else:
-        for oid in cancel_ids:
-            ex.cancel_order(oid)
-        still_open = set()
-    if cancel_ids:
-        try:
-            book.sync_orders_and_fills()
-        except Exception:
-            log.warning("live_clob: sync после отмены не удался", exc_info=True)
     for o in stale_orders_to_cancel:
         events.append(f"cancel stale {o['side']}")
     for o, reason in plan_cancels:
         events.append(f"cancel {o['side']} ({reason})")
 
+    def blocked(reason: str) -> dict:
+        events.append(reason)
+        return {"events": events, "changed": changed}
+
+    planned = [*plan_places, *(p for p in (plan_stop_sell, plan_snipe, plan_take) if p)]
+    if not planned and not cancel_rows:
+        return {"events": events, "changed": changed}
+    ex = book._exec()
+    healthy = book.sync_healthy
+    try:
+        pending = book._request_cancels([r["id"] for r in cancel_rows], "отмена при пересчёте окна")
+        if not healthy and not cancel_rows:
+            return blocked("sync down")
+        book.sync_orders_and_fills()
+        if not healthy or not planned:
+            return blocked("sync down" if not healthy else "cancel sync")
+        with book._connect(readonly=True) as conn:
+            cfg = book._cfg(conn)
+            resting = book._open_orders_conn(conn, start_ts, frame)
+            waiting = any(o["cancel_pending"] for o in resting)
+            if plan_snipe or any(p["role"] == "entry" for p in plan_places):
+                waiting = waiting or conn.execute(
+                    "select 1 from live_orders where status='open' and cancel_pending=1 limit 1"
+                ).fetchone()
+        if pending or waiting or (resting and (plan_snipe or plan_stop_sell)):
+            if plan_snipe:
+                return blocked("snipe skip: отмена не подтверждена")
+            return blocked("hedge wait cancel" if plan_take else "wait cancel")
+        if not cfg["enabled"]:
+            return blocked("stopped")
+        if cfg["risk_only"]:
+            plan_snipe = None
+            plan_places = [p for p in plan_places if p["role"] == "hedge"]
+        tokens = [p["token_id"] for p in planned]
+        if hasattr(ex, "fetch_open_orders"):
+            remote = ex.fetch_open_orders()
+            if remote is None or any(o.get("token_id") in tokens for o in remote):
+                return blocked("нет сверки или уже есть активная заявка на токен")
+        if hasattr(ex, "fetch_quotes"):
+            fresh = ex.fetch_quotes(tokens)
+            if not fresh:
+                return blocked("нет свежей котировки")
+            book_quotes = dict(book_quotes or {})
+            for p in planned:
+                q = fresh.get(p["token_id"]) or {}
+                bid, ask = base_mm._price(q.get("bid")), base_mm._price(q.get("ask"))
+                if bid is None or ask is None or bid > ask:
+                    return blocked("нет свежей котировки")
+                book_quotes[p["side"] + "_bid"] = bid
+                book_quotes[p["side"] + "_ask"] = ask
+    except Exception:
+        book.sync_healthy = False
+        log.warning("live_clob: сверка перед отправкой не удалась", exc_info=True)
+        return blocked("sync down")
+
     # 2b. Стоп-продажа односторонней ноги (FAK SELL).
     # Если за время отмены хедж уже исполнился, продавать ногу нельзя.
     if plan_stop_sell is not None:
-        with book._lock, book._connect() as conn:
+        with book._lock, book._connect(readonly=True) as conn:
             state_now = book._window_state_conn(conn, start_ts, frame)
+            current = conn.execute("select shares, stake, fee from positions where token_id=? and status='open'",
+                                   (plan_stop_sell["token_id"],)).fetchone()
         _heavy, _light, need_now = base_mm._imbalance(state_now)
-        if state_now.get("merged") or _heavy != plan_stop_sell["side"] or need_now <= 1e-6:
-            plan_stop_sell = None
-            events.append("stop skipped")
+        bid = book_quotes[plan_stop_sell["side"] + "_bid"]
+        if (not current or state_now.get("merged") or _heavy != plan_stop_sell["side"]
+                or need_now <= 1e-6 or base_mm._shares(state_now, _light) > 1e-9
+                or bid > base_mm.risk_params(frame)[2]):
+            return blocked("stop skipped")
+        plan_stop_sell.update(dict(current), price=bid)
     if plan_stop_sell is not None:
-        res_s = ex.market_sell_fak(plan_stop_sell["token_id"], plan_stop_sell["shares"], plan_stop_sell["price"])
+        token = plan_stop_sell["token_id"]
+        amount = float(plan_stop_sell["shares"])
+        if isinstance(ex, CLOBLiveExecutor):
+            res_s = ex.market_sell_fak(token, amount, bid, require_balance=True)
+        else:
+            if hasattr(ex, "conditional_balance"):
+                amount = min(amount, float(ex.conditional_balance(token) or 0))
+                if amount <= 0:
+                    return blocked("нет подтверждённого остатка")
+            res_s = ex.market_sell_fak(token, amount, bid)
         with book._lock, book._connect() as conn:
-            if res_s.get("ok"):
-                proceeds = float(res_s["proceeds_usd"])
+            if res_s.get("ok") and float(res_s.get("shares") or 0) > 0:
                 cpx = float(res_s["fill_price"] or plan_stop_sell["price"])
                 book_sh = float(plan_stop_sell["shares"])
-                sold = min(book_sh, float(res_s.get("shares") or book_sh))
+                sold = min(book_sh, float(res_s["shares"]))
+                proceeds, sell_fee = _stop_proceeds(res_s, sold, frame)
                 stake0 = float(plan_stop_sell["stake"])
                 fee0 = float(plan_stop_sell["fee"])
                 part = (sold / book_sh) if book_sh > 1e-9 else 1.0
                 cost = stake0 * part
                 fee_part = fee0 * part
                 pnl = proceeds - cost - fee_part
-                partial = sold + 0.05 < book_sh
+                partial = sold + 1e-9 < book_sh
                 if partial:
                     remain_sh = book_sh - sold
                     remain_px = (stake0 - cost) / remain_sh if remain_sh > 1e-9 else cpx
                     slice_id = f"{plan_stop_sell['token_id']}:stop:{res_s.get('order_id') or int(now * 1000)}"
-                    conn.execute(
+                    inserted = conn.execute(
                         """insert or ignore into positions (
                              token_id, start_ts, frame, condition_id, slug, side, role,
                              price, shares, stake, fee, mark, opened_at, status,
@@ -705,11 +785,13 @@ def execute_phase2(
                            ) values (?, ?, ?, '', '', ?, 'stop', ?, ?, ?, ?, ?, ?, 'closed', ?, ?, ?, ?, ?)""",
                         (
                             slice_id, int(start_ts), frame, plan_stop_sell["side"],
-                            cpx, sold, cost, fee_part, cpx, _now(),
+                            cpx, sold, cost, fee_part + sell_fee, cpx, _now(),
                             _now(), cpx, pnl, f"стоп-продажа CLOB @{cpx:.2f} частично",
                             str(res_s.get("order_id") or ""),
                         ),
                     )
+                    if not inserted.rowcount:
+                        return blocked("повтор частичного стопа")
                     conn.execute(
                         """update positions
                            set shares = ?, stake = ?, fee = ?, price = ?, mark = ?
@@ -722,9 +804,9 @@ def execute_phase2(
                 else:
                     conn.execute(
                         """update positions
-                           set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?
+                           set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?, fee=fee+?
                            where token_id = ? and status = 'open'""",
-                        (_now(), cpx, pnl, f"стоп-продажа CLOB @{cpx:.2f}", cpx, plan_stop_sell["token_id"]),
+                        (_now(), cpx, pnl, f"стоп-продажа CLOB @{cpx:.2f}", cpx, sell_fee, plan_stop_sell["token_id"]),
                     )
                     conn.execute(
                         """insert into entries (start_ts, frame, kind, reason, created_at)
@@ -746,17 +828,14 @@ def execute_phase2(
     # 2c. FOK/FAK снайп (первая нога тейкером).
     # Лимитка, снятая на прошлом тике, могла исполниться уже после решения о снайпе.
     if plan_snipe is not None:
-        try:
-            book.sync_orders_and_fills()
-        except Exception:
-            log.warning("live_clob: sync перед снайпом не удался", exc_info=True)
         with book._lock, book._connect(readonly=True) as conn:
             state_now = book._window_state_conn(conn, start_ts, frame)
-        if state_now.get("merged") or base_mm._invested(state_now) > 1e-9:
+        if (state_now.get("merged") or state_now.get("stopped") or base_mm._invested(state_now) > 1e-9
+                or book_quotes[plan_snipe["side"] + "_ask"] > plan_snipe["limit_px"]):
             events.append("snipe skip: нога уже открыта")
             plan_snipe = None
     if plan_snipe is not None:
-        res_f = ex.market_buy_fak(plan_snipe["token_id"], plan_snipe["stake"], plan_snipe["limit_px"])
+        res_f = ex.market_buy_fak(plan_snipe["token_id"], plan_snipe["stake"], plan_snipe["limit_px"], slippage=0.0)
         with book._lock, book._connect() as conn:
             if res_f.get("balance") is not None:
                 conn.execute(
@@ -799,7 +878,7 @@ def execute_phase2(
                 (plan_take["token_id"],),
             ).fetchone()
             state_now = book._window_state_conn(conn, start_ts, frame)
-        if busy is not None or str(plan_take["token_id"]).lower() in {x.lower() for x in still_open}:
+        if busy is not None or resting:
             events.append("hedge wait cancel")
         elif state_now.get("merged"):
             events.append("hedge already locked")
@@ -810,7 +889,7 @@ def execute_phase2(
             if light == plan_take["side"] and need > 1e-6:
                 sized = book._hedge_buy(
                     ex, state_now, plan_take["side"], plan_take["token_id"],
-                    need, float(plan_take.get("cap_px") or plan_take["price"]), ask,
+                    need, float(plan_take.get("cap_px") or plan_take["price"]), ask, frame,
                 )
             if sized is None:
                 with book._lock, book._connect() as conn:
@@ -860,7 +939,21 @@ def execute_phase2(
 
     # 2e. Постановка реальных GTC post_only BUY лимиток.
     # На токен, где заявка ещё открыта, новую не ставим.
-    for p in plan_places:
+    for index, p in enumerate(plan_places):
+        if index:
+            # Первая из двух входных лимиток уже могла исполниться.
+            try:
+                book.sync_orders_and_fills()
+                if hasattr(ex, "fetch_quotes"):
+                    latest = ex.fetch_quotes([p["token_id"]]) or {}
+                    ask = base_mm._price((latest.get(p["token_id"]) or {}).get("ask"))
+                    if ask is None or p["limit_px"] >= ask:
+                        continue
+            except Exception:
+                book.sync_healthy = False
+                return blocked("sync down")
+        if p["limit_px"] >= book_quotes[p["side"] + "_ask"]:
+            continue
         place_shares = float(p["shares"])
         with book._lock, book._connect(readonly=True) as conn:
             busy = conn.execute(
@@ -879,7 +972,11 @@ def execute_phase2(
                 if light != p["side"] or need <= 0.05:
                     events.append(f"place-skip {p['side']}: хедж больше не нужен")
                     continue
-                place_shares = min(place_shares, max(MIN_SHARES, round(float(need), 2)))
+                place_shares = min(place_shares, maker_size(need, p["limit_px"]))
+                cost = place_shares * p["limit_px"]
+                if (cost > book._available_cash_conn(conn) + 1e-9
+                        or book._lock_after_buy(state_now, p["side"], place_shares, cost) <= 1e-9):
+                    continue
         if busy is not None:
             events.append(f"place-wait {p['side']}")
             continue

@@ -425,6 +425,7 @@ function renderFeeds(data) {
     <span class="badge"><span class="dot ${btcTox ? "warn" : "ok"}"></span>BTC импульс: ${btcTox ? `токсик ${btcTox}` : "спокойно"}</span>
     <span class="badge"><span class="dot ok"></span>Модель: ${cfg.useStudentT ? `Student-t(df=${cfg.studentTDf}, T+${cfg.twapPadSec}с)` : "Normal"}</span>
     <span class="badge"><span class="dot ${parts.length ? "ok" : "warn"}"></span>p_fair+: ${parts.length ? parts.join(" · ") : "прогрев IV…"}</span>
+    ${data.entriesFrozen ? `<span class="badge"><span class="dot warn"></span>Входы заморожены · ws_ticks идут</span>` : ""}
   `;
 }
 

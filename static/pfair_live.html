@@ -52,18 +52,15 @@
     <a class="overview-link" href="/copy">копирование</a>
     <a class="overview-link" href="/weather">погода</a>
   </div>
-  <div class="muted small" id="live-note">Реальная торговля p_fair+ на кошельке Счёта 2 (BTC/ETH/SOL/XRP 1h). GTC post_only BUY лимитки, тейкер-хедж FAK, стоп-продажа односторонней ноги (30 с), анти-корреляция ≤ 2 ног. Без on-chain MERGE (замок ждёт резолва в конце часа).</div>
+  <div class="muted small" id="live-note">История p_fair+ на счёте 2. Кошелёк передан копированию. Баланс и заявки показаны на момент последней сверки.</div>
 </header>
 <main>
   <div class="live-banner off" id="live-banner">
     <span class="live-dot"></span>
-    <strong id="live-status-text">Загрузка…</strong>
+    <strong id="live-status-text">Архив · только чтение</strong>
     <span class="badge" id="wallet-badge"></span>
     <span class="badge" id="unhedged-badge"></span>
     <span style="flex:1"></span>
-    <button class="live-btn" id="btn-refresh">Обновить баланс</button>
-    <button class="live-btn danger" id="btn-cancel-all">Снять все ордера</button>
-    <button class="live-btn" id="btn-toggle">…</button>
   </div>
   <div class="err-box" id="err-box"></div>
 
@@ -143,7 +140,6 @@ function table(cols, rows, emptyText = "Пока пусто.") {
 }
 
 let tvChart = null, tvSeries = null, tvRange = "all", tvInited = false, tvPoints = [];
-let currentEnabled = false;
 
 function moscowDate(time) {
   const sec = typeof time === "number" ? time : Math.floor(Date.UTC(time.year, (time.month || 1) - 1, time.day || 1) / 1000);
@@ -235,56 +231,13 @@ document.getElementById("tv-fit").addEventListener("click", () => {
   if (tvChart) tvChart.timeScale().fitContent();
 });
 
-document.getElementById("btn-toggle").addEventListener("click", async () => {
-  const next = !currentEnabled;
-  const label = next
-    ? "Включить реальную торговлю p_fair+ (Счёт 2) на Polymarket?"
-    : "Поставить реальный p_fair+ на паузу и снять все открытые ордера?";
-  if (!confirm(label)) return;
-  await fetch("/api/pfair-live/toggle", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ enabled: next }),
-  });
-  await paint();
-});
-
-document.getElementById("btn-cancel-all").addEventListener("click", async () => {
-  if (!confirm("Снять все открытые лимитные ордера p_fair+ на Polymarket?")) return;
-  await fetch("/api/pfair-live/cancel-all", { method: "POST" });
-  await paint();
-});
-
-document.getElementById("btn-refresh").addEventListener("click", async () => {
-  const btn = document.getElementById("btn-refresh");
-  btn.disabled = true;
-  btn.textContent = "Обновляю…";
-  try {
-    await fetch("/api/pfair-live/refresh", { method: "POST" });
-    await paint();
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Обновить баланс";
-  }
-});
-
 async function paint() {
   const data = await fetch("/api/pfair-live", { cache: "no-store" }).then((r) => r.json());
-  currentEnabled = Boolean(data.enabled);
-
-  const banner = document.getElementById("live-banner");
-  banner.className = `live-banner ${currentEnabled ? "on" : "off"}`;
-  document.getElementById("live-status-text").textContent = currentEnabled
-    ? "РЕАЛЬНЫЙ p_fair+: ВКЛЮЧЁН"
-    : "РЕАЛЬНЫЙ p_fair+: НА ПАУЗЕ";
+  document.getElementById("live-banner").className = "live-banner off";
 
   const wb = data.walletBalance == null ? "не проверен" : money(data.walletBalance);
   document.getElementById("wallet-badge").innerHTML = `Кошелёк Счёта 2: <strong>${wb}</strong>` + (data.walletCheckedAt ? ` <span class="muted small">(${whenIso(data.walletCheckedAt)})</span>` : "");
   document.getElementById("unhedged-badge").textContent = `Нехедж. ног: ${data.unhedgedCount || 0}/${data.maxUnhedged || 2}`;
-
-  const toggleBtn = document.getElementById("btn-toggle");
-  toggleBtn.textContent = currentEnabled ? "Поставить на паузу" : "Включить торговлю";
-  toggleBtn.className = `live-btn ${currentEnabled ? "danger" : "primary"}`;
 
   const errBox = document.getElementById("err-box");
   if (data.lastError) {

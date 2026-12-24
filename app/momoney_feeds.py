@@ -39,6 +39,7 @@ WS_STALE = 3.0
 TICK_KEEP = 48 * 3600
 TICK_KEEP_1H = 14 * 86400  # торгуемые 1h: ≥ 100 окон для проверки 2/3 → 1/3 (rules.md)
 TICK_KEEP_1H_FRAMES = ("1h", "eth-1h", "sol-1h", "xrp-1h")
+RECORD_MAKER_DEPTH = os.environ.get("RECORD_MAKER_DEPTH", "0") == "1"
 
 
 def _num(value) -> float | None:
@@ -200,6 +201,21 @@ def parse_bitstamp_tick(raw: str) -> tuple[str, float] | None:
     return None
 
 
+def _top_size(levels, price):
+    if price is None:
+        return None
+    for level in levels or ():
+        if isinstance(level, dict):
+            px, size = _num(level.get("price")), _num(level.get("size"))
+        elif isinstance(level, (list, tuple)) and len(level) >= 2:
+            px, size = _num(level[0]), _num(level[1])
+        else:
+            continue
+        if px == price and size and size > 0:
+            return size
+    return None
+
+
 def parse_clob(raw: str) -> list[dict]:
     """Снимки книги и price_change в общий вид {asset_id, bid, ask, last}."""
     if not raw or raw[0] not in "{[":
@@ -224,6 +240,9 @@ def parse_clob(raw: str) -> list[dict]:
                 "ask": _top(item.get("asks"), False),
                 "last": _num(item.get("last_trade_price")),
             })
+            if RECORD_MAKER_DEPTH:
+                found[-1].update(snapshot=True, bid_size=_top_size(item.get("bids"), found[-1]["bid"]),
+                                 ask_size=_top_size(item.get("asks"), found[-1]["ask"]))
             continue
         if kind == "price_change":
             changes = item.get("price_changes") or item.get("changes") or []
@@ -239,6 +258,10 @@ def parse_clob(raw: str) -> list[dict]:
                     "ask": _num(change.get("best_ask")),
                     "last": _num(change.get("price")),
                 })
+                if RECORD_MAKER_DEPTH:
+                    side = {"BUY": "bid", "SELL": "ask"}.get(str(change.get("side")).upper())
+                    if side and found[-1][side] == found[-1]["last"]:
+                        found[-1][side + "_size"] = _num(change.get("size"))
             continue
         if kind in ("best_bid_ask", "last_trade_price"):
             asset = str(item.get("asset_id") or "")
@@ -254,13 +277,14 @@ def parse_clob(raw: str) -> list[dict]:
 
 
 class _Book:
-    __slots__ = ("bid", "ask", "last", "at")
+    __slots__ = ("bid", "ask", "last", "at", "bid_size", "ask_size", "quote_at")
 
     def __init__(self, bid, ask, last, at: float) -> None:
         self.bid = bid
         self.ask = ask
         self.last = last
         self.at = at
+        self.bid_size = self.ask_size = self.quote_at = None
 
 
 class PingStats:
@@ -718,7 +742,10 @@ class ClobMarketFeed:
         moment = time.time() if now is None else now
         if moment - book.at > WS_STALE:
             return None
-        return {"bid": book.bid, "ask": book.ask, "last": book.last, "at": book.at}
+        quote = {"bid": book.bid, "ask": book.ask, "last": book.last, "at": book.at}
+        if RECORD_MAKER_DEPTH:
+            quote.update(bid_size=book.bid_size, ask_size=book.ask_size, quote_at=book.quote_at)
+        return quote
 
     def age(self) -> float | None:
         if not self._books:
@@ -742,7 +769,20 @@ class ClobMarketFeed:
                 ask = prev.ask if prev else None
             if prev is None or prev.bid != bid or prev.ask != ask:
                 bbo_changed = True
-            self._books[asset] = _Book(bid, ask, last, now)
+            book = _Book(bid, ask, last, now)
+            if RECORD_MAKER_DEPTH:
+                # Нельзя переносить размер со старого уровня на новую лучшую цену.
+                for side in ("bid", "ask"):
+                    key = side + "_size"
+                    size = item.get(key)
+                    if key not in item and prev and getattr(prev, side) == getattr(book, side):
+                        size = getattr(prev, key)
+                    setattr(book, key, size if size and size > 0 else None)
+                if item["bid"] == bid and item["ask"] == ask:
+                    book.quote_at = now
+                elif prev and prev.bid == bid and prev.ask == ask:
+                    book.quote_at = prev.quote_at
+            self._books[asset] = book
         if bbo_changed:
             self._wake_main()
 
@@ -1094,6 +1134,13 @@ def tick_sql() -> str:
           btc_mid real
         );
         create index if not exists ws_ticks_lookup on ws_ticks(frame, start_ts, ts);
+        create table if not exists ws_maker_depth (
+          frame text not null, start_ts integer not null, ts real not null,
+          up_at real, down_at real, spot real, strike real,
+          up_bid real, up_ask real, down_bid real, down_ask real,
+          up_bid_size real, up_ask_size real, down_bid_size real, down_ask_size real,
+          primary key(frame, start_ts, ts)
+        ) without rowid;
     """
 
 
@@ -1121,9 +1168,24 @@ def insert_tick(conn, start_ts: int, row: dict) -> None:
     note_live_tick(str(row["frame"]), float(row["ts"]))
 
 
+def insert_maker_depth(conn, frame, start_ts, ts, quotes, spot, strike) -> None:
+    """Отдельная лента решений: размер лучшего уровня в долях, неизвестный = NULL."""
+    conn.execute(
+        """insert or ignore into ws_maker_depth
+           (frame,start_ts,ts,up_at,down_at,spot,strike,up_bid,up_ask,down_bid,down_ask,
+            up_bid_size,up_ask_size,down_bid_size,down_ask_size)
+           values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (frame, start_ts, ts, quotes.get("up_at"), quotes.get("down_at"), spot, strike,
+         *(quotes.get(side + suffix) for suffix in ("", "_size")
+           for side in ("up_bid", "up_ask", "down_bid", "down_ask"))),
+    )
+
+
 def prune_ticks(conn, now: float) -> None:
     """Короткие/фоновые фреймы храним TICK_KEEP, торгуемые 1h — TICK_KEEP_1H (набор выборки для 2/3 → 1/3)."""
     placeholders = ",".join("?" for _ in TICK_KEEP_1H_FRAMES)
+    conn.execute(f"delete from ws_maker_depth where frame in ({placeholders}) and start_ts < ?",
+                 (*TICK_KEEP_1H_FRAMES, now - TICK_KEEP_1H))
     conn.execute(
         f"delete from ws_ticks where frame not in ({placeholders}) and ts < ?",
         (*TICK_KEEP_1H_FRAMES, now - TICK_KEEP),

@@ -108,11 +108,11 @@ class MoMoneyLiveBook(PFairLiveBook):
     fair_cancel_pad = base_mm.FAIR_CANCEL_PAD
     fok_edge = base_mm.FOK_SNIPE_EDGE
 
-    def __init__(self, path: Path | None = None, executor: Any | None = None) -> None:
+    def __init__(self, path: Path | None = None, executor: Any | None = None, *, archive: bool = False) -> None:
         self.fair_state = _LIVE_FAIR
         self.live_meta = _LIVE_META
         self.markets = MARKETS
-        super().__init__(path if path is not None else db_path(), executor)
+        super().__init__(path if path is not None else db_path(), executor, archive=archive)
 
     def fallback_executor(self) -> CLOBLiveExecutor:
         return get_executor()

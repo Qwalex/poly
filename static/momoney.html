@@ -567,7 +567,7 @@ function fmtPing(p) {
   return ` ${cur} мс (${mn}–${mx}${p95})`;
 }
 
-function renderFeeds(feeds, wsTicks, wsByFrame, fairMap) {
+function renderFeeds(feeds, wsTicks, wsByFrame, fairMap, entriesFrozen) {
   const f = feeds || {};
   const pings = f.pings || {};
   const dotFor = (alive, key) => {
@@ -623,6 +623,7 @@ function renderFeeds(feeds, wsTicks, wsByFrame, fairMap) {
     <span class="badge"><span class="dot ${clobDot}"></span>CLOB WS (торги)${fmtPing(pings.clob)}</span>
     <span class="badge"><span class="dot ${clobBgDot}"></span>CLOB фон${fmtPing(pings.clob_bg)}</span>
     ${fairBadge}
+    ${entriesFrozen ? `<span class="badge"><span class="dot warn"></span>Входы заморожены · ws_ticks идут</span>` : ""}
     ${pingGuardBadge}
     <span class="badge">BTC ${btcText}${d3Text} · ETH ${ethText}</span>
     ${toxBadge}
@@ -634,7 +635,7 @@ function renderFeeds(feeds, wsTicks, wsByFrame, fairMap) {
 async function paint() {
   const data = await fetch("/api/momoney", { cache: "no-store" }).then((response) => response.json());
   if (data.pending) return;
-  document.getElementById("feeds").innerHTML = renderFeeds(data.feeds, data.wsTicks, data.wsByFrame, data.fair);
+  document.getElementById("feeds").innerHTML = renderFeeds(data.feeds, data.wsTicks, data.wsByFrame, data.fair, data.entriesFrozen);
   const split = data.split || {};
   const stats = [
     ["Свободно", money(data.cash)],

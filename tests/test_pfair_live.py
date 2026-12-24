@@ -25,7 +25,7 @@ class MockExecutor:
         self.fills_to_return: list[dict] = []
         self.fak_buys: list[dict] = []
         self.fak_sells: list[dict] = []
-        self.depth_usd: float | None = None
+        self.depth_usd: float | None = 100.0
         self.keep_open = False
         self.fill_on_cancel: dict | None = None
         self.matched: dict[str, dict] = {}
@@ -129,7 +129,8 @@ class MockExecutor:
             shares = max(shares, float(extra.get("shares") or 0.0))
             price = float(extra.get("price") or price or 0.0)
             token = str(extra.get("token_id") or token)
-        return {"order_id": oid, "shares": shares, "price": price, "token_id": token}
+        return {"order_id": oid, "shares": shares, "price": price, "token_id": token,
+                "status": "LIVE" if oid in self.open_orders else "CANCELED"}
 
 
 class TestPFairLiveBook(unittest.TestCase):
@@ -140,6 +141,7 @@ class TestPFairLiveBook(unittest.TestCase):
         self.sent: list[str] = []
         pl._ping = self.sent.append
         self.book = pl.PFairLiveBook(self.tmp / "pfair_live.sqlite", executor=self.ex)
+        self.book.set_enabled(True)
         self.book.refresh_wallet()
         self.ws = 1_797_516_000
         self.w = {"up_token": "TU1", "down_token": "TD1", "condition_id": "cond1", "slug": "btc-1h"}
@@ -203,15 +205,18 @@ class TestPFairLiveBook(unittest.TestCase):
         self.assertEqual(s3["windowsClosed"], 1)
         self.assertGreater(s3["closedPnl"], 0.10)
 
-    def test_pause_cancels_all_and_blocks_new_orders(self) -> None:
+    def test_pause_cancels_only_owned_and_blocks_new_orders(self) -> None:
         self.book.apply_tick(
             self.ws, self.ws + 3600, "1h", 60.0, self.ws + 10.0,
             self.w, self.q_eq, None, None, None, 0.50, "gamma_ptb", True,
         )
         self.assertEqual(len(self.ex.open_orders), 2)
+        self.ex.open_orders["other-book"] = {}
         self.book.set_enabled(False)
-        self.assertEqual(self.ex.cancel_all_calls, 1)
-        self.assertEqual(len(self.ex.open_orders), 0)
+        self.assertEqual(self.ex.cancel_all_calls, 0)
+        self.assertEqual(list(self.ex.open_orders), ["other-book"])
+        self.assertEqual(self.book.cancel_all_open_orders(), 0)
+        self.assertEqual(len(self.ex.cancelled), 2)
         self.assertFalse(self.book.is_enabled())
 
         # Пока на паузе — новые ордера не выставляются
@@ -219,7 +224,82 @@ class TestPFairLiveBook(unittest.TestCase):
             self.ws, self.ws + 3600, "1h", 60.0, self.ws + 25.0,
             self.w, self.q_eq, None, None, None, 0.50, "gamma_ptb", True,
         )
-        self.assertEqual(len(self.ex.open_orders), 0)
+        self.assertEqual(list(self.ex.open_orders), ["other-book"])
+
+    def test_archive_does_not_create_db_or_touch_executor(self) -> None:
+        path = self.tmp / "empty" / "book.sqlite"
+        archive = pl.PFairLiveBook(path, self.ex, archive=True)
+        self.assertTrue(archive.summary()["archive"])
+        self.assertFalse(path.parent.exists())
+        archive = pl.PFairLiveBook(self.book.path, self.ex, archive=True)
+        self.assertFalse(archive.summary()["enabled"])
+        with self.assertRaises(RuntimeError):
+            archive.set_enabled(False)
+        self.assertTrue(self.book.is_enabled())
+
+    def test_pending_cancel_survives_hard_stop(self) -> None:
+        self.book.apply_tick(self.ws, self.ws+3600, "1h", 60, self.ws+10,
+                             self.w, self.q_eq, None, None, None, .50, "gamma_ptb", True)
+        self.ex.keep_open = True
+        state = self.book.set_enabled(False)
+        self.assertEqual(state["cancelPending"], 2)
+        self.assertEqual(len(state["openOrders"]), 2)
+        self.ex.keep_open = False
+        self.assertEqual(self.book.cancel_all_open_orders(), 2)
+        self.assertEqual(self.book.summary()["cancelPending"], 0)
+
+    def test_partial_trade_and_matched_are_cumulative_even_after_repair(self) -> None:
+        self.book.apply_tick(self.ws, self.ws+3600, "1h", 60, self.ws+10,
+                             self.w, self.q_eq, None, None, None, .50, "gamma_ptb", True)
+        order = next(o for o in self.book.summary()["openOrders"] if o["side"] == "up")
+        oid = order["order_id"]
+        self.ex.matched[oid] = {"shares": 2., "price": .46, "token_id": "TU1"}
+        self.book.sync_orders_and_fills()
+        for key, size, expected in [("t1", 2., 2.), ("t2", 1.5, 3.5), ("t3", 1.5, 5.)]:
+            self.ex.fills_to_return.append(dict(fill_key=key, order_id=oid, shares=size, price=.46))
+            self.book.sync_orders_and_fills()
+            with self.book._connect() as conn:
+                self.assertEqual(self.book._repair_double_booked_conn(conn), 0)
+            self.assertAlmostEqual(self.book.summary()["open"][0]["shares"], expected)
+
+    def test_net_lock_and_late_fill(self) -> None:
+        self._open_main(self.q_eq, .50)
+        with self.book._connect() as conn:
+            def buy(token, side, price, shares):
+                self.book._record_position_fill_conn(
+                    conn, start_ts=self.ws, frame="1h", condition_id="cond1", slug="btc",
+                    token_id=token, side=side, price=price, stake=price*shares, shares=shares,
+                    role="hedge", taker=True, order_id="test")
+                return self.book._check_and_mark_lock_conn(conn, self.ws, "1h")
+            self.assertGreater(buy("TD1","down",.52,5), 0)
+            # Остаток до комиссий 0,005 $, после комиссий он отрицательный.
+            self.assertIsNone(buy("TU1","up",.19,.5))
+            self.assertFalse(self.book._window_state_conn(conn,self.ws,"1h").get("merged"))
+        self.assertEqual(self.book.summary()["unhedgedCount"], 1)
+
+    def test_sync_failure_and_stale_quotes_block_orders(self) -> None:
+        self._open_main(self.q_eq,.50)
+        q = {"up_bid":.56,"up_ask":.57,"down_bid":.40,"down_ask":.42}
+        def tick():
+            self.book.apply_tick(self.ws,self.ws+3600,"1h",60,self.ws+30,
+                                 self.w,q,None,None,None,.55,"gamma_ptb",True)
+        self.ex.fetch_quotes = lambda tokens: {"TD1": {"bid":.49, "ask":.55}}
+        tick()
+        self.assertFalse(self.ex.fak_buys)
+        self.ex.fetch_quotes = lambda tokens: {"TD1": {"bid":.40, "ask":.42}}
+        self.book.sync_orders_and_fills = lambda: (_ for _ in ()).throw(RuntimeError("offline"))
+        tick()
+        self.assertFalse(self.ex.fak_buys)
+        self.assertFalse(self.book.sync_healthy)
+
+    def test_sell_fee_once(self) -> None:
+        from app.live_clob import _stop_proceeds
+        gross = {"proceeds_usd": 1., "fill_price": .20}
+        net = dict(gross, gross_usd=1., proceeds_usd=.992)
+        for item in (gross, net):
+            value, fee = _stop_proceeds(item, 5, "1h")
+            self.assertAlmostEqual(value,.992)
+            self.assertAlmostEqual(fee,.008)
 
     def test_stop_sell_after_30s_confirm(self) -> None:
         self.book.apply_tick(
@@ -628,7 +708,10 @@ class TestPFairLiveBook(unittest.TestCase):
         self.assertTrue(any("adverse selection" in e for e in r_cancel["events"]))
 
         # 3. FOK-снайп не срабатывает при крае 0.04 (< 0.05) и срабатывает при крае 0.05.
+        self.book.set_enabled(False)
         book_snipe = pl.PFairLiveBook(self.tmp / "pfair_live_snipe.sqlite", executor=MockExecutor(balance=37.42))
+        self.assertFalse(book_snipe.is_enabled())
+        book_snipe.set_enabled(True)
         book_snipe.refresh_wallet()
         q_4c = {"up_bid": 0.45, "up_ask": 0.46, "down_bid": 0.53, "down_ask": 0.54}
         book_snipe.apply_tick(

@@ -29,7 +29,7 @@ class MockExecutor:
         self.fills_to_return: list[dict] = []
         self.fak_buys: list[dict] = []
         self.fak_sells: list[dict] = []
-        self.depth_usd: float | None = None
+        self.depth_usd: float | None = 100.0
         self.keep_open = False
         self.fill_on_cancel: dict | None = None
         self.matched: dict[str, dict] = {}
@@ -116,7 +116,7 @@ class MockExecutor:
             "shares": shares,
             "price": price,
             "token_id": token,
-            "status": str(extra.get("status") or ""),
+            "status": str(extra.get("status") or ("LIVE" if oid in self.open_orders else "CANCELED")),
         }
 
 
@@ -158,6 +158,32 @@ class TestMomoneyLive(unittest.TestCase):
             self.w, self.q_eq, None, None, None, 0.50, "gamma_ptb", True,
         )
         self.assertEqual(len(self.ex.open_orders), 2)
+
+    def test_risk_only_persists_and_keeps_hedge(self) -> None:
+        self.book.set_enabled(True)
+        def tick(q, offset):
+            self.book.apply_tick(self.ws, self.ws+3600, "1h", 60, self.ws+offset,
+                                 self.w, q, None, None, None, .5, "gamma_ptb", True)
+        tick(self.q_eq, 10)
+        up = next(o for o in self.book.summary()["openOrders"] if o["side"] == "up")
+        self.ex.open_orders.pop(up["order_id"])
+        self.ex.matched[up["order_id"]] = dict(status="MATCHED", shares=5, price=.47, token_id="TU1")
+        self.book.sync_orders_and_fills()
+        tick(self.q_eq, 20)
+        hedge = next(o for o in self.book.summary()["openOrders"] if o["role"] == "hedge")
+        self.book._pending_fok[("1h", self.ws)] = {"arrive_at": self.ws+25}
+        self.book.set_mode("risk_only")
+        self.assertFalse(self.book._pending_fok)
+        self.assertIn(hedge["order_id"], self.ex.open_orders)
+        self.book = ml.MoMoneyLiveBook(self.book.path, self.ex)
+        self.assertEqual(self.book.summary()["mode"], "risk_only")
+        tick(dict(self.q_eq, down_bid=.41, down_ask=.42), 40)
+        self.assertEqual(len(self.ex.fak_buys), 1)
+        self.assertEqual(self.book.summary()["unhedgedCount"], 0)
+        self.book.apply_tick(self.ws, self.ws+3600, "eth-1h", 60, self.ws+50,
+                             self.w, self.q_eq, None, None, None, .5, "gamma_ptb", True)
+        self.assertFalse(self.ex.open_orders)
+        self.assertFalse(self.ex.cancel_all_calls)
 
     def test_skips_new_entry_at_18_msk(self) -> None:
         from datetime import datetime, timezone, timedelta

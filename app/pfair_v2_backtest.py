@@ -265,6 +265,11 @@ class Params:
     allow_fok: bool = True
     fok_edge: float = base_mm.FOK_SNIPE_EDGE
     fair_margin: float = base_mm.FAIR_MARGIN
+    cancel_pad: float = base_mm.FAIR_CANCEL_PAD
+    maker_sync_sec: float = 0.0
+    strict_depth: bool = False
+    min_stake: float = base_mm.MIN_STAKE
+    slip: float = 0.0
     pair_early: float = base_mm.PAIR_MAX
     pair_late: float = base_mm.PAIR_MAX_LATE
     late_sec: float = 300.0
@@ -272,6 +277,8 @@ class Params:
     stop_confirm_sec: float = base_mm.STOP_CONFIRM_SEC
     entry_lo: float = base_mm.FAIR_ENTRY_LO
     entry_hi: float = base_mm.FAIR_ENTRY_HI
+    entry_hedge_cap: float | None = None
+    hedge_asap: bool = False               # тейкер-хедж сразу после филла, если сумма <= pair_late
     use_poly_fees: bool = True            # официальная формула Polymarket CLOB V2 (0.01 на 1h, 0.05 на BTC 5m/15m)
     taker_fee_bps: float = 0.0            # доп. фиксированная ставка в б.п. (если задана поверх / вместо)
     max_unhedged: int = pv2.MAX_UNHEDGED_WINDOWS
@@ -350,6 +357,10 @@ class WindowSim:
         self.tail_side: str | None = None
         self.tail_shares = 0.0
         self._now = float(st)
+        self.entry_method = None
+        self._react_at = 0.0
+        self.hedge_asap_at: float | None = None
+        self.quote = {}
 
     @property
     def done(self) -> bool:
@@ -373,6 +384,9 @@ class WindowSim:
         return base_mm.own_hedge_need(diff, avg_h)
 
     def _buy(self, side: str, price: float, stake: float, role: str, taker: bool) -> None:
+        if role == "main":
+            self.entry_method = "snipe" if taker else "maker"
+            self._react_at = self._now + (0 if taker else self.p.maker_sync_sec)
         _buy(self.state, side, price, stake, role)
         self.bank.cash -= stake
         if taker:
@@ -383,13 +397,19 @@ class WindowSim:
                 fee += stake * self.p.taker_fee_bps / 1e4
             if fee > 0:
                 self.bank.cash -= fee
-                self.fees += fee
+                if self.p.strict_depth:
+                    self.state["window_stake"] += fee
+                else:
+                    self.fees += fee
         if self.state.get("first_add_ts") is None:
             self.state["first_add_ts"] = self._now
 
     def _entry_ok(self, stake: float, px: float) -> bool:
         """Фильтры первой ноги как вживую: хеджируемость, анти-корреляция, резерв кэша под хедж."""
         shares = stake / px
+        if self.p.strict_depth and (stake < self.p.min_stake or shares < base_mm.MIN_SHARES - 1e-9
+                                    or shares - stake - self.p.min_stake - self.p.merge_gas < .05 - 1e-9):
+            return False
         if self.p.hedgeable_check and not pv2.is_entry_hedgeable(stake, shares, px, pair_max=self.p.pair_early):
             return False
         others = self.bank.others_unhedged(self)
@@ -420,6 +440,7 @@ class WindowSim:
         if self.done:
             return
         p, ctx, st_ = self.p, self.ctx, self.state
+        self.quote = t
         ts = float(t["ts"])
         self._now = ts
         sec_left = (self.st + self.span_sec) - ts
@@ -447,7 +468,7 @@ class WindowSim:
 
         # p_fair доступен только после появления Gamma price_to_beat (вживую ~180 с), как в run_loop
         iv_warm = ctx.iv.is_warm(ctx.coin)
-        have_ptb = (ts - self.st) >= p.ptb_delay_sec
+        have_ptb = (ts - self.st) >= p.ptb_delay_sec and (not p.strict_depth or t.get("strike") == self.strike)
         up_mid = 0.5 * (ub + ua)
         pf = None
         if have_ptb:
@@ -470,14 +491,32 @@ class WindowSim:
                 still_fok.append(req)
                 continue
             _b, a_cur = by_side[req["side"]]
+            a_cur += p.slip
+            if (req["role"] == "entry" and p.entry_hedge_cap is not None
+                    and a_cur + by_side[base_mm._other(req["side"])][1] + p.slip > float(p.entry_hedge_cap) + 1e-9):
+                continue
             if a_cur > req["limit_px"] + 1e-9 or req["stake"] > self.bank.cash + 1e-9:
                 continue
             if req["role"] == "hedge":
                 plan = base_mm.hedge_plan(self.bank.cash, st_, req["side"], a_cur, pair_max=pm)
                 if plan is not None:
-                    self._buy(req["side"], a_cur, plan["stake"], "hedge", taker=True)
+                    stake = max(p.min_stake, plan["stake"])
+                    if p.strict_depth:
+                        size = stake / a_cur
+                        floor = min(base_mm._shares(st_, base_mm._other(req["side"])),
+                                    base_mm._shares(st_, req["side"]) + size)
+                        fee = calc_taker_fee(stake, a_cur, fee_rate_for_frame(self.frame))
+                        if (size > (t.get(req["side"] + "_ask_size") or 0) + 1e-9
+                                or floor <= base_mm._invested(st_) + stake + fee
+                                or stake + fee > self.bank.cash):
+                            continue
+                    self._buy(req["side"], a_cur, stake, "hedge", taker=True)
             elif base_mm._invested(st_) <= 1e-9:
                 st_amt = base_mm.entry_stake(self.bank.equity_cost(), self.bank.cash, a_cur)
+                if st_amt is not None and p.strict_depth:
+                    st_amt = max(p.min_stake, st_amt)
+                    if st_amt / a_cur > (t.get(req["side"] + "_ask_size") or 0) + 1e-9:
+                        continue
                 if st_amt is not None and self._entry_ok(st_amt, a_cur):
                     self._buy(req["side"], a_cur, st_amt, "main", taker=True)
                     for o in self.open_orders:
@@ -497,6 +536,9 @@ class WindowSim:
                 still_orders.append(o)
                 continue
             b_s, a_s = by_side[o["side"]]
+            if p.strict_depth and (t.get(o["side"] + "_ask_size") or 0) + 1e-9 < o["shares"]:
+                still_orders.append(o)
+                continue
             if base_mm.order_filled(o, b_s, a_s, ts):
                 first_entry = o["role"] == "entry" and base_mm._invested(st_) <= 1e-9
                 if o["role"] == "entry" and not first_entry:
@@ -512,6 +554,8 @@ class WindowSim:
                     continue
                 if stake <= self.bank.cash + 1e-9:
                     self._buy(o["side"], o["limit_px"], stake, "main" if first_entry else "hedge", taker=False)
+                    if first_entry and p.hedge_asap:
+                        self.hedge_asap_at = ts
                     continue
             still_orders.append(o)
         self.open_orders = still_orders
@@ -519,7 +563,23 @@ class WindowSim:
             self._do_merge()
             return
 
-        self._decide(ts, mins_left, bq, pf, toxic, tox_src, allow_fok, pm)
+        if self.hedge_asap_at is not None and self.p.hedge_asap:
+            self.hedge_asap_at = None
+            heavy, light, need = base_mm._imbalance(st_)
+            if heavy and light and need > 1e-9 and base_mm._shares(st_, light) <= 1e-9:
+                _b, opp_ask = by_side[light]
+                opp_ask += p.slip
+                pm_asap = self._pair_max(ts)
+                plan = base_mm.hedge_plan(self.bank.cash, st_, light, opp_ask, pair_max=pm_asap)
+                if plan is not None and base_mm.window_lock(st_) + 1e-9 >= 0:
+                    fee = calc_taker_fee(plan["stake"], opp_ask, fee_rate_for_frame(self.frame))
+                    if plan["stake"] + fee <= self.bank.cash + 1e-9:
+                        self._buy(light, opp_ask, plan["stake"], "hedge", taker=True)
+                        if base_mm.window_lock(st_) > 1e-9:
+                            self._do_merge()
+                            return
+        if ts >= self._react_at:
+            self._decide(ts, mins_left, bq, pf, toxic, tox_src, allow_fok, pm)
 
     def _decide(self, ts, mins_left, bq, pf, toxic, tox_src, allow_fok, pm) -> None:
         p, st_ = self.p, self.state
@@ -531,10 +591,10 @@ class WindowSim:
         act = base_mm.next_actions_fair(
             mins_left, bq, cash_dec, equity, st_, visible, pf, toxic,
             self.span_sec / 60.0, self.frame, ts,
-            fair_margin=p.fair_margin, fok_edge=p.fok_edge,
+            fair_margin=p.fair_margin, fair_cancel_pad=p.cancel_pad, fok_edge=p.fok_edge,
             allow_fok=allow_fok, allow_stop=p.stop_px > 0, pair_max_override=pm,
             entry_lo=p.entry_lo, entry_hi=p.entry_hi,
-            start_ts=self.st,
+            start_ts=self.st, entry_hedge_cap=p.entry_hedge_cap,
         )
         if tox_src == "btc_lead" and any("токсич" in r.lower() or "импульс" in r.lower() for _, r in act["cancel"]):
             self.ctx.btc_cancels += 1
@@ -591,11 +651,15 @@ class WindowSim:
         if act["stop_sell"] is not None:
             ss = act["stop_sell"]
             sh = base_mm._shares(st_, ss["side"])
+            if p.strict_depth and (self.quote.get(ss["side"] + "_bid_size") or 0) < sh:
+                self.stop_since = ts - p.stop_confirm_sec
+                return
             if sh > 1e-9:
+                exit_px = max(.01, float(ss["price"]) - p.slip)
                 if p.use_poly_fees:
-                    net_proc, _sf = taker_sell_net_proceeds(sh, float(ss["price"]), fee_rate_for_frame(self.frame))
+                    net_proc, _sf = taker_sell_net_proceeds(sh, exit_px, fee_rate_for_frame(self.frame))
                 else:
-                    net_proc = sh * float(ss["price"])
+                    net_proc = sh * exit_px
                 st_["_stop_proceeds"] = net_proc
                 st_["shares_by_side"][ss["side"]] = 0.0
                 self.bank.cash += net_proc
@@ -786,6 +850,7 @@ def _self_check() -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Read-only 2/3 -> 1/3 backtester for p_fair+ vs base fair_maker")
     parser.add_argument("--data-dir", type=Path, default=None)
+    parser.add_argument("--maker-risk", action="store_true", help="сравнение фильтра одиночной ноги по ws_maker_depth")
     parser.add_argument("--self-check", action="store_true")
     parser.add_argument("--portfolio", action="store_true", help="общий банк 35 $ на 4×1h (резерв хеджа + анти-корреляция)")
     parser.add_argument("--grid", action="store_true", help="сетка гипотез H1–H5 в портфельном режиме")
@@ -800,6 +865,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pair-late", type=float, default=Params.pair_late)
     parser.add_argument("--late-sec", type=float, default=Params.late_sec)
     parser.add_argument("--stop-px", type=float, default=Params.stop_px)
+    parser.add_argument("--entry-lo", type=float, default=Params.entry_lo)
+    parser.add_argument("--entry-hi", type=float, default=Params.entry_hi)
+    parser.add_argument("--entry-hedge-cap", type=float, default=None, help="вход только если entry + встречный ask <= cap")
+    parser.add_argument("--hedge-asap", action="store_true", help="тейкер-хедж сразу после филла первой ноги")
     parser.add_argument("--max-unhedged", type=int, default=Params.max_unhedged)
     parser.add_argument("--sigma-realized-floor", action="store_true")
     parser.add_argument("--instant-merge", action="store_true", help="оптимистичный возврат кэша из MERGE (по умолчанию выкл, как реал)")
@@ -812,6 +881,8 @@ def _params_from_args(args) -> Params:
         use_poly_fees=not args.no_fees, taker_fee_bps=args.taker_fee_bps,
         allow_fok=not args.no_fok, fok_edge=args.fok_edge, fair_margin=args.fair_margin,
         pair_early=args.pair_early, pair_late=args.pair_late, late_sec=args.late_sec, stop_px=args.stop_px,
+        entry_lo=args.entry_lo, entry_hi=args.entry_hi, entry_hedge_cap=args.entry_hedge_cap,
+        hedge_asap=args.hedge_asap,
         max_unhedged=args.max_unhedged, sigma_realized_floor=args.sigma_realized_floor,
         instant_merge=args.instant_merge,
     )
@@ -849,6 +920,10 @@ def main() -> None:
 
     data_dir = args.data_dir or (Path("/app/data") if Path("/app/data").is_dir() else Path(__file__).resolve().parent.parent / "data")
     db_mo = data_dir / "momoney.sqlite"
+    if args.maker_risk:
+        from app.maker_replay import report
+        report(db_mo, "pfair")
+        return
     loaded = {}
     for fr, span_sec, rel in TARGETS:
         loaded[fr] = (span_sec, load_ws_windows_ro(db_mo, data_dir / rel, fr, span_sec))

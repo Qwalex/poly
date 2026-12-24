@@ -65,6 +65,12 @@ MAX_UNHEDGED_WINDOWS = 2  # на 4×1h не больше двух незакры
 MSK = timezone(timedelta(hours=3))
 SKIP_ENTRY_HOURS_MSK = frozenset({18})
 SKIP_ENTRY_REASON = "пропуск часа 18:00 МСК"
+FREEZE_ENTRY_REASON = "входы заморожены"
+
+
+def entries_frozen() -> bool:
+    """Аварийная заморозка новых входов (env MOMONEY_FREEZE_ENTRIES=1): ws_ticks и хедж продолжают работать."""
+    return os.environ.get("MOMONEY_FREEZE_ENTRIES", "0").strip().lower() in ("1", "true", "yes", "on")
 
 # Параметры входа по фреймам: (entry_lo, entry_hi, max_entry_elapsed_sec)
 FRAME_ENTRY = {
@@ -687,6 +693,7 @@ def next_actions_fair(
     entry_lo: float = FAIR_ENTRY_LO,
     entry_hi: float = FAIR_ENTRY_HI,
     start_ts: int | float | None = None,
+    entry_hedge_cap: float | None = None,
 ) -> dict:
     """Решения fair_maker: двусторонний мейкер у min(bid, p_fair − margin) + FOK-снайп + замок MERGE.
 
@@ -736,6 +743,13 @@ def next_actions_fair(
     s_up = _shares(state, "up")
     s_down = _shares(state, "down")
 
+    def hedge_reachable(side: str, entry_px: float) -> bool:
+        """Ограничение входа: entry_px + встречный ask на том же тике <= entry_hedge_cap."""
+        if entry_hedge_cap is None:
+            return True
+        other_ask = by_side[_other(side)]["ask"]
+        return float(entry_px) + float(other_ask) <= float(entry_hedge_cap) + 1e-9
+
     # 1. Плоское окно: котируем обе стороны строго ниже p_fair и ловим устаревшие аски FOK-снайпом.
     if s_up <= 1e-9 and s_down <= 1e-9:
         win_ts = start_ts
@@ -770,6 +784,8 @@ def next_actions_fair(
                 if fair_lim < entry_lo - 1e-9 or fair_lim > entry_hi + 1e-9:
                     continue
                 if a_s < entry_lo - 1e-9 or a_s > entry_hi + 1e-9:
+                    continue
+                if not hedge_reachable(side, a_s):
                     continue
                 if a_s <= fair_lim + 1e-9:
                     edge = p_fair[side] - a_s
@@ -823,6 +839,9 @@ def next_actions_fair(
             if lim_now > by_side[side]["bid"] + 0.01 + 1e-9:
                 result["cancel"].append((oid, "лимитка выше рынка"))
                 continue
+            if not hedge_reachable(side, lim_now):
+                result["cancel"].append((oid, "вход без достижимого хеджа"))
+                continue
             if side in kept_by_side:
                 result["cancel"].append((oid, "дублирующая лимитка"))
                 continue
@@ -836,6 +855,8 @@ def next_actions_fair(
                 fair_lim = _cents(p_fair[side] - fair_margin)
                 lim_px = _cents(min(by_side[side]["bid"], fair_lim))
                 if lim_px < entry_lo - 1e-9 or lim_px > entry_hi + 1e-9:
+                    continue
+                if not hedge_reachable(side, lim_px):
                     continue
                 stake = entry_stake(equity, cash, lim_px)
                 if stake is None or not is_entry_hedgeable(stake, stake / lim_px, lim_px):
@@ -1667,6 +1688,7 @@ class MoMoneyBook:
         p_fair_up: float | None = None,
         strategy: str = "maker_v2",
         allow_fok: bool = True,
+        depth_spot: float | None = None,
     ) -> dict:
         """Один объединённый SQLite-тик: ws_ticks, FOK-подтверждение, исполнение лимиток, решения мейкера."""
         events: list[str] = []
@@ -1697,6 +1719,10 @@ class MoMoneyBook:
 
             if ws_tick_row is not None:
                 feeds.insert_tick(conn, start_ts, ws_tick_row)
+            if (feeds.RECORD_MAKER_DEPTH and frame in TRADE_FRAMES and depth_spot
+                    and book_quotes and book_quotes.get("source") == "ws"):
+                feeds.insert_maker_depth(conn, frame, start_ts, time.time(), book_quotes, depth_spot,
+                                         (window or {}).get("price_to_beat"))
             if prune_ws:
                 feeds.prune_ticks(conn, now)
 
@@ -1715,8 +1741,9 @@ class MoMoneyBook:
                             ((b + a) / 2.0, tokens[side]),
                         )
 
+            frozen = entries_frozen()
             # 0. Честная проверка долетевшего FOK-снайпа (через FOK_CONFIRM_SEC по актуальному ask!).
-            if skip_entry_hour_msk(start_ts) and _invested(state) <= 1e-9:
+            if (skip_entry_hour_msk(start_ts) or frozen) and _invested(state) <= 1e-9:
                 self._pending_fok.pop(win_key, None)
             pending_req = self._pending_fok.get(win_key)
             if pending_req is not None and now >= float(pending_req["arrive_at"]) - 1e-9:
@@ -1724,6 +1751,7 @@ class MoMoneyBook:
                 if (
                     tokens
                     and book_quotes
+                    and not frozen
                     and _invested(state) <= 1e-9
                     and not state.get("skipped")
                     and not state.get("stopped")
@@ -1772,6 +1800,14 @@ class MoMoneyBook:
                     side = order["side"]
                     b = book_quotes.get(f"{side}_bid")
                     a = book_quotes.get(f"{side}_ask")
+                    if frozen and order["role"] == "entry":
+                        conn.execute(
+                            """update paper_orders set status = 'cancelled', cancel_reason = ?
+                               where id = ?""",
+                            (FREEZE_ENTRY_REASON, order["id"]),
+                        )
+                        events.append(f"frozen cancel entry {side}")
+                        continue
                     if not order_filled(order, b, a, now):
                         continue
                     fill_px = float(order["limit_px"])
@@ -1891,6 +1927,13 @@ class MoMoneyBook:
                     actions["snipe"] = None
                     actions["places"] = [p for p in actions["places"] if p.get("role") != "entry"]
                     actions["place"] = actions["places"][0] if actions["places"] else None
+                if frozen and inv_now <= 1e-9:
+                    actions["snipe"] = None
+                    actions["places"] = [p for p in actions["places"] if p.get("role") != "entry"]
+                    actions["place"] = actions["places"][0] if actions["places"] else None
+                    for order in open_orders:
+                        if order.get("role") == "entry" and not any(oid == order["id"] for oid, _ in actions["cancel"]):
+                            actions["cancel"].append((order["id"], FREEZE_ENTRY_REASON))
                 # Резерв на собственный хедж новой первой ноги: не ставим и снимаем входные ордера без кэша на полную пару.
                 if inv_now <= 1e-9:
                     if actions["snipe"] is not None:
@@ -2302,6 +2345,7 @@ class MoMoneyBook:
             "pingAnalysis": self._ping_analysis_conn(conn),
             "wsTicks": ws_ticks_count,
             "wsByFrame": ws_by_frame,
+            "entriesFrozen": entries_frozen(),
         }
 
     def _ping_analysis_conn(self, conn: sqlite3.Connection) -> dict:
@@ -2497,6 +2541,9 @@ async def _quotes_for(client, runtime: _LoopState, frame: str, window: dict | No
             "up_ask": uq["ask"],
             "down_bid": dq["bid"],
             "down_ask": dq["ask"],
+            "up_at": uq.get("quote_at"), "down_at": dq.get("quote_at"),
+            "up_bid_size": uq.get("bid_size"), "up_ask_size": uq.get("ask_size"),
+            "down_bid_size": dq.get("bid_size"), "down_ask_size": dq.get("ask_size"),
             "source": "ws",
         }
     # Fallback на REST только если WS-снимок старше 3 с и не чаще раза в 3 с.
@@ -2733,6 +2780,7 @@ async def run_loop(client) -> None:
                     p_fair_up,
                     "fair",
                     iv_warm,
+                    depth_spot=spot_mid,
                 )
                 prune_ws = False
                 write_equity = False
@@ -3121,6 +3169,37 @@ def _self_check() -> None:
     assert any(e == "skip" for e in r18["events"]) and len(book.open_orders(ts_18, "1h")) == 0
     assert skip_entry_hour_msk(ts_18) is True
     assert skip_entry_hour_msk(ts_18 - 3600) is False
+
+    # 18. Заморозка новых входов (MOMONEY_FREEZE_ENTRIES=1): на плоском окне входов нет, ws_ticks и хедж работают.
+    assert entries_frozen() is False
+    os.environ["MOMONEY_FREEZE_ENTRIES"] = "1"
+    try:
+        assert entries_frozen() is True
+        frz = MoMoneyBook(folder / "mo_frozen.sqlite")
+        w_frz = {"up_token": "UFZ", "down_token": "DFZ", "condition_id": "cfz", "slug": "btc-updown-1h-frz"}
+        t_frz = 1_700_040_000
+        ws_row = {"ts": float(t_frz + 10), "frame": "1h", "up_bid": 0.50, "up_ask": 0.51, "down_bid": 0.49, "down_ask": 0.50, "btc_mid": 50000.0}
+        r_frz = frz.apply_tick(
+            t_frz, t_frz + 3600, "1h", 60.0, t_frz + 10.0, w_frz, bal_q, None,
+            ws_tick_row=ws_row, p_fair_up=0.50, strategy="fair",
+        )
+        assert not any("place entry" in e or "queue fok" in e for e in r_frz["events"])
+        assert len(frz.open_orders(t_frz, "1h")) == 0
+        assert frz.summary()["entriesFrozen"] is True
+        with frz._lock, frz._connect(readonly=True) as conn:
+            assert conn.execute("select count(*) from ws_ticks where frame='1h' and start_ts=?", (t_frz,)).fetchone()[0] == 1
+        # Уже открытая нога дохеджируется и при заморозке (ход в fair_maker, q_done даёт пару 0.52+0.42).
+        frz.add_clip(t_frz + 3600, "cfz2", "btc-updown-1h-frz2", {"up": "UFZ2", "down": "DFZ2"},
+                     [{"side": "down", "price": 0.52, "stake": 2.60, "role": "main"}], "early", "1h")
+        w_frz2 = {"up_token": "UFZ2", "down_token": "DFZ2", "condition_id": "cfz2", "slug": "btc-updown-1h-frz2"}
+        r_h = frz.apply_tick(
+            t_frz + 3600, t_frz + 7200, "1h", 60.0, t_frz + 3612.0, w_frz2, q_done, None,
+            p_fair_up=0.50, strategy="fair",
+        )
+        assert any("merge" in e for e in r_h["events"])
+        assert window_lock(frz.window_state(t_frz + 3600, "1h")) > 0
+    finally:
+        os.environ.pop("MOMONEY_FREEZE_ENTRIES", None)
 
 
 if __name__ == "__main__":

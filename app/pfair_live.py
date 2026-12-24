@@ -32,12 +32,14 @@ from app import momoney_feeds as feeds
 from app import pfair_v2 as pv2
 from app.live_clob import (
     CLOBLiveExecutor,
+    LIVE_ORDER_STATUSES,
     MIN_SHARES,
     MIN_STAKE,
     ORDER_SLIPPAGE,
     _normalize_tick,
     _safe_text,
     keep_open_despite_missing,
+    maker_size,
 )
 from app.perf_metrics import compute_perf
 from app.poly_fees import calc_taker_fee, fee_rate_for_frame
@@ -90,6 +92,7 @@ _URGENT_CANCEL_WORDS = (
 _INIT_LOCK = threading.Lock()
 _INITIALIZED: set[str] = set()
 _PATH_LOCKS: dict[str, threading.Lock] = {}
+_EXECUTION_LOCKS: dict[str, threading.RLock] = {}
 _EXECUTOR_LOCK = threading.Lock()
 _EXECUTOR: "CLOBLiveExecutor | None" = None
 
@@ -174,7 +177,7 @@ def get_executor() -> CLOBLiveExecutor:
 class PFairLiveBook:
     """Книга реальной торговли p_fair+ (отдельная БД data/pfair_live.sqlite)."""
 
-    enabled_default = 1
+    enabled_default = 0
     wallet_suffix = WALLET_SUFFIX
     notice_prefix = "[Реал p_fair+]"
     strategy_key = "pfair_live"
@@ -183,12 +186,12 @@ class PFairLiveBook:
     fair_cancel_pad = LIVE_CANCEL_PAD
     fok_edge = LIVE_FOK_EDGE
 
-    def __init__(self, path: Path | None = None, executor: Any | None = None) -> None:
+    def __init__(self, path: Path | None = None, executor: Any | None = None, *, archive: bool = False) -> None:
         self.path = Path(path) if path is not None else db_path()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.archive = archive
         self._lock = _lock_for(self.path)
         self._executor = executor
-        self.sync_healthy = True
+        self.sync_healthy = executor is not None and not archive
         if not hasattr(self, "fair_state"):
             self.fair_state = _LIVE_FAIR
         if not hasattr(self, "live_meta"):
@@ -200,13 +203,19 @@ class PFairLiveBook:
         self._match_checked: dict[str, float] = {}
         key = str(self.path.resolve())
         with _INIT_LOCK:
+            self._execution_lock = _EXECUTION_LOCKS.setdefault(key, threading.RLock())
             need_init = key not in _INITIALIZED
+        if archive:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         if need_init:
             self._init()
             with _INIT_LOCK:
                 _INITIALIZED.add(key)
 
     def _exec(self):
+        if self.archive:
+            raise RuntimeError("Архив мейкера доступен только для чтения")
         return self._executor if self._executor is not None else self.fallback_executor()
 
     def fallback_executor(self):
@@ -222,8 +231,10 @@ class PFairLiveBook:
         return pv2.is_entry_hedgeable(stake, shares, price)
 
     def _connect(self, readonly: bool = False) -> sqlite3.Connection:
-        if readonly and self.path.exists():
-            conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=15)
+        if self.archive and not readonly:
+            raise RuntimeError("Архив мейкера доступен только для чтения")
+        if readonly:
+            conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)
         else:
             conn = sqlite3.connect(str(self.path), timeout=30)
         conn.row_factory = sqlite3.Row
@@ -239,7 +250,7 @@ class PFairLiveBook:
                 """
                 create table if not exists config (
                   id integer primary key check (id = 1),
-                  enabled integer not null default 1,
+                  enabled integer not null default 0,
                   budget real not null default 35.0,
                   started_at text not null,
                   wallet_balance real,
@@ -325,6 +336,13 @@ class PFairLiveBook:
                 create index if not exists idx_pfl_events on events_log (id desc);
                 """
             )
+            for table, column, spec in (
+                ("config", "risk_only", "integer not null default 0"),
+                ("live_orders", "cancel_pending", "integer not null default 0"),
+                ("clob_fills", "trade_shares", "real"),
+            ):
+                if column not in {r[1] for r in conn.execute(f"pragma table_info({table})")}:
+                    conn.execute(f"alter table {table} add column {column} {spec}")
             now = _now()
             b = self.starting_budget()
             conn.execute(
@@ -340,6 +358,8 @@ class PFairLiveBook:
                     (cfg["started_at"], cb, cb),
                 )
             self._repair_double_booked_conn(conn)
+            for row in conn.execute("select distinct start_ts, frame from positions where status='open'").fetchall():
+                self._check_and_mark_lock_conn(conn, int(row["start_ts"]), row["frame"])
 
     def _cfg(self, conn: sqlite3.Connection) -> dict:
         return dict(conn.execute("select * from config where id = 1").fetchone())
@@ -395,37 +415,17 @@ class PFairLiveBook:
         exclude_frame: str | None = None,
         exclude_start_ts: int | None = None,
     ) -> list[dict]:
-        rows = conn.execute(
-            "select frame, start_ts, side, shares, stake from positions where status = 'open'"
-        ).fetchall()
-        by_win: dict[tuple[str, int], dict[str, dict[str, float]]] = {}
-        for row in rows:
+        out: list[dict] = []
+        for row in conn.execute("select distinct frame, start_ts from positions where status='open'"):
             fr = row["frame"] or "1h"
             st_ts = int(row["start_ts"] or 0)
             if exclude_frame is not None and fr == exclude_frame and st_ts == int(exclude_start_ts or 0):
                 continue
-            b = by_win.setdefault(
-                (fr, st_ts),
-                {"shares": {"up": 0.0, "down": 0.0}, "stake": {"up": 0.0, "down": 0.0}},
-            )
-            sd = row["side"]
-            if sd in ("up", "down"):
-                b["shares"][sd] += float(row["shares"] or 0.0)
-                b["stake"][sd] += float(row["stake"] or 0.0)
-        out: list[dict] = []
-        for (fr, st_ts), b in by_win.items():
-            su, sd = b["shares"]["up"], b["shares"]["down"]
-            inv = b["stake"]["up"] + b["stake"]["down"]
-            if min(su, sd) - inv > 1e-9:
-                continue  # замок собран — слот и резерв свободны
-            diff = abs(su - sd)
-            if diff <= 1e-9:
+            state = self._window_state_conn(conn, st_ts, fr)
+            heavy, _, diff = base_mm._imbalance(state)
+            if not heavy or base_mm.window_lock(state) > 1e-9:
                 continue
-            heavy = "up" if su > sd else "down"
-            sh_h = b["shares"][heavy]
-            if sh_h <= 1e-9:
-                continue
-            avg_h = b["stake"][heavy] / sh_h
+            avg_h = state["stake_by_side"][heavy] / base_mm._shares(state, heavy)
             out.append({
                 "frame": fr,
                 "start_ts": st_ts,
@@ -448,15 +448,22 @@ class PFairLiveBook:
             elif entry["kind"] == "stopped":
                 state["stopped"] = True
         rows = conn.execute(
-            "select side, role, price, shares, stake, opened_at from positions where start_ts = ? and frame = ? and status = 'open'",
+            "select side, role, price, shares, stake, fee, opened_at from positions where start_ts = ? and frame = ? and status = 'open'",
             (int(start_ts), frame),
         ).fetchall()
+        if rows:
+            # При частичном стопе будущая пара должна окупить и уже реализованную потерю.
+            state["window_stake"] -= conn.execute(
+                """select coalesce(sum(pnl),0) from positions where start_ts=? and frame=?
+                   and role='stop' and status='closed'""", (int(start_ts), frame),
+            ).fetchone()[0]
         for row in rows:
             side = row["side"]
             st_val = float(row["stake"] or 0)
             sh_val = float(row["shares"] or 0)
             px_val = float(row["price"] or 0)
-            state["window_stake"] += st_val
+            # Лимит цены задаётся по средней покупке, гарантия — по полной себестоимости.
+            state["window_stake"] += st_val + float(row["fee"] or 0)
             state["stake_by_side"][side] = state["stake_by_side"].get(side, 0.0) + st_val
             state["shares_by_side"][side] = state["shares_by_side"].get(side, 0.0) + sh_val
             state["last_by_side"][side] = px_val
@@ -542,6 +549,13 @@ class PFairLiveBook:
         """Если собран положительный замок Up+Down, фиксирует виртуальный MERGE (ордера снимаются снаружи)."""
         state = self._window_state_conn(conn, start_ts, frame)
         lock = base_mm.window_lock(state)
+        if state.get("merged") and lock <= 1e-9 and base_mm._invested(state) > 0:
+            conn.execute(
+                "update entries set kind='add', reason=? where start_ts=? and frame=?",
+                ("замок потерян после сверки", start_ts, frame),
+            )
+            self._log_event_conn(conn, frame, start_ts, "lock_lost", f"остаток {lock:+.4f} $")
+            return None
         if lock <= 1e-9 or state.get("merged"):
             return None
         conn.execute(
@@ -569,10 +583,26 @@ class PFairLiveBook:
     # ---------- Управление рубильником, балансом и синхронизацией ----------
 
     def is_enabled(self) -> bool:
+        if self.archive:
+            return False
         with self._lock, self._connect(readonly=True) as conn:
             return bool(int(self._cfg(conn)["enabled"]))
 
     def set_enabled(self, enabled: bool) -> dict:
+        """Совместимость: выключение — жёсткая остановка, без продажи позиций."""
+        return self.set_mode("running" if enabled else "stopped")
+
+    def set_mode(self, mode: str) -> dict:
+        with self._execution_lock:
+            return self._set_mode(mode)
+
+    def _set_mode(self, mode: str) -> dict:
+        if mode not in ("running", "risk_only", "stopped"):
+            raise ValueError(mode)
+        enabled = mode != "stopped"
+        risk_only = mode == "risk_only"
+        if risk_only and not self.is_enabled():
+            raise ValueError("Сопровождение доступно только из работающего режима")
         if enabled:
             guard = self._other_book_guard_reason()
             if guard:
@@ -581,14 +611,19 @@ class PFairLiveBook:
                 _ping(f"{self.notice_prefix} не включена: {guard}")
                 return self.summary()
         with self._lock, self._connect() as conn:
-            conn.execute("update config set enabled = ? where id = 1", (1 if enabled else 0,))
+            conn.execute("update config set enabled = ?, risk_only = ? where id = 1", (int(enabled), int(risk_only)))
             if enabled:
                 conn.execute("update config set last_error = '' where id = 1")
-            self._log_event_conn(conn, "sys", 0, "toggle", "включена" if enabled else "поставлена на паузу")
-        if not enabled:
-            self.cancel_all_open_orders("пауза реальной торговли")
-        _ping(f"{self.notice_prefix} {'включена' if enabled else 'на паузе (ордера сняты)'}")
-        return self.summary()
+            self._log_event_conn(conn, "sys", 0, "toggle", mode)
+            self._pending_fok.clear()
+            if not enabled:
+                self._stop_since.clear()
+        if mode != "running":
+            self.cancel_all_open_orders("запрет входов" if risk_only else "остановка", entries_only=risk_only)
+        summary = self.summary()
+        self.notify(f"{self.notice_prefix} {mode}: открытый риск {summary['unhedgedCount']}, "
+                    f"неподтверждённых отмен {summary['cancelPending']}")
+        return summary
 
     def _wallet_env_suffix(self) -> str:
         return str(getattr(self, "wallet_suffix", "") or getattr(self, "env_suffix", "") or "")
@@ -658,22 +693,39 @@ class PFairLiveBook:
                 )
         return info
 
-    def cancel_all_open_orders(self, reason: str = "отмена всех ордеров") -> int:
-        with self._lock, self._connect(readonly=True) as conn:
-            rows = [dict(r) for r in conn.execute("select * from live_orders where status = 'open'").fetchall()]
-        res = self._exec().cancel_all()
-        cancelled = 0
+    def _request_cancels(self, ids: list[int], reason: str) -> set[str]:
+        """Только локальные строки книги. Окончательный статус выставляет синк."""
+        if not ids:
+            return set()
         with self._lock, self._connect() as conn:
-            for r in rows:
-                conn.execute(
-                    "update live_orders set status = 'cancelled', reason = ? where id = ? and status = 'open'",
-                    (reason, r["id"]),
-                )
-                cancelled += 1
-            if not res.get("ok"):
-                conn.execute("update config set last_error = ? where id = 1", (_safe_text(res.get("reason")),))
-            self._log_event_conn(conn, "sys", 0, "cancel_all", f"{reason} (снято {cancelled})")
-        return cancelled
+            selected = set(ids)
+            rows = [r for r in conn.execute("select id, order_id from live_orders where status='open'")
+                    if r["id"] in selected]
+            conn.executemany("update live_orders set cancel_pending=1, reason=? where id=?",
+                             [(reason, r["id"]) for r in rows])
+        oids = [r["order_id"] for r in rows if r["order_id"]]
+        return self._exec().confirm_cancelled(oids) if oids else set()
+
+    def cancel_all_open_orders(self, reason: str = "отмена всех ордеров", *, entries_only: bool = False) -> int:
+        with self._execution_lock:
+            with self._connect(readonly=True) as conn:
+                ids = [r[0] for r in conn.execute(
+                    "select id from live_orders where status='open' and (?=0 or role='entry')",
+                    (int(entries_only),))]
+            if not ids:
+                return 0
+            try:
+                self._request_cancels(ids, reason)
+                self.sync_orders_and_fills()
+            except Exception as exc:
+                self.sync_healthy = False
+                with self._lock, self._connect() as conn:
+                    conn.execute("update config set last_error=? where id=1", (_safe_text(exc),))
+            with self._lock, self._connect() as conn:
+                cancelled = sum(conn.execute("select status from live_orders where id=?", (i,)).fetchone()[0]
+                                == "cancelled" for i in ids)
+                self._log_event_conn(conn, "sys", 0, "cancel_all", f"{reason} (снято {cancelled})")
+            return cancelled
 
     def _repair_double_booked_conn(self, conn: sqlite3.Connection) -> int:
         """Убирает шары, которые один и тот же филл записал и из size_matched, и из ленты трейдов.
@@ -688,10 +740,11 @@ class PFairLiveBook:
             if not oid:
                 continue
             fills = list(conn.execute(
-                "select fill_key, shares, stake from clob_fills where lower(order_id) = ? order by created_at",
+                "select fill_key, shares, stake, trade_shares from clob_fills where lower(order_id) = ? order by created_at",
                 (oid,),
             ))
-            if not fills:
+            # Новые сделки уже записаны дельтами двух накопительных источников.
+            if not fills or any(f["trade_shares"] is not None for f in fills):
                 continue
             synthetic: list[sqlite3.Row] = []
             trades: list[sqlite3.Row] = []
@@ -797,7 +850,7 @@ class PFairLiveBook:
         cap = float(order.get("shares") or 0.0)
         if cap > 0:
             matched = min(matched, cap)
-        if matched <= 0.01:
+        if matched <= 1e-9:
             return False
         known = float(conn.execute(
             "select coalesce(sum(shares), 0) from clob_fills where lower(order_id) = ?",
@@ -808,7 +861,7 @@ class PFairLiveBook:
             "update live_orders set filled_shares = ? where id = ? and filled_shares < ?",
             (matched, order["id"], matched),
         )
-        if delta <= 0.05:
+        if delta <= 1e-9:
             return False
         try:
             px = float(snap.get("price") or 0.0)
@@ -817,7 +870,7 @@ class PFairLiveBook:
         if not (0.0 < px < 1.0):
             px = float(order["limit_px"])
         stake = delta * px
-        fill_key = f"order-matched:{oid}:{matched:.4f}"
+        fill_key = f"order-matched:{oid}:{matched:.8f}"
         if conn.execute("select 1 from clob_fills where fill_key = ?", (fill_key,)).fetchone():
             return False
         token = str(snap.get("token_id") or order.get("token_id") or "")
@@ -898,6 +951,13 @@ class PFairLiveBook:
         return found
 
     def sync_orders_and_fills(self) -> dict:
+        with self._execution_lock:
+            self.sync_healthy = False
+            result = self._sync_orders_and_fills()
+            self.sync_healthy = True
+            return result
+
+    def _sync_orders_and_fills(self) -> dict:
         """Сверяет открытые и недавно снятые лимитки с биржей и фиксирует реальные филлы."""
         now = time.time()
         with self._lock, self._connect(readonly=True) as conn:
@@ -927,7 +987,15 @@ class PFairLiveBook:
 
         order_by_oid = {str(r["order_id"]).strip().lower(): r for r in tracked if r.get("order_id")}
         open_on_exchange = self._exec().fetch_open_order_ids()
-        recent_fills = self._exec().fetch_recent_fills_for_orders(set(order_by_oid.keys()))
+        if open_on_exchange is None:
+            raise RuntimeError("Не удалось сверить открытые ордера")
+        ex = self._exec()
+        if isinstance(ex, CLOBLiveExecutor):
+            recent_fills = ex.fetch_recent_fills_for_orders(set(order_by_oid), strict=True)
+        else:
+            recent_fills = ex.fetch_recent_fills_for_orders(set(order_by_oid))
+        if recent_fills is None:
+            raise RuntimeError("Не удалось сверить ленту сделок")
         matches = self._read_matches(self._match_targets(tracked, now), now)
         if open_on_exchange is not None:
             retry: list[dict] = []
@@ -960,7 +1028,7 @@ class PFairLiveBook:
                 fk = f["fill_key"]
                 if conn.execute("select 1 from clob_fills where fill_key = ?", (fk,)).fetchone():
                     continue
-                oid = f["order_id"]
+                oid = str(f["order_id"]).strip().lower()
                 ord_row = order_by_oid.get(oid)
                 if ord_row is None:
                     continue
@@ -969,24 +1037,26 @@ class PFairLiveBook:
                 if sh <= 0 or not (0.0 < px < 1.0):
                     continue
                 cap = float(ord_row["shares"] or 0.0)
-                known = float(conn.execute(
-                    "select coalesce(sum(shares), 0) from clob_fills where lower(order_id) = ?",
-                    (str(oid).strip().lower(),),
-                ).fetchone()[0] or 0.0)
-                # size_matched и лента трейдов описывают одни и те же шары.
-                # В позицию пишем только то, чего журнал по этой заявке ещё не видел.
-                book_sh = max(0.0, min(sh, cap - known)) if cap > 0 else 0.0
+                known, traded = conn.execute(
+                    """select coalesce(sum(shares),0),
+                              coalesce(sum(case when fill_key not like 'order-matched:%'
+                                           then coalesce(trade_shares, shares) end),0)
+                       from clob_fills where lower(order_id)=?""", (oid,),
+                ).fetchone()
+                # При частичном матче лимит размера НЕ защищает от повторной записи:
+                # 2 из 5 в size_matched и 2 из 5 в ленте означают 2, не 4.
+                book_sh = max(0.0, min(cap, traded + sh) - known)
                 stake = book_sh * px
                 taker = bool(f.get("taker"))
                 fr = ord_row["frame"]
                 st_ts = int(ord_row["start_ts"])
                 fee = calc_taker_fee(stake, px, fee_rate_for_frame(fr)) if taker and book_sh > 0 else 0.0
                 conn.execute(
-                    """insert into clob_fills (fill_key, order_id, token_id, shares, price, stake, fee, created_at)
-                       values (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (fk, oid, ord_row["token_id"], book_sh, px, stake, fee, _now()),
+                    """insert into clob_fills (fill_key, order_id, token_id, shares, price, stake, fee, created_at, trade_shares)
+                       values (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (fk, oid, ord_row["token_id"], book_sh, px, stake, fee, _now(), sh),
                 )
-                if book_sh <= 0.05:
+                if book_sh <= 1e-9:
                     continue
                 state_before = self._window_state_conn(conn, st_ts, fr)
                 is_first = base_mm._invested(state_before) <= 1e-9
@@ -1007,7 +1077,7 @@ class PFairLiveBook:
                     order_id=oid,
                 )
                 new_filled = min(cap, known + book_sh)
-                fully = new_filled >= cap - 0.05
+                fully = new_filled >= cap - 1e-9
                 conn.execute(
                     """update live_orders
                        set filled_shares = ?, fill_px = ?, filled_at = ?,
@@ -1089,7 +1159,7 @@ class PFairLiveBook:
                     oid = str(r["order_id"]).strip().lower()
                     if oid in open_on_exchange:
                         continue
-                    if now - float(r["placed_at"] or 0.0) < 4.0:
+                    if not r["cancel_pending"] and now - float(r["placed_at"] or 0.0) < 4.0:
                         continue
                     if oid in matches and matches[oid] is None:
                         continue
@@ -1098,12 +1168,15 @@ class PFairLiveBook:
                         fs = float(cur["filled_shares"] or 0.0)
                         # Пустой стакан после рестарта часто временный. LIVE и молчание биржи
                         # оставляют заявку открытой, иначе следом ставится вторая лимитка.
-                        if keep_open_despite_missing(matches.get(oid), fs, float(cur["shares"] or 0.0)):
+                        snap = matches.get(oid)
+                        if (not snap or not snap.get("status")
+                                or str(snap["status"]).upper() in LIVE_ORDER_STATUSES
+                                or keep_open_despite_missing(snap, fs, float(cur["shares"] or 0.0))):
                             continue
-                        new_st = "filled" if fs > 0.01 else "cancelled"
-                        why = f"исполнено ({fs:.2f} шар.)" if fs > 0.01 else "снят биржей / истёк"
+                        new_st = "filled" if fs >= float(cur["shares"]) - 1e-9 else "cancelled"
+                        why = f"исполнено ({fs:.2f} шар.)" if new_st == "filled" else (r["reason"] or "снят биржей / истёк")
                         conn.execute(
-                            "update live_orders set status = ?, reason = ? where id = ?",
+                            "update live_orders set status = ?, reason = ?, cancel_pending=0 where id = ?",
                             (new_st, why, r["id"]),
                         )
                         closed_missing += 1
@@ -1112,20 +1185,10 @@ class PFairLiveBook:
                 self._snapshot_equity_conn(conn)
 
         # Снимаем лишние ордера на бирже (вне SQLite lock)
-        seen_c: set[int] = set()
-        for db_id, oid in orders_to_cancel_after_fill:
-            if db_id in seen_c:
-                continue
-            seen_c.add(db_id)
-            self._exec().cancel_order(oid)
-            with self._lock, self._connect() as conn:
-                conn.execute(
-                    "update live_orders set status = 'cancelled', reason = 'снят после филла / замка' where id = ? and status = 'open'",
-                    (db_id,),
-                )
+        self._request_cancels([i for i, _ in orders_to_cancel_after_fill], "снятие после филла / замка")
 
         for msg in notices:
-            _ping(msg)
+            self.notify(msg)
 
         return {"fills": new_fills, "closed_missing": closed_missing}
 
@@ -1149,6 +1212,7 @@ class PFairLiveBook:
         need_shares: float,
         cap_px: float,
         ask: float | None,
+        frame: str = "1h",
     ) -> tuple[float, float] | None:
         """Ставка тейкер-хеджа: не дороже потолка замка и не больше доступного ask.
 
@@ -1163,15 +1227,15 @@ class PFairLiveBook:
         full = max(MIN_STAKE, round(need_shares * unit + 1e-9, 2))
         if full / unit + 1e-9 < need_shares:
             full = round(full + 0.01, 2)
-        depth = ex.ask_depth_usd(token_id, cap) if hasattr(ex, "ask_depth_usd") else None
-        if depth is None:
-            stake = full
-        else:
-            stake = min(full, math.floor(float(depth) * 100.0) / 100.0)
+        depth = ex.ask_depth_usd(token_id, unit)
+        if depth is None or not math.isfinite(depth):
+            return None
+        stake = min(full, math.floor(float(depth) * 100.0) / 100.0)
         if stake + 1e-9 < MIN_STAKE:
             return None
         shares = stake / unit
-        if self._lock_after_buy(state, side, shares, stake) <= 1e-9:
+        fee = calc_taker_fee(stake, unit, fee_rate_for_frame(frame))
+        if self._lock_after_buy(state, side, shares, stake + fee) <= 1e-9:
             return None
         # Лимит равен текущему ask, не потолку. Если книга уйдёт выше, этот тик
         # пропускается и следующий повторит попытку, пока ask ещё внутри замка.
@@ -1245,7 +1309,10 @@ class PFairLiveBook:
                             ((b + a) / 2.0, tokens[side]),
                         )
 
-            if not enabled:
+            risk_only = bool(cfg["risk_only"])
+            if risk_only or not enabled:
+                self._pending_fok.pop(win_key, None)
+            if not enabled or (risk_only and base_mm._invested(state) <= 1e-9):
                 for o in open_orders:
                     plan_cancels.append((o, "пауза реальной торговли"))
             elif state.get("merged"):
@@ -1354,7 +1421,7 @@ class PFairLiveBook:
                         rem_cash = avail_decision
                         for p in actions.get("places") or []:
                             if p.get("role") == "entry":
-                                p_sh = max(MIN_SHARES, float(p["shares"]))
+                                p_sh = maker_size(float(p["shares"]), float(p["limit_px"]))
                                 p_st = max(MIN_STAKE, round(p_sh * float(p["limit_px"]), 2))
                                 p_need = p_st + base_mm.own_hedge_need(p_sh, float(p["limit_px"]))
                                 if (
@@ -1468,8 +1535,8 @@ class PFairLiveBook:
                         for p in actions.get("places") or []:
                             if p["side"] in active_sides:
                                 continue
-                            p_sh = max(MIN_SHARES, round(float(p["shares"]), 2))
                             p_px = round(float(p["limit_px"]), 2)
+                            p_sh = maker_size(float(p["shares"]), p_px)
                             plan_places.append({
                                 "side": p["side"],
                                 "token_id": tokens[p["side"]],
@@ -1483,22 +1550,23 @@ class PFairLiveBook:
             self.live_meta["unhedgedCount"] = len(self._unhedged_windows_conn(conn))
 
         from app.live_clob import execute_phase2
-        return execute_phase2(
-            self,
-            events=events,
-            start_ts=int(start_ts),
-            frame=frame,
-            now=now,
-            cond=cond,
-            slug=slug,
-            book_quotes=book_quotes,
-            stale_orders_to_cancel=stale_orders_to_cancel,
-            plan_cancels=plan_cancels,
-            plan_places=plan_places,
-            plan_take=plan_take,
-            plan_snipe=plan_snipe,
-            plan_stop_sell=plan_stop_sell,
-        )
+        with self._execution_lock:
+            return execute_phase2(
+                self,
+                events=events,
+                start_ts=int(start_ts),
+                frame=frame,
+                now=now,
+                cond=cond,
+                slug=slug,
+                book_quotes=book_quotes,
+                stale_orders_to_cancel=stale_orders_to_cancel,
+                plan_cancels=plan_cancels,
+                plan_places=plan_places,
+                plan_take=plan_take,
+                plan_snipe=plan_snipe,
+                plan_stop_sell=plan_stop_sell,
+            )
 
     # ---------- Резолв и переоценка ----------
 
@@ -1556,6 +1624,9 @@ class PFairLiveBook:
     # ---------- Сводка для API и дашборда /pfair-live ----------
 
     def summary(self) -> dict:
+        if self.archive and not self.path.is_file():
+            return {"strategy": self.strategy_key, "archive": True, "enabled": False,
+                    "mode": "archive", "lastError": "Архив ещё не создан"}
         with self._connect(readonly=True) as conn:
             cfg = self._cfg(conn)
             budget = float(cfg["budget"])
@@ -1632,7 +1703,11 @@ class PFairLiveBook:
         return {
             "strategy": self.strategy_key,
             "label": self.strategy_label,
-            "enabled": enabled,
+            "archive": self.archive,
+            "enabled": enabled and not self.archive,
+            "mode": "archive" if self.archive else (
+                "stopped" if not enabled else "risk_only" if cfg.get("risk_only") else "running"),
+            "cancelPending": sum(bool(o.get("cancel_pending")) for o in open_orders),
             "budget": round(budget, 2),
             "start": round(budget, 2),
             "cash": round(cash, 2),

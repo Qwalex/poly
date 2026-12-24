@@ -192,6 +192,35 @@ class TestPFairV2BookIntegration(unittest.TestCase):
         self.assertFalse(any("down @0.8" in e for e in r["events"]))
         self.assertTrue(all(o["limit_px"] <= 0.78 for o in self.book.open_orders(self.ws, "1h")))
 
+    def test_parity_freeze_entries_blocks_new_but_keeps_hedge(self) -> None:
+        import os
+        self.assertFalse(pv2.entries_frozen())
+        w = {"up_token": "UFR", "down_token": "DFR", "condition_id": "cfr", "slug": "btc-1h-fr"}
+        os.environ["PFAIR_FREEZE_ENTRIES"] = "1"
+        try:
+            self.assertTrue(pv2.entries_frozen())
+            r = self.book.apply_tick(
+                self.ws, self.ws + 3600, "1h", 60.0, self.ws + 5.0, w, self.q_eq, None, None, None, 0.50, "gamma_ptb", True,
+            )
+            self.assertFalse(any("place entry" in e or "queue fok" in e for e in r["events"]))
+            self.assertEqual(len(self.book.open_orders(self.ws, "1h")), 0)
+            self.assertTrue(self.book.summary()["entriesFrozen"])
+            # Хедж уже открытой ноги работает и при заморозке.
+            with self.book._lock, self.book._connect() as conn:
+                self.book._buy_conn(
+                    conn, self.ws + 3600, "1h", "cfr2", "s2", {"up": "UFR2", "down": "DFR2"},
+                    "down", 0.52, 2.60, "main", taker=False,
+                )
+            w2 = {"up_token": "UFR2", "down_token": "DFR2", "condition_id": "cfr2", "slug": "btc-1h-fr2"}
+            rh = self.book.apply_tick(
+                self.ws + 3600, self.ws + 7200, "1h", 60.0, self.ws + 3612.0, w2,
+                {"up_bid": 0.41, "up_ask": 0.42, "down_bid": 0.57, "down_ask": 0.58},
+                None, None, None, 0.50, "gamma_ptb", True,
+            )
+            self.assertTrue(any("taker hedge" in e or "merge" in e for e in rh["events"]))
+        finally:
+            os.environ.pop("PFAIR_FREEZE_ENTRIES", None)
+
     def test_skips_new_entry_at_18_msk(self) -> None:
         ts = int(datetime(2026, 12, 17, 18, 0, tzinfo=base_mm.MSK).timestamp())
         w = {"up_token": "U18", "down_token": "D18", "condition_id": "c18", "slug": "btc-1h-18"}

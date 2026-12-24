@@ -68,6 +68,12 @@ ONCHAIN_MERGE_GAS_USD = 0.002      # Идея 1.4: консервативный 
 USE_STUDENT_T = True               # Идея 2.1: толстые хвосты Student-t (df=5) + T_eff = T + 30 с
 STUDENT_T_DF = 5.0
 TWAP_PAD_SEC = 30.0
+FREEZE_ENTRY_REASON = base_mm.FREEZE_ENTRY_REASON
+
+
+def entries_frozen() -> bool:
+    """Аварийная заморозка новых входов (env PFAIR_FREEZE_ENTRIES=1): ws_ticks и хедж продолжают работать."""
+    return os.environ.get("PFAIR_FREEZE_ENTRIES", "0").strip().lower() in ("1", "true", "yes", "on")
 
 PFAIR_PING_GUARD_ENABLED = os.environ.get("PFAIR_PING_GUARD", "1").strip() == "1"  # порог: MOMONEY_MAX_CLOB_PING_MS (250)
 
@@ -844,8 +850,9 @@ class PFairV2Book:
                             ((b + a) / 2.0, tokens[side]),
                         )
 
+            frozen = entries_frozen()
             # 0. Честная проверка долетевшего FOK-снайпа (через 60 мс по актуальному ask).
-            if base_mm.skip_entry_hour_msk(start_ts) and base_mm._invested(state) <= 1e-9:
+            if (base_mm.skip_entry_hour_msk(start_ts) or frozen) and base_mm._invested(state) <= 1e-9:
                 self._pending_fok.pop(win_key, None)
             pending_req = self._pending_fok.get(win_key)
             if pending_req is not None and now >= float(pending_req["arrive_at"]) - 1e-9:
@@ -855,6 +862,7 @@ class PFairV2Book:
                     fok_src_ok
                     and tokens
                     and book_quotes
+                    and not frozen
                     and base_mm._invested(state) <= 1e-9
                     and not state.get("skipped")
                     and not state.get("stopped")
@@ -894,6 +902,13 @@ class PFairV2Book:
                     side = order["side"]
                     b = book_quotes.get(f"{side}_bid")
                     a = book_quotes.get(f"{side}_ask")
+                    if frozen and order["role"] == "entry":
+                        conn.execute(
+                            "update paper_orders set status = 'cancelled', cancel_reason = ? where id = ?",
+                            (FREEZE_ENTRY_REASON, order["id"]),
+                        )
+                        events.append(f"frozen cancel entry {side}")
+                        continue
                     if not base_mm.order_filled(order, b, a, now):
                         continue
                     fill_px = float(order["limit_px"])
@@ -1006,6 +1021,14 @@ class PFairV2Book:
                     for order in open_orders:
                         if order.get("role") == "entry" and not any(oid == order["id"] for oid, _ in actions["cancel"]):
                             actions["cancel"].append((order["id"], "ждём официальный Gamma price_to_beat"))
+
+                if inv_now <= 1e-9 and frozen:
+                    actions["snipe"] = None
+                    actions["places"] = [p for p in (actions.get("places") or []) if p.get("role") != "entry"]
+                    actions["place"] = actions["places"][0] if actions["places"] else None
+                    for order in open_orders:
+                        if order.get("role") == "entry" and not any(oid == order["id"] for oid, _ in actions["cancel"]):
+                            actions["cancel"].append((order["id"], FREEZE_ENTRY_REASON))
 
                 if frame not in TRADE_FRAMES or anti_corr_full:
                     had_entry_intent = (actions["snipe"] is not None) or any(
@@ -1419,6 +1442,7 @@ class PFairV2Book:
             },
             "baseline": self._read_baseline_momoney(),
             "feeds": feeds.hub.status(),
+            "entriesFrozen": entries_frozen(),
         }
 
 

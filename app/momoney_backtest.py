@@ -823,6 +823,7 @@ def sim_fair_live(
     entry_hi: float = momoney.FAIR_ENTRY_HI,
     max_vol_ratio: float | None = None,
     no_entry: bool = False,
+    entry_hedge_cap: float | None = None,
 ) -> dict | None:
     """Точный симулятор боевой next_actions_fair с честной задержкой latency_ms, IV-калибровкой и стопом 30 с.
 
@@ -866,6 +867,9 @@ def sim_fair_live(
                 still_fok.append(req)
                 continue
             _, a_cur = by_side[req["side"]]
+            if (req["role"] == "entry" and entry_hedge_cap is not None
+                    and a_cur + by_side[momoney._other(req["side"])][1] > float(entry_hedge_cap) + 1e-9):
+                continue
             if a_cur <= req["limit_px"] + 1e-9 and req["stake"] <= cash + 1e-9:
                 fr_rate = fee_rate_for_frame(frame)
                 if req["role"] == "hedge":
@@ -949,6 +953,7 @@ def sim_fair_live(
             entry_lo=entry_lo,
             entry_hi=entry_hi,
             start_ts=start_ts,
+            entry_hedge_cap=entry_hedge_cap,
         )
 
         # Фильтр режима: на плоском окне не открываем новую первую ногу.
@@ -1049,6 +1054,7 @@ def evaluate_ws_fair_live(
     fok_edge: float = momoney.FOK_SNIPE_EDGE,
     max_vol_ratio: float | None = None,
     cooldown_windows: int = 0,
+    entry_hedge_cap: float | None = None,
 ) -> dict:
     """Хронологическая оценка боевой fair_maker (2/3 подбор / 1/3 проверка, каузальные σ и IV)."""
     coin = frame.split("-", 1)[0] if "-" in frame else "btc"
@@ -1092,6 +1098,7 @@ def evaluate_ws_fair_live(
             fok_edge=fok_edge,
             max_vol_ratio=max_vol_ratio,
             no_entry=cooldown_left > 0,
+            entry_hedge_cap=entry_hedge_cap,
         )
         if cooldown_left > 0:
             cooldown_left -= 1
@@ -1344,10 +1351,13 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, default=None, help="Папка с polyhistory.sqlite, polyhistory-15m.sqlite, momoney.sqlite")
     parser.add_argument("--max-windows", type=int, default=1500, help="Сколько последних закрытых окон читать (по умолчанию 1500)")
     parser.add_argument("--ws-only", action="store_true", help="Прогонять только субсекундные ws_ticks (быстро по всем 17 рынкам)")
+    parser.add_argument("--maker-risk", action="store_true", help="сравнение фильтра одиночной ноги по ws_maker_depth")
     parser.add_argument("--frames", type=str, default="", help="Фильтр фреймов через запятую (например: 15m,1h,eth-15m,sol-15m,xrp-15m)")
     parser.add_argument("--self-check", action="store_true", help="Прогнать внутреннюю самопроверку и выйти")
     parser.add_argument("--hypo", action="store_true", help="Сетка гипотез fair_live (коридор входа, FOK) только по торгуемым 1h-рынкам")
     parser.add_argument("--regime", action="store_true", help="Сетка фильтров режима fair_live (σ_real/IV, пауза после стопа) по торгуемым 1h-рынкам")
+    parser.add_argument("--experiments", action="store_true", help="Проверка H1a/H1b/H2 (достижимый хедж, тейкер-хедж сразу, отсечение дешёвых входов) 2/3 → 1/3")
+    parser.add_argument("--entry-hedge-cap", type=float, default=None, help="единичный прогон: вход только если entry + встречный ask <= cap")
     args = parser.parse_args()
 
     _self_check()
@@ -1363,6 +1373,10 @@ def main() -> None:
         data_dir = Path(__file__).resolve().parent.parent / "data"
 
     db_mo = data_dir / "momoney.sqlite"
+    if args.maker_risk:
+        from app.maker_replay import report
+        report(db_mo, "momoney")
+        return
     targets: list[tuple[str, int, Path]] = [
         ("5m", 300, data_dir / "polyhistory.sqlite"),
         ("15m", 900, data_dir / "polyhistory-15m.sqlite"),
@@ -1386,6 +1400,44 @@ def main() -> None:
             for tag, kw in REGIME_GRID:
                 ev = evaluate_ws_fair_live(ws_windows, span_sec, latency_ms=60, frame=frame, use_iv=True, allow_stop=True, **kw)
                 _print_row(tag, ev, is_ws=True)
+        return
+
+    if args.experiments or args.entry_hedge_cap is not None:
+        targets = [t for t in targets if t[0] in momoney.TRADE_FRAMES]
+        experiments = args.experiments
+        print(f"=== Проверка гипотез 2/3 → 1/3 (каталог: {data_dir}) ===")
+        for frame, span_sec, poly_db in targets:
+            ws_windows = load_ws_windows(db_mo, poly_db, frame, span_sec)
+            print(f"\n--- {frame}: окон ws_ticks {len(ws_windows)} ---")
+            if experiments:
+                grid = (
+                    ("база: 0.15-0.85, стоп 0.12", dict(latency_ms=60, use_iv=True, allow_stop=True)),
+                    ("H1a: вход+opp_ask <= 0.99 (достижимый хедж)", dict(latency_ms=60, use_iv=True, allow_stop=True, entry_hedge_cap=0.99)),
+                    ("H1b: пара <= 1.00 (pair_max_override 1.00)", dict(latency_ms=60, use_iv=True, allow_stop=True, pair_max_override=1.00)),
+                    ("H2a: отсечь входы < 0.35", dict(latency_ms=60, use_iv=True, allow_stop=True, entry_lo=0.35, entry_hi=0.85)),
+                    ("H2b: отсечь входы < 0.40", dict(latency_ms=60, use_iv=True, allow_stop=True, entry_lo=0.40, entry_hi=0.85)),
+                    ("H2c: только 0.45-0.55", dict(latency_ms=60, use_iv=True, allow_stop=True, entry_lo=0.45, entry_hi=0.55)),
+                    ("H2d: без дешёвых < 0.35 и без FOK", dict(latency_ms=60, use_iv=True, allow_stop=True, entry_lo=0.35, entry_hi=0.85, allow_fok=False)),
+                    ("H3: стоп 0.20", dict(latency_ms=60, use_iv=True, allow_stop=True)),
+                )
+            else:
+                grid = (("single: entry_hedge_cap", dict(latency_ms=60, use_iv=True, allow_stop=True, entry_hedge_cap=args.entry_hedge_cap)),)
+            saved_risk = dict(momoney.FRAME_RISK)
+            try:
+                for tag, kw in grid:
+                    saved = dict(momoney.FRAME_RISK)
+                    try:
+                        if tag == "H3: стоп 0.20":
+                            t1, t2, _ = saved[frame]
+                            momoney.FRAME_RISK[frame] = (t1, t2, 0.20)
+                        ev = evaluate_ws_fair_live(ws_windows, span_sec, frame=frame, **kw)
+                    finally:
+                        momoney.FRAME_RISK.clear()
+                        momoney.FRAME_RISK.update(saved)
+                    _print_row(tag, ev, is_ws=True)
+            finally:
+                momoney.FRAME_RISK.clear()
+                momoney.FRAME_RISK.update(saved_risk)
         return
 
     if args.hypo:
