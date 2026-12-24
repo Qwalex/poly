@@ -2165,6 +2165,10 @@ def run_once(
                     state = {}
             due_ens = {}
             for k in near_keys:
+                if k in fetched_ens:
+                    # Свежий ансамбль уже получил best_match-коррекцию 0.25 внутри fetch_ensembles.
+                    state[f"{k[0]}|{k[1]}"] = now
+                    continue
                 last = float(state.get(f"{k[0]}|{k[1]}") or 0.0)
                 if now - last >= ENSEMBLE_CACHE_TTL_NEAR:
                     due_ens[k] = ensembles[k]
