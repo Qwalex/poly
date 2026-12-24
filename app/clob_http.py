@@ -66,26 +66,43 @@ def reset_client() -> httpx.Client:
 
 def install() -> httpx.Client:
     """Идемпотентно: подменяет общий httpx.Client библиотеки на HTTP/1.1 и оборачивает request()."""
-    global _INSTALLED, _ORIGINAL_REQUEST
+    global _INSTALLED, _ORIGINAL_REQUEST, _CURRENT
     helpers = _helpers()
     with _LOCK:
         client = getattr(helpers, "_http_client", None)
-        if not _INSTALLED:
+        if not _INSTALLED or helpers.request is not _wrapped_request:
             _ORIGINAL_REQUEST = helpers.request
             helpers.request = _wrapped_request
             _INSTALLED = True
-        current = getattr(helpers, "_http_client", None)
-        if current is None or getattr(current, "is_closed", False) or getattr(current, "_transport", None) is None:
-            client = _new_client()
-            helpers._http_client = client
-        else:
-            client = current
-        _CURRENT = client
-        return client
+        # Чужой клиент (httpx.Client(http2=True) из библиотеки) нужно заменить: один и тот же
+        # объект h2-client ломается на потоке и потом отвечает Cloudflare 400. Свой узнаём по _CURRENT.
+        if current_is_ours(client):
+            _CURRENT = client
+            return client
+        fresh = _new_client()
+        helpers._http_client = fresh
+        _CURRENT = fresh
+        if client is not None and client is not fresh:
+            try:
+                client.close()
+            except Exception:
+                pass
+        return fresh
+
+
+def current_is_ours(client: Any) -> bool:
+    return client is not None and client is _CURRENT and not getattr(client, "is_closed", False)
+
+
+def _is_broken_connection(exc: BaseException) -> bool:
+    """Cloudflare-HTML 400 или оборванное соединение без HTTP-статуса — лечится сбросом клиента."""
+    if is_cloudflare_400(exc):
+        return True
+    return getattr(exc, "status_code", "missing") is None and "PolyApiException" in type(exc).__name__
 
 
 def _wrapped_request(endpoint: str, method: str, headers=None, data=None, params=None):
-    """Повторяет запрос один раз после сброса соединения при Cloudflare-HTML 400."""
+    """Повторяет запрос один раз после сброса соединения (Cloudflare HTML 400 или обрыв)."""
     assert _ORIGINAL_REQUEST is not None
     last_exc: BaseException | None = None
     for attempt in range(_MAX_ATTEMPTS):
@@ -93,8 +110,8 @@ def _wrapped_request(endpoint: str, method: str, headers=None, data=None, params
             return _ORIGINAL_REQUEST(endpoint, method, headers=headers, data=data, params=params)
         except BaseException as exc:  # PolyApiException приходит из библиотеки
             last_exc = exc
-            if attempt + 1 < _MAX_ATTEMPTS and is_cloudflare_400(exc):
-                log.warning("clob_http: сброс соединения после Cloudflare 400 (%s)", endpoint)
+            if attempt + 1 < _MAX_ATTEMPTS and _is_broken_connection(exc):
+                log.warning("clob_http: сброс соединения после обрыва (%s)", endpoint)
                 reset_client()
                 continue
             raise

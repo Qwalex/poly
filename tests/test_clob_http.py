@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import clob_http
@@ -13,6 +14,10 @@ class _FakeExc(Exception):
         self.status_code = status
 
 
+class PolyApiException(_FakeExc):
+    pass
+
+
 def test_cloudflare_400_detection() -> None:
     html = "<html><head><title>400 Bad Request</title></head><body><hr><center>cloudflare</center></body></html>"
     assert clob_http.is_cloudflare_400(_FakeExc(400, html))
@@ -20,23 +25,33 @@ def test_cloudflare_400_detection() -> None:
     assert not clob_http.is_cloudflare_400(_FakeExc(500, html))
     assert not clob_http.is_cloudflare_400(_FakeExc(400, "plain"))
     assert not clob_http.is_cloudflare_400(RuntimeError("x"))
+    assert clob_http._is_broken_connection(PolyApiException(None, "Request exception!"))
+    assert clob_http._is_broken_connection(_FakeExc(400, html))
+    assert not clob_http._is_broken_connection(_FakeExc(500, "Internal server error"))
+    assert not clob_http._is_broken_connection(_FakeExc(400, '{"error":"Could not create api key"}'))
 
 
-def test_install_uses_http1_and_retries_once_after_cloudflare_400() -> None:
+def test_install_replaces_foreign_h2_client_and_retries_once() -> None:
     class _Helpers:
-        _http_client = None
+        _http_client = SimpleNamespace(is_closed=False, close=lambda: None)  # чужой (библиотечный) клиент
         request = staticmethod(lambda *a, **k: "raw")
 
     fake_helpers = _Helpers()
+    created = []
 
     def _new_client():
-        return object()
+        c = SimpleNamespace(is_closed=False, close=lambda: None)
+        created.append(c)
+        return c
 
     with patch.object(clob_http, "_helpers", lambda: fake_helpers), \
             patch.object(clob_http, "_new_client", _new_client):
         client = clob_http.install()
-        assert fake_helpers._http_client is client
-        assert fake_helpers.request is not clob_http._ORIGINAL_REQUEST
+        assert fake_helpers._http_client is client and client is created[0]
+        assert fake_helpers.request is clob_http._wrapped_request
+        # Повторный install не пересоздаёт свой клиент.
+        assert clob_http.install() is client
+        assert len(created) == 1
 
         calls = []
 
@@ -50,7 +65,8 @@ def test_install_uses_http1_and_retries_once_after_cloudflare_400() -> None:
         try:
             assert fake_helpers.request("https://clob.polymarket.com/time", "GET") == "ok"
             assert len(calls) == 2
-            assert fake_helpers._http_client is not client  # сброшен на свежий
+            assert fake_helpers._http_client is not client  # сброшен на свежий HTTP/1.1
+            assert len(created) == 2
         finally:
             clob_http._INSTALLED = False
             clob_http._ORIGINAL_REQUEST = None
