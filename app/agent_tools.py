@@ -182,6 +182,12 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "dims": ["sport", "market_type", "close_reason"],
         "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)", "start": 40.0,
     },
+    "weather-min30": {
+        "title": "Weather (мин. вход 0.30, контроль)", "db": "weather_min30.sqlite", "table": "paper_bets", "unit": "row",
+        "opened": "opened_at", "closed": "closed_at",
+        "dims": ["city", "trigger", "close_reason", "side"],
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+    },
     "weather": {
         "title": "Weather", "db": "weather.sqlite", "table": "paper_bets", "unit": "row",
         "opened": "opened_at", "closed": "closed_at", "dims": ["city", "trigger", "close_reason", "side"],

@@ -1764,6 +1764,40 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertGreater(p_hit, 0.99)
         self.assertLess(p_above, 0.01)
 
+    def test_min30_paper_control_skips_cheap_entries_but_main_keeps(self) -> None:
+        # Контрольная книга /weather-min30: те же строки, но вход только >= 0.30 (MIN30_PX_MIN).
+        folder = Path(tempfile.mkdtemp())
+        main_store = we.WeatherStore(folder / "weather.sqlite")
+        ctrl_store = we.WeatherStore(folder / "weather_min30.sqlite")
+        t0 = time.time()
+        cheap = {
+            "condition_id": "wc-cheap", "event_key": "london:2026-12-24", "city": "London", "city_key": "london",
+            "target_date": "2026-12-24", "unit": "C", "bucket_label": "12°C", "title": "London 12°C?",
+            "yes_token": "ty1", "no_token": "tn1", "liq": 3000.0, "hours_left": 24.0,
+            "p_ens_yes": 0.35, "ens_mean": 12.0, "ens_std": 0.8, "ens_n": 120, "metar_max": None,
+            "yes_bid": 0.20, "yes_ask": 0.22, "no_bid": 0.78, "no_ask": 0.80,
+            "edge_yes": 0.13, "edge_no": -0.15,
+        }
+        ok = {
+            **cheap, "condition_id": "wc-ok", "event_key": "paris:2026-12-24", "city": "Paris",
+            "city_key": "paris", "yes_token": "ty2", "no_token": "tn2",
+            "p_ens_yes": 0.55, "yes_bid": 0.42, "yes_ask": 0.44, "no_bid": 0.56, "no_ask": 0.58,
+            "edge_yes": 0.11, "edge_no": -0.10,
+        }
+        # Основная книга берёт дешёвую (0.20), контрольная её пропускает, но берёт 0.42.
+        r_main = main_store.process_cycle([cheap], t0)
+        r_ctrl_cheap = ctrl_store.process_cycle([cheap], t0, px_min=we.MIN30_PX_MIN)
+        self.assertEqual(r_main["placed"], 1)
+        self.assertEqual(r_ctrl_cheap["placed"], 0)
+        r_ctrl_ok = ctrl_store.process_cycle([ok], t0 + 1, px_min=we.MIN30_PX_MIN)
+        self.assertEqual(r_ctrl_ok["placed"], 1)
+        s_ctrl = we.dashboard_summary(ctrl_store.path, control=True)
+        self.assertTrue(s_ctrl["control"])
+        self.assertEqual(s_ctrl["pxMin"], we.MIN30_PX_MIN)
+        self.assertEqual(len(s_ctrl["orders"]), 1)
+        self.assertEqual(s_ctrl["orders"][0]["limit_px"], 0.42)
+        self.assertEqual(we.db_path_min30().name, "weather_min30.sqlite")
+
 
 if __name__ == "__main__":
     unittest.main()

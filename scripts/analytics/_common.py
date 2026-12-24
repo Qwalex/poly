@@ -86,6 +86,12 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "start": 100.0,
         "dims": ["city", "trigger", "close_reason", "side"],
     },
+    "weather-min30": {
+        "title": "Weather (мин. вход 0.30, контроль)", "db": "weather_min30.sqlite", "table": "paper_bets", "unit": "row",
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+        "opened": "opened_at", "closed": "closed_at", "start": 75.0,
+        "dims": ["city", "trigger", "close_reason", "side"],
+    },
     "barrier": {
         "title": "Barrier", "db": "barrier.sqlite", "table": "paper_bets", "unit": "row",
         "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",

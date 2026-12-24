@@ -1294,6 +1294,18 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
             ),
         ),
         (
+            "weather-min30",
+            lambda: _read_paper_engine(
+                "weather-min30",
+                "Погодный ансамбль — вход ≥ 0,30 (контроль)",
+                "/weather-min30",
+                "Те же сигналы, что у /weather · вход только от 0,30",
+                "Контроль недельного фильтра реала",
+                weather_engine.db_path_min30(),
+                weather_engine.START_CASH,
+            ),
+        ),
+        (
             "barrier",
             lambda: _read_paper_engine(
                 "barrier",
