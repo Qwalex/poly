@@ -743,6 +743,11 @@ async def lifespan(app: FastAPI):
     # разом, Gamma и CLOB отвечали ConnectTimeout, и тик занимал минуту.
     # Клиент цен не ходит в Gamma. Пакет цен — одна попытка.
     # Срок 3 с: ответ CLOB с этой машины приходит примерно за 2,5 с, при 2 с цена не успевала ни разу.
+    try:
+        from app import clob_http
+        clob_http.install()
+    except Exception:
+        pass
     live = PolymarketClient(concurrency=8, timeout=3, attempts=1)
     resolve = PolymarketClient(concurrency=2, timeout=6, attempts=2)
     bg = PolymarketClient(concurrency=2)

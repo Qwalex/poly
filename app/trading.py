@@ -313,6 +313,11 @@ class Exchange:
         if self.client is not None:
             return self.client
         try:
+            from app import clob_http
+            clob_http.install()
+        except Exception:
+            pass
+        try:
             from py_clob_client_v2 import ApiCreds, ClobClient
         except ImportError:
             self.installed = False
@@ -374,7 +379,7 @@ class Exchange:
                 client = self._ensure()
                 balance, allowance = self._balance(client)
             except Exception as exc:
-                self.error = _safe(str(exc))[:300]
+                self.error = self._retry_after_loss(exc)
                 log.info("проверка ключей не прошла: %s", self.error)
                 return {"ok": False, "balance": None, "allowance": None,
                         "message": tr("Keys were rejected ({kind}{wallet}): {error}. No bet was sent.",
@@ -390,6 +395,17 @@ class Exchange:
                     allowance=_allowance_note(allowance),
                 )}
 
+    def _retry_after_loss(self, exc: Exception) -> str:
+        """Сбрасывает общий HTTP-клиент после HTML-400 Cloudflare, чтобы следующий запрос пошёл по новому соединению."""
+        text = _safe(str(exc))[:300]
+        try:
+            from app import clob_http
+            if clob_http.is_cloudflare_400(exc):
+                clob_http.reset_client()
+        except Exception:
+            pass
+        return text
+
     def balance_now(self) -> dict:
         """Читает коллатерал pUSD. Ордер не отправляет и клиент не сбрасывает."""
         info = self.keys()
@@ -403,7 +419,7 @@ class Exchange:
             try:
                 balance, allowance = self._balance(self._ensure())
             except Exception as exc:
-                self.error = _safe(str(exc))[:300]
+                self.error = self._retry_after_loss(exc)
                 log.info("баланс автоставок не прочитан: %s", self.error)
                 return {"ok": False, "balance": None, "allowance": None,
                         "message": tr("Balance was not read: {error}. No order was placed.", error=self.error)}
@@ -423,7 +439,7 @@ class Exchange:
             try:
                 balance, _allow = self._balance(self._ensure())
             except Exception as exc:
-                self.error = _safe(str(exc))[:300]
+                self.error = self._retry_after_loss(exc)
                 log.info("баланс автоставок не прочитан: %s", self.error)
                 return None
             self.balance = balance
