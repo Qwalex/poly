@@ -53,6 +53,7 @@ PROVIDER_META = [
     ("met_no", "MET Norway (ECMWF/MEPS)"),
     ("noaa", "NOAA / NWS (США)"),
     ("yandex", "Яндекс Погода"),
+    ("best_match", "Open-Meteo best_match (AROME/HRRR/ICON-D2)"),
 ]
 
 START_CASH = 75.0
@@ -65,7 +66,10 @@ PX_MAX = 0.80
 MAKER_MARGIN = 0.08
 MAKER_MAX_GAP = 0.24       # p − лимитка шире 24¢ на проверке 1/3 убыточно (подбор по нижней границе ROI)
 MAKER_CANCEL_MARGIN = 0.04
-BACKTEST_REV = 5           # смена правила бэктеста: добавлено реальное правило (потолок 24¢ + стоп модели)
+CANCEL_HOURS_LEFT = 3.0   # не держать входную лимитку ближе этого числа часов до конца локального дня
+FAR_ABOVE_CANCEL_MARGIN = 0.15  # bid ушёл на +15¢ выше лимитки — заявка уже «мёртвая», снимаем
+FAR_ABOVE_CANCEL_BID = 0.92     # или bid стороны >= 0.92
+BACKTEST_REV = 6           # rev 6: реалистичные фильтры (liq, 8..54ч, отмена <3ч) + гипотезы входа/отмены
 ALLOW_TAKER = False      # тейкер отключён по бэктесту 2/3 -> 1/3 (-40.6% train / -22.7% test)
 TAKER_EDGE = 0.14
 MAX_EDGE_SANITY = 0.32   # >32¢ расхождение с ликвидным рынком — почти всегда смещение станции, пропускаем
@@ -194,6 +198,20 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def maker_order_far_above(bid: float | None, limit_px: float) -> bool:
+    """Лимитка BUY стала «мёртвой»: встречный bid ушёл далеко вверх выше нашей цены."""
+    if bid is None:
+        return False
+    try:
+        b = float(bid)
+        lim = float(limit_px)
+    except (TypeError, ValueError):
+        return False
+    if not (0.0 < b < 1.0) or not (0.0 < lim < 1.0):
+        return False
+    return b >= lim + FAR_ABOVE_CANCEL_MARGIN - 1e-9 or b >= FAR_ABOVE_CANCEL_BID - 1e-9
+
+
 def _cents(v: float) -> float:
     return int(float(v) * 100 + 1e-6) / 100.0
 
@@ -312,18 +330,37 @@ def ensemble_bucket_prob(
     bias_shift: float = 0.0,
     sigma_mult: float = SIGMA_CALIB_MULT,
     kernel_sigma: float | None = None,
+    rem_max: float | None = None,
 ) -> float:
     """Вероятность ведра по ансамблю (чистый разброс членов) + поправка смещения + METAR пол.
 
     Разброс ансамбля (ens_std самих членов) почти совпадает с фактической остаточной RMSE
     (0.95°C / 1.58°F), поэтому к нему добавляется только минимальное сглаживание сетки
     (KERNEL_SIGMA_C/F или явный kernel_sigma), без широкого ядра base_sigma * 1.3.
+
+    `rem_max` — ожидаемый максимум температуры за оставшиеся часы локального дня (в тех же
+    единицах, что `members`). Если он ниже уже зафиксированного `metar_max`, суточный максимум
+    считается определённым (точечная масса в ведро с metar_max): после дневного пика
+    вероятности более высоких вёдер схлопываются к 0.001 и срабатывает штатный model_stop.
     """
     if not members:
         return 0.0
-    shifted = [v + bias_shift for v in members] if bias_shift else members
-    # Для сегодняшнего дня фактический максимум не может быть ниже уже зафиксированного METAR/HKO
-    eff = [max(v, metar_max) for v in shifted] if metar_max is not None else shifted
+    shifted = [v + bias_shift for v in members] if bias_shift else list(members)
+    rem_eff = (float(rem_max) + bias_shift) if rem_max is not None else None
+    if rem_eff is not None:
+        # Оставшаяся часть дня не может поднять суточный максимум выше rem_max.
+        shifted = [min(v, rem_eff) for v in shifted]
+    if metar_max is not None:
+        if rem_eff is not None and float(metar_max) >= rem_eff - 1e-9:
+            val = float(metar_max)
+            in_bucket = (low is None or val >= float(low) - 1e-9) and (
+                high is None or val < float(high) - 1e-9
+            )
+            return 0.999 if in_bucket else 0.001
+        # Для сегодняшнего дня фактический максимум не может быть ниже уже зафиксированного METAR/HKO
+        eff = [max(v, metar_max) for v in shifted]
+    else:
+        eff = shifted
     if kernel_sigma is None:
         kernel_sigma = KERNEL_SIGMA_F if unit == "F" else KERNEL_SIGMA_C
     sigma = max(0.05, float(kernel_sigma)) * max(0.5, float(sigma_mult))
@@ -451,8 +488,138 @@ def fetch_clob_quotes(http: httpx.Client, tokens: list[str]) -> dict[str, dict]:
 
 
 ENSEMBLE_CACHE_TTL = 6 * 3600.0
+ENSEMBLE_CACHE_TTL_NEAR = 2 * 3600.0   # ближние рынки (<=30ч): лёгкий best_match/5m обновляем чаще
+NEAR_HORIZON_CHECKS = 30.0
 ENSEMBLE_429_BACKOFF = 3600.0
 _OPEN_METEO_BACKOFF_UNTIL = 0.0
+
+
+def _is_near_horizon(target_date: str, now: float) -> bool:
+    """Целевой локальный день наступает/идёт в пределах ~30ч от now (UTC-дата)."""
+    try:
+        td = datetime.strptime(str(target_date), "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    now_utc = datetime.fromtimestamp(float(now), tz=timezone.utc)
+    horizon = (now_utc + timedelta(hours=NEAR_HORIZON_CHECKS)).date()
+    return (now_utc.date() - timedelta(days=1)) <= td <= horizon
+
+
+def _local_day_start_ts(city_key: str, target_date: str) -> float:
+    """Полночь локального дня события (начало дня) в unix-времени."""
+    tz = _city_tz(str(city_key))
+    dt = datetime.strptime(str(target_date), "%Y-%m-%d").replace(hour=0, minute=0, second=0, tzinfo=tz)
+    return dt.timestamp()
+
+
+def fetch_best_match_daily(
+    http: httpx.Client,
+    city_units: list[tuple[str, str]],
+    store: "WeatherStore | None" = None,
+) -> dict[tuple[str, str], float]:
+    """Лёгкий запрос daily temperature_2m_max по best_match (AROME/HRRR/ICON-D2 1-3 км) с кэшем 2ч."""
+    global _FORECAST_BACKOFF_UNTIL
+    now = time.time()
+    cached: dict[tuple[str, str], float] = {}
+    cached_at = 0.0
+    if store is not None:
+        try:
+            raw = store.get_kv("best_match_daily_cache")
+            if raw:
+                obj = json.loads(raw)
+                cached_at = float(obj.get("fetched_at") or 0.0)
+                for k, v in (obj.get("vals") or {}).items():
+                    ck, _sep, td = str(k).partition("|")
+                    if ck and td and v is not None:
+                        cached[(ck, td)] = float(v)
+        except Exception:
+            cached = {}
+            cached_at = 0.0
+    if cached and (now - cached_at) <= ENSEMBLE_CACHE_TTL_NEAR:
+        return dict(cached)
+    if now < _FORECAST_BACKOFF_UNTIL:
+        return dict(cached)
+
+    by_unit: dict[str, list[str]] = {"C": [], "F": []}
+    seen: set[tuple[str, str]] = set()
+    for ck, unit in city_units:
+        if ck not in CITIES or (ck, unit) in seen:
+            continue
+        seen.add((ck, unit))
+        by_unit[unit].append(ck)
+    out: dict[tuple[str, str], float] = dict(cached)
+    for unit, cities in by_unit.items():
+        temp_unit = "fahrenheit" if unit == "F" else "celsius"
+        for i in range(0, len(cities), 12):
+            batch = cities[i : i + 12]
+            try:
+                r = http.get(
+                    FORECAST_URL,
+                    params={
+                        "latitude": ",".join(str(CITIES[k][0]) for k in batch),
+                        "longitude": ",".join(str(CITIES[k][1]) for k in batch),
+                        "daily": "temperature_2m_max",
+                        "models": "best_match",
+                        "forecast_days": 3,
+                        "temperature_unit": temp_unit,
+                        "timezone": "auto",
+                    },
+                    timeout=15.0,
+                )
+                if r.status_code == 429:
+                    _FORECAST_BACKOFF_UNTIL = time.time() + _FORECAST_429_BACKOFF
+                    log.warning("open-meteo best_match 429 — пауза %d мин", int(_FORECAST_429_BACKOFF // 60))
+                    break
+                if r.status_code != 200:
+                    continue
+                payload = r.json()
+                items = payload if isinstance(payload, list) else [payload]
+                for ck, item in zip(batch, items):
+                    daily = item.get("daily") or {}
+                    dates = daily.get("time") or []
+                    highs = daily.get("temperature_2m_max") or []
+                    for idx, dt_str in enumerate(dates):
+                        if idx < len(highs) and highs[idx] is not None:
+                            out[(ck, str(dt_str))] = float(highs[idx])
+            except Exception as exc:
+                log.debug("open-meteo best_match error: %s", exc)
+    if store is not None and out:
+        try:
+            store.set_kv(
+                "best_match_daily_cache",
+                json.dumps({
+                    "fetched_at": time.time(),
+                    "vals": {f"{ck}|{td}": v for (ck, td), v in out.items()},
+                }),
+                time.time(),
+            )
+        except Exception:
+            pass
+    return out
+
+
+def _apply_near_best_match_shift(
+    ensembles: dict[tuple[str, str], list[float]],
+    best_match: dict[tuple[str, str], float],
+    now: float,
+) -> dict[tuple[str, str], float]:
+    """Лёгкий сдвиг ансамбля ближних рынков к свежему best_match (вес 0.25 на обновление).
+
+    Возвращает множитель применения: сдвигаем ансамбль на `(bm - ens_mean) * 0.25`
+    и запоминаем время последнего сдвига в kv_cache, чтобы не накапливать его на каждом цикле.
+    """
+    applied: dict[tuple[str, str], float] = {}
+    for (ck, td), members in ensembles.items():
+        if not members or (ck, td) not in best_match or not _is_near_horizon(td, now):
+            continue
+        bm = float(best_match[(ck, td)])
+        ens_m = sum(members) / len(members)
+        delta = (bm - ens_m) * 0.25
+        if abs(delta) < 0.05:
+            continue
+        ensembles[(ck, td)] = [v + delta for v in members]
+        applied[(ck, td)] = round(delta, 3)
+    return applied
 
 
 def fetch_ensembles(http: httpx.Client, city_units: list[tuple[str, str]]) -> dict[tuple[str, str], list[float]]:
@@ -852,12 +1019,44 @@ def fetch_hko_current_temp(http: httpx.Client) -> float | None:
     return None
 
 
-def fetch_metar_today_max(
+_METAR_T_RE = re.compile(r"(?:^|\s)T([01])(\d{3})(\d{4})(?=\s|$)")
+
+
+def _metar_half_up(value: float) -> float:
+    """Округление к ближайшему целому, half-up (как в правилах резолва Polymarket)."""
+    return float(math.floor(float(value) + 0.5))
+
+
+def parse_metar_temp_c(row: dict) -> float | None:
+    """Температура наблюдения METAR в °C.
+
+    Правила резолва Polymarket: SPECI не считается; приоритет у часовой T-группы
+    (десятые доли °C), иначе используется целая `temp` из ответа AWC.
+    """
+    if not isinstance(row, dict):
+        return None
+    raw = str(row.get("rawOb") or "").strip()
+    mtype = str(row.get("metarType") or "").upper()
+    if mtype == "SPECI" or raw.upper().startswith("SPECI"):
+        return None
+    m = _METAR_T_RE.search(raw)
+    if m:
+        sign = -1.0 if m.group(1) == "1" else 1.0
+        return sign * float(m.group(2)) / 10.0
+    return _finite(row.get("temp"))
+
+
+def fetch_metar_today_stats(
     http: httpx.Client,
     city_keys: list[str],
     station_overrides: dict[str, str] | None = None,
-) -> dict[str, float]:
-    """Читает фактические METAR-наблюдения за последние 24ч (+ HKO для Гонконга) и отдаёт max °C по городу."""
+    store: "WeatherStore | None" = None,
+) -> dict[str, dict]:
+    """Фактические METAR за сегодня по локальной дате станции (+ HKO для Гонконга).
+
+    Возвращает по городу: max_raw (°C, половина десятых), max_rounded (half-up °C),
+    last (последняя температура °C), last_ts (время последнего наблюдения).
+    """
     overrides = station_overrides or {}
     city_station: dict[str, str] = {}
     for k in set(city_keys):
@@ -874,7 +1073,7 @@ def fetch_metar_today_max(
                 continue
             for row in r.json():
                 code = str(row.get("icaoId") or "").upper()
-                temp = _finite(row.get("temp"))
+                temp = parse_metar_temp_c(row)
                 obs = row.get("obsTime")
                 if code and temp is not None and obs is not None:
                     by_icao.setdefault(code, []).append((int(obs), float(temp)))
@@ -882,26 +1081,220 @@ def fetch_metar_today_max(
             continue
 
     now_utc = datetime.now(timezone.utc)
-    max_c_by_city: dict[str, float] = {}
+    out: dict[str, dict] = {}
     hko_temp: float | None = None
     if "HKO" in city_station.values():
         hko_temp = fetch_hko_current_temp(http)
 
     for ck, code in city_station.items():
-        if code == "HKO":
-            if hko_temp is not None:
-                max_c_by_city[ck] = hko_temp
-            continue
         tz = _city_tz(ck)
-        obs_list = by_icao.get(code) or []
         local_today = now_utc.astimezone(tz).strftime("%Y-%m-%d")
-        today_temps = [
-            t for ts, t in obs_list
+        if code == "HKO":
+            if hko_temp is None:
+                continue
+            today_max = float(hko_temp)
+            if store is not None:
+                try:
+                    prev = store.get_kv(f"hko_daily_max:{local_today}")
+                    if prev:
+                        today_max = max(today_max, float(prev))
+                except Exception:
+                    pass
+                try:
+                    store.set_kv(f"hko_daily_max:{local_today}", str(today_max), time.time())
+                except Exception:
+                    pass
+            out[ck] = {
+                "max_raw": today_max,
+                "max_rounded": _metar_half_up(today_max),
+                "last": float(hko_temp),
+                "last_ts": int(now_utc.timestamp()),
+            }
+            continue
+        obs_list = by_icao.get(code) or []
+        today = [
+            (ts, t)
+            for ts, t in obs_list
             if datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d") == local_today
         ]
-        if today_temps:
-            max_c_by_city[ck] = max(today_temps)
-    return max_c_by_city
+        if not today:
+            continue
+        today.sort(key=lambda x: x[0])
+        mx = max(t for _ts, t in today)
+        last_ts, last_t = today[-1]
+        out[ck] = {
+            "max_raw": mx,
+            "max_rounded": _metar_half_up(mx),
+            "last": last_t,
+            "last_ts": int(last_ts),
+        }
+    return out
+
+
+def fetch_metar_today_max(
+    http: httpx.Client,
+    city_keys: list[str],
+    station_overrides: dict[str, str] | None = None,
+    store: "WeatherStore | None" = None,
+) -> dict[str, float]:
+    """Совместимая обёртка: max °C по городу (сырое значение до округления half-up)."""
+    stats = fetch_metar_today_stats(http, city_keys, station_overrides=station_overrides, store=store)
+    return {ck: float(info["max_raw"]) for ck, info in stats.items()}
+
+
+def _metar_value_for_unit(info: dict | None, unit: str) -> float | None:
+    """Максимум METAR в единицах рынка, округлённый half-up к целому градусу."""
+    if not info:
+        return None
+    raw = info.get("max_raw")
+    if raw is None:
+        return None
+    temp_c = float(raw)
+    if unit == "F":
+        return _metar_half_up(temp_c * 9.0 / 5.0 + 32.0)
+    return _metar_half_up(temp_c)
+
+
+HOURLY_TTL_SEC = 1800.0
+_HOURLY_CACHE_KEY = "hourly_profile_cache"
+_FORECAST_BACKOFF_UNTIL = 0.0
+_FORECAST_429_BACKOFF = 3600.0
+
+
+def _parse_hourly_profile(payload: dict, target_date: str, tz, now_utc: datetime) -> dict | None:
+    hourly = payload.get("hourly") or {}
+    times = hourly.get("time") or []
+    temps = hourly.get("temperature_2m") or []
+    if not times or not temps:
+        return None
+    local_now = now_utc.astimezone(tz)
+    current_hour = local_now.replace(minute=0, second=0, microsecond=0)
+    all_vals: list[float] = []
+    rem_vals: list[float] = []
+    for ts_str, val in zip(times, temps):
+        if val is None or not str(ts_str).startswith(target_date):
+            continue
+        try:
+            hour_dt = datetime.strptime(str(ts_str), "%Y-%m-%dT%H:%M").replace(tzinfo=tz)
+        except ValueError:
+            continue
+        all_vals.append(float(val))
+        if hour_dt >= current_hour:
+            rem_vals.append(float(val))
+    if not all_vals or not rem_vals:
+        return None
+    return {"full_max": max(all_vals), "rem_max": max(rem_vals)}
+
+
+def fetch_remaining_day_profiles(
+    http: httpx.Client,
+    city_units: list[tuple[str, str]],
+    target_dates: dict[str, str],
+    now_utc: datetime,
+    store: "WeatherStore | None" = None,
+) -> dict[tuple[str, str], dict]:
+    """Ожидаемый максимум оставшихся часов локального дня по hourly best_match.
+
+    Запрашивается только для городов с торгуемым сегодняшним рынком; кэш в kv_cache
+    `HOURLY_TTL_SEC` (защита от лишних запросов, при 429 — часовой backoff).
+    """
+    global _FORECAST_BACKOFF_UNTIL
+    keys: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for ck, _unit in city_units:
+        td = target_dates.get(ck)
+        if not td or ck not in CITIES or (ck, td) in seen:
+            continue
+        seen.add((ck, td))
+        keys.append((ck, td))
+    if not keys:
+        return {}
+    now_ts = time.time()
+    cached_profiles: dict[tuple[str, str], dict] = {}
+    fetched_at = 0.0
+    if store is not None:
+        try:
+            raw = store.get_kv(_HOURLY_CACHE_KEY)
+            if raw:
+                cache = json.loads(raw)
+                fetched_at = float(cache.get("fetched_at") or 0.0)
+                for k, v in (cache.get("profiles") or {}).items():
+                    ck, _sep, td = str(k).partition("|")
+                    if ck and td and isinstance(v, dict):
+                        cached_profiles[(ck, td)] = v
+        except Exception:
+            cached_profiles = {}
+            fetched_at = 0.0
+    if cached_profiles and (now_ts - fetched_at) <= HOURLY_TTL_SEC:
+        return {k: cached_profiles[k] for k in keys if k in cached_profiles}
+    if now_ts < _FORECAST_BACKOFF_UNTIL:
+        return {k: cached_profiles[k] for k in keys if k in cached_profiles}
+
+    unit_by_city = {ck: unit for ck, unit in city_units}
+    by_unit: dict[str, list[str]] = {"C": [], "F": []}
+    for ck, _td in keys:
+        u = unit_by_city.get(ck, "C")
+        if ck not in by_unit[u]:
+            by_unit[u].append(ck)
+
+    profiles: dict[tuple[str, str], dict] = dict(cached_profiles)
+    for unit, cities in by_unit.items():
+        if not cities:
+            continue
+        temp_unit = "fahrenheit" if unit == "F" else "celsius"
+        for i in range(0, len(cities), 12):
+            batch = cities[i : i + 12]
+            try:
+                r = http.get(
+                    FORECAST_URL,
+                    params={
+                        "latitude": ",".join(str(CITIES[k][0]) for k in batch),
+                        "longitude": ",".join(str(CITIES[k][1]) for k in batch),
+                        "hourly": "temperature_2m",
+                        "forecast_days": 2,
+                        "temperature_unit": temp_unit,
+                        "timezone": "auto",
+                    },
+                    timeout=20.0,
+                )
+                if r.status_code == 429:
+                    _FORECAST_BACKOFF_UNTIL = time.time() + _FORECAST_429_BACKOFF
+                    log.warning(
+                        "open-meteo forecast 429 — hourly-профиль на паузе %d мин",
+                        int(_FORECAST_429_BACKOFF // 60),
+                    )
+                    break
+                if r.status_code != 200:
+                    continue
+                payload = r.json()
+                items = payload if isinstance(payload, list) else [payload]
+                for ck, item in zip(batch, items):
+                    td = target_dates.get(ck)
+                    if not td or not isinstance(item, dict):
+                        continue
+                    prof = _parse_hourly_profile(item, td, _city_tz(ck), now_utc)
+                    if prof:
+                        profiles[(ck, td)] = prof
+            except Exception as exc:
+                log.debug("open-meteo hourly error: %s", exc)
+    if store is not None and profiles:
+        try:
+            payload = {
+                "fetched_at": time.time(),
+                "profiles": {f"{ck}|{td}": v for (ck, td), v in profiles.items()},
+            }
+            store.set_kv(_HOURLY_CACHE_KEY, json.dumps(payload), time.time())
+            fetched_at = float(payload["fetched_at"])
+        except Exception:
+            pass
+    # Вернуть только актуальные ключи
+    out: dict[tuple[str, str], dict] = {}
+    for k in keys:
+        if k in profiles:
+            out[k] = profiles[k]
+        elif k in cached_profiles:
+            out[k] = cached_profiles[k]
+    return out
 
 
 class WeatherStore:
@@ -1077,15 +1470,28 @@ class WeatherStore:
             )
             if self._bias_cache_yes_cnt == yes_cnt:
                 return dict(self._bias_cache)
-            rows = conn.execute(
-                """select m.city_key, m.unit, m.bucket_label, m.title, avg(s.ens_mean) as mu
-                   from markets m
-                   join snapshots s on s.condition_id = m.condition_id
-                   where m.outcome = 'Yes' and s.ens_mean is not null
-                   group by m.condition_id"""
-            ).fetchall()
+            # Каузально: среднее ens_mean только по снимкам до локальной полуночи дня события
+            # (раньше брались все снимки, включая последние часы с уже фактическим максимумом).
+            rows = []
+            for mk in conn.execute(
+                """select m.condition_id, m.city_key, m.unit, m.target_date, m.bucket_label, m.title
+                   from markets m where m.outcome = 'Yes'"""
+            ).fetchall():
+                cutoff = _local_day_start_ts(str(mk["city_key"]), str(mk["target_date"]))
+                mu_row = conn.execute(
+                    "select avg(s.ens_mean) as mu from snapshots s where s.condition_id = ? and s.ens_mean is not null and s.ts < ?",
+                    (mk["condition_id"], cutoff),
+                ).fetchone()
+                mu = mu_row["mu"] if mu_row else None
+                rows.append({
+                    "condition_id": mk["condition_id"], "city_key": mk["city_key"], "unit": mk["unit"],
+                    "target_date": mk["target_date"], "bucket_label": mk["bucket_label"],
+                    "title": mk["title"], "mu": mu,
+                })
         by_city: dict[str, tuple[str, list[float]]] = {}
         for r in rows:
+            if r["mu"] is None:
+                continue
             b = parse_temp_bucket(str(r["bucket_label"] or ""), str(r["title"] or ""))
             if not b or b[0] is None or b[1] is None:
                 continue
@@ -1144,6 +1550,19 @@ class WeatherStore:
                 fresh.add(key)
         return cached, fresh
 
+    def update_ensemble_members(self, ensembles: dict[tuple[str, str], list[float]]) -> None:
+        """Обновляет состав ансамбля без сброса fetched_at (не продлевает TTL основного источника)."""
+        if not ensembles:
+            return
+        with self._connect() as conn:
+            for (ck, td), vals in ensembles.items():
+                if not vals:
+                    continue
+                conn.execute(
+                    "update ensemble_cache set members_json = ? where city_key = ? and target_date = ?",
+                    (json.dumps([round(v, 3) for v in vals]), ck, td),
+                )
+
     def save_ensemble_cache(self, ensembles: dict[tuple[str, str], list[float]], now: float) -> None:
         if not ensembles:
             return
@@ -1173,8 +1592,11 @@ class WeatherStore:
                 (key, value, now),
             )
 
-    def load_provider_cache(self, provider: str, now: float) -> tuple[dict[tuple[str, str], tuple[float, float]], set[tuple[str, str]]]:
-        """Возвращает (кэш прогнозов провайдера <= 36ч, свежие ключи <= ENSEMBLE_CACHE_TTL)."""
+    def load_provider_cache(self, provider: str, now: float, ttl_near: float | None = None) -> tuple[dict[tuple[str, str], tuple[float, float]], set[tuple[str, str]]]:
+        """Возвращает (кэш прогнозов провайдера <= 36ч, свежие ключи <= ENSEMBLE_CACHE_TTL).
+
+        `ttl_near` — сокращённый TTL для ближних рынков (target_date в пределах ~30ч).
+        """
         cached: dict[tuple[str, str], tuple[float, float]] = {}
         fresh: set[tuple[str, str]] = set()
         with self._connect() as conn:
@@ -1185,7 +1607,10 @@ class WeatherStore:
         for r in rows:
             key = (str(r["city_key"]), str(r["target_date"]))
             cached[key] = (float(r["pred_max"]), float(r["pred_std"]))
-            if (now - float(r["fetched_at"])) <= ENSEMBLE_CACHE_TTL:
+            ttl = ENSEMBLE_CACHE_TTL
+            if ttl_near is not None and _is_near_horizon(str(r["target_date"]), now):
+                ttl = ttl_near
+            if (now - float(r["fetched_at"])) <= ttl:
                 fresh.add(key)
         return cached, fresh
 
@@ -1319,7 +1744,7 @@ class WeatherStore:
             for ord_row in open_orders:
                 cid = ord_row["condition_id"]
                 snap = by_cid.get(cid)
-                if snap is None or cid in existing_bet_cids or snap["hours_left"] < 3.0:
+                if snap is None or cid in existing_bet_cids or snap["hours_left"] < CANCEL_HOURS_LEFT:
                     conn.execute("update paper_orders set status = 'canceled', updated_at = ? where condition_id = ?", (now_iso, cid))
                     continue
                 side = ord_row["side"]
@@ -1354,8 +1779,8 @@ class WeatherStore:
                         existing_bet_cids.add(cid)
                         filled += 1
                         continue
-                # Отмена лимитки, если ансамбль ушёл и запас упал ниже 4¢
-                if p_side < lim + MAKER_CANCEL_MARGIN - 1e-9:
+                # Отмена лимитки, если ансамбль ушёл (запас <4¢) или стакан ушёл далеко вверх (заявка «мёртвая»)
+                if p_side < lim + MAKER_CANCEL_MARGIN - 1e-9 or maker_order_far_above(bid, lim):
                     conn.execute("update paper_orders set status = 'canceled', updated_at = ? where condition_id = ?", (now_iso, cid))
 
             # 4. Новые входы (taker >= 14¢ или мейкер-лимитка с запасом 8¢)
@@ -1668,6 +2093,8 @@ def run_once(
         store.save_provider_forecasts("open_meteo", om_preds, unit_by_city, now)
 
     # 2. Резервные провайдеры (Open-Meteo 5-моделей, MET Norway, NOAA США, Яндекс Погода): сбор для сравнения и страховки от 429
+    # NOAA не входит в резервный бленд (RMSE 2.38°C против 1.25°C у Open-Meteo), как и MET Norway —
+    # только собираем в provider_forecasts_log для наблюдения.
     backup_by_key: dict[tuple[str, str], list[tuple[float, float]]] = {}
     for pname, fetcher in (
         ("open_meteo_5m", fetch_open_meteo_5model),
@@ -1675,7 +2102,7 @@ def run_once(
         ("noaa", fetch_noaa_forecasts),
         ("yandex", fetch_yandex_forecasts),
     ):
-        pcached, pfresh = store.load_provider_cache(pname, now)
+        pcached, pfresh = store.load_provider_cache(pname, now, ttl_near=ENSEMBLE_CACHE_TTL_NEAR)
         pmiss = [
             (ev["city_key"], ev["unit"])
             for ev in events
@@ -1689,7 +2116,7 @@ def run_once(
         if pfetched:
             store.save_provider_forecasts(pname, pfetched, unit_by_city, now)
             pcached.update(pfetched)
-        if pname == "met_no":
+        if pname in ("met_no", "noaa"):
             continue
         for k, pred in pcached.items():
             backup_by_key.setdefault(k, []).append(pred)
@@ -1708,12 +2135,68 @@ def run_once(
     if backup_ens_to_save:
         store.save_ensemble_cache(backup_ens_to_save, now)
 
+    # 3a. Свежий лёгкий best_match сдвигает ансамбль на ближних рынках (<=30ч) без повторного
+    # запроса к ensemble-api; чтобы не накапливать сдвиг, применяем его не чаще раза в 2ч на ключ.
+    bm_shift_applied: dict[tuple[str, str], float] = {}
+    try:
+        best_match = fetch_best_match_daily(http, [(ev["city_key"], ev["unit"]) for ev in events], store=store)
+        if best_match:
+            try:
+                last_log = float(store.get_kv("best_match_logged_at") or 0.0)
+            except ValueError:
+                last_log = 0.0
+            if now - last_log >= ENSEMBLE_CACHE_TTL:
+                bm_preds = {k: (float(v), 0.8 if unit_by_city.get(k[0], "C") == "C" else 1.4) for k, v in best_match.items()}
+                store.save_provider_forecasts("best_match", bm_preds, unit_by_city, now)
+                store.set_kv("best_match_logged_at", str(now), now)
+        near_keys = [
+            (ev["city_key"], ev["target_date"])
+            for ev in events
+            if (ev["city_key"], ev["target_date"]) in ensembles
+            and _is_near_horizon(ev["target_date"], now)
+        ]
+        if near_keys and best_match:
+            state_raw = store.get_kv("best_match_shift_state")
+            state = {}
+            if state_raw:
+                try:
+                    state = json.loads(state_raw)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    state = {}
+            due_ens = {}
+            for k in near_keys:
+                last = float(state.get(f"{k[0]}|{k[1]}") or 0.0)
+                if now - last >= ENSEMBLE_CACHE_TTL_NEAR:
+                    due_ens[k] = ensembles[k]
+            if due_ens:
+                applied = _apply_near_best_match_shift(due_ens, best_match, now)
+                for k, shift in applied.items():
+                    ensembles[k] = due_ens[k]
+                    bm_shift_applied[k] = shift
+                    state[f"{k[0]}|{k[1]}"] = now
+                if applied:
+                    store.update_ensemble_members({k: ensembles[k] for k in applied})
+                    store.set_kv("best_match_shift_state", json.dumps(state), now)
+                    log.info("weather: best_match сдвинул %d ближних ансамблей", len(applied))
+    except Exception:
+        log.info("weather: best_match сдвиг пропущен", exc_info=True)
+
     if any((ev["city_key"], ev["target_date"]) not in ensembles for ev in events):
         seeded = store.seed_ensembles_from_snapshots()
         for k, v in seeded.items():
             ensembles.setdefault(k, v)
     station_overrides = {ev["city_key"]: ev["station_code"] for ev in events if ev.get("station_code")}
-    metar_c = fetch_metar_today_max(http, [ev["city_key"] for ev in events], station_overrides=station_overrides)
+    metar_stats = fetch_metar_today_stats(
+        http, [ev["city_key"] for ev in events], station_overrides=station_overrides, store=store,
+    )
+    today_targets = {
+        ev["city_key"]: ev["target_date"]
+        for ev in events
+        if now_utc.astimezone(_city_tz(ev["city_key"])).strftime("%Y-%m-%d") == ev["target_date"]
+    }
+    hourly_profiles = fetch_remaining_day_profiles(
+        http, [(ev["city_key"], ev["unit"]) for ev in events], today_targets, now_utc, store=store,
+    )
     city_biases = store.compute_city_biases()
 
     rows: list[dict] = []
@@ -1731,11 +2214,15 @@ def run_once(
         is_today = local_now.strftime("%Y-%m-%d") == td
 
         metar_val = None
-        if is_today and ck in metar_c:
-            metar_val = metar_c[ck] * 9.0 / 5.0 + 32.0 if ev["unit"] == "F" else metar_c[ck]
+        if is_today and ck in metar_stats:
+            metar_val = _metar_value_for_unit(metar_stats[ck], ev["unit"])
 
         default_bias = DEFAULT_BIAS_F if ev["unit"] == "F" else DEFAULT_BIAS_C
         bias_shift = city_biases.get(ck, default_bias)
+        rem_max = None
+        profile = hourly_profiles.get((ck, td)) if is_today else None
+        if profile:
+            rem_max = float(profile["rem_max"])
 
         ens_mean = sum(members) / len(members)
         ens_std = math.sqrt(sum((x - ens_mean) ** 2 for x in members) / max(1, len(members) - 1))
@@ -1747,7 +2234,7 @@ def run_once(
                 continue
             p_yes = ensemble_bucket_prob(
                 members, b["low"], b["high"], b["unit"], days_ahead, metar_val,
-                bias_shift=bias_shift, sigma_mult=SIGMA_CALIB_MULT,
+                bias_shift=bias_shift, sigma_mult=SIGMA_CALIB_MULT, rem_max=rem_max,
             )
             edge_yes = (p_yes - qy["ask"]) if qy.get("ask") is not None else None
             edge_no = ((1.0 - p_yes) - qn["ask"]) if qn.get("ask") is not None else None
@@ -1855,18 +2342,18 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
     cur = conn.cursor()
     cur.row_factory = None
     mkts_raw = cur.execute(
-        """select condition_id, event_key, city_key, unit, bucket_label, title, outcome
+        """select condition_id, event_key, city_key, unit, bucket_label, title, outcome, liq, target_date
            from markets
            where outcome in ('Yes', 'No')"""
     ).fetchall()
 
-    # Предварительно парсим вёдра 1 раз на рынок (вместо парсинга на каждом тике × 6 правил).
-    parsed_mkts: list[tuple[str, str, str, str, str, tuple[float | None, float | None, str] | None]] = []
+    # Предварительно парсим вёдра 1 раз на рынок (вместо парсинга на каждом тике × 11 правил).
+    parsed_mkts: list[tuple[str, str, str, str, str, float, str, tuple[float | None, float | None, str] | None]] = []
     train_yes_cids: list[str] = []
-    for cid, ek, ck, unit, bl, title, outcome in mkts_raw:
+    for cid, ek, ck, unit, bl, title, outcome, liq, td in mkts_raw:
         b = parse_temp_bucket(str(bl or ""), str(title or ""))
         ck_l = str(ck).lower()
-        parsed_mkts.append((cid, ek, ck_l, str(unit or ""), outcome, b))
+        parsed_mkts.append((cid, ek, ck_l, str(unit or ""), outcome, float(liq or 0.0), str(td), b))
         if outcome == "Yes" and ek in train_keys and b is not None and b[0] is not None and b[1] is not None:
             train_yes_cids.append(cid)
 
@@ -1884,7 +2371,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                 train_avg_mu[cid] = float(avg_mu)
 
     train_bias_errs: dict[str, tuple[str, list[float]]] = {}
-    for cid, ek, ck_l, unit, outcome, b in parsed_mkts:
+    for cid, ek, ck_l, unit, outcome, _liq, _td, b in parsed_mkts:
         if outcome != "Yes" or ek not in train_keys or b is None or b[0] is None or b[1] is None:
             continue
         mu = train_avg_mu.get(cid)
@@ -1899,31 +2386,49 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             clip = BIAS_CLIP_F if u == "F" else BIAS_CLIP_C
             train_city_bias[ck_l] = max(-clip, min(clip, sum(errs) / len(errs)))
 
+    # Правила: (name, mode, margin, use_stop, p_idx, max_gap, opts).
+    # Базовое правило приведено 1:1 с боевым process_cycle/weather_live (rev 6):
+    # ликвидность, горизонт входа 8..54ч, отмена лимитки при <3ч, «мёртвая» лимитка,
+    # опционально px_min / сторона / early_cancel_h / shrinkage / «стакан ушёл вверх».
     rules = (
-        ("weather_maker (чистый ансамбль, потолок 24¢ + стоп модели)", "maker", 0.08, True, 2, MAKER_MAX_GAP),
-        ("weather_maker (чистый ансамбль, потолок 24¢)", "maker", 0.08, False, 2, MAKER_MAX_GAP),
-        ("weather_maker (старое ядро 1.3x, потолок 24¢)", "maker", 0.08, False, 3, MAKER_MAX_GAP),
-        ("weather_maker (чистый ансамбль, пробой ≥1¢)", "maker", 0.08, False, 2, None),
-        ("weather_maker (чистый ансамбль + стоп модели)", "maker", 0.08, True, 2, None),
-        ("weather_maker (сырой 8¢, пробой ≥1¢)", "maker", 0.08, False, 1, None),
-        ("weather_taker (чистый ансамбль, ask edge >= 14¢)", "taker", 0.14, True, 2, None),
+        ("weather_maker (база rev6, как реал: liq+8..54ч+отмена 3ч)", "maker", 0.08, True, 2, MAKER_MAX_GAP, {}),
+        ("weather_maker rev6: PX_MIN 0.35 (без дешёвых Yes)", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"px_min": 0.35}),
+        ("weather_maker rev6: PX_MIN 0.45", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"px_min": 0.45}),
+        ("weather_maker rev6: ранняя отмена <12ч", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"cancel_h": 12.0}),
+        ("weather_maker rev6: снятие ушедших лимиток", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"far_above": True}),
+        ("weather_maker rev6: shrinkage w=0.6 к рынку", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"shrink": 0.6}),
+        ("weather_maker rev6: только No 0.55-0.80", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"side": "No", "px_min": 0.55}),
+        ("weather_maker rev6: только No 0.60-0.85", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"side": "No", "px_min": 0.60, "px_max": 0.85}),
+        ("weather_maker (чистый ансамбль, потолок 24¢)", "maker", 0.08, False, 2, MAKER_MAX_GAP, {"legacy": True}),
+        ("weather_maker (старое ядро 1.3x, потолок 24¢)", "maker", 0.08, False, 3, MAKER_MAX_GAP, {"legacy": True}),
+        ("weather_taker (чистый ансамбль, ask edge >= 14¢)", "taker", 0.14, True, 2, None, {"legacy": True}),
     )
 
     def _sim_rule_fast(
         outcome: str,
-        ticks: list[tuple[float, float, float, float, float | None, float | None, float | None, float | None]],
+        ticks: list[tuple],
         p_idx: int,
         mode: str,
         margin: float,
         use_stop: bool,
         max_gap: float | None,
+        px_min: float = PX_MIN,
+        px_max: float = PX_MAX,
+        side_filter: str | None = None,
+        cancel_h: float = CANCEL_HOURS_LEFT,
+        far_above: bool = False,
+        shrink: float | None = None,
+        realistic: bool = True,
     ) -> float | None:
         order = None
         pos = None
         is_taker = mode == "taker"
+        # tick: (ts, p_raw, p_new, p_old, yb, ya, nb, na, hl, liq)
         for tk in ticks:
             ts = tk[0]
             p_yes = tk[p_idx]
+            hl = tk[8] if len(tk) > 8 else None
+            liq = tk[9] if len(tk) > 9 else MIN_LIQ
             if pos is not None:
                 if use_stop:
                     side, entry_px, p_entry = pos
@@ -1944,7 +2449,11 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             if not is_taker and order is not None and ts > order[3] + 1e-6:
                 side, lim, _p_entry, _placed = order
                 ask = tk[5] if side == "Yes" else tk[7]
+                bid_o = tk[4] if side == "Yes" else tk[6]
                 p_now = p_yes if side == "Yes" else (1.0 - p_yes)
+                if realistic and hl is not None and hl < cancel_h:
+                    order = None
+                    continue
                 if ask is not None and ask <= lim - MAKER_FILL_PENETRATION + 1e-9:
                     pos = (side, lim, p_now)
                     if not use_stop:
@@ -1952,12 +2461,29 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                     continue
                 if p_now < lim + MAKER_CANCEL_MARGIN - 1e-9:
                     order = None
+                    continue
+                if far_above and maker_order_far_above(bid_o, lim):
+                    order = None
+                    continue
             if order is None:
+                if realistic and (liq is None or float(liq) < MIN_LIQ):
+                    continue
+                if realistic and (hl is None or hl < MIN_HOURS_LEFT or hl > 54.0):
+                    continue
+                p_mid_yes = None
+                if shrink is not None and tk[4] is not None and tk[5] is not None:
+                    p_mid_yes = 0.5 * (float(tk[4]) + float(tk[5]))
                 best = None
                 yb, ya, nb, na = tk[4], tk[5], tk[6], tk[7]
-                for side, p_s, bid, ask in (("Yes", p_yes, yb, ya), ("No", 1.0 - p_yes, nb, na)):
-                    if ask is None or bid is None or not (PX_MIN <= ask <= PX_MAX):
+                for side, p_s0, bid, ask in (("Yes", p_yes, yb, ya), ("No", 1.0 - p_yes, nb, na)):
+                    if side_filter and side != side_filter:
                         continue
+                    if ask is None or bid is None or not (px_min <= ask <= px_max):
+                        continue
+                    p_s = p_s0
+                    if shrink is not None and p_mid_yes is not None:
+                        mid_side = p_mid_yes if side == "Yes" else (1.0 - p_mid_yes)
+                        p_s = shrink * p_s0 + (1.0 - shrink) * mid_side
                     ask_edge = p_s - ask
                     if ask_edge > MAX_EDGE_SANITY:
                         continue
@@ -1970,7 +2496,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                         gap = p_s - lim
                         if max_gap is not None and gap > max_gap + 1e-9:
                             continue
-                        if PX_MIN <= lim <= PX_MAX and gap >= margin - 1e-9 and ask_edge >= 0.03:
+                        if px_min <= lim <= px_max and gap >= margin - 1e-9 and ask_edge >= 0.03:
                             if best is None or gap > best[0]:
                                 best = (gap, side, lim, p_s)
                 if best is not None:
@@ -2003,8 +2529,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             part,
         ):
             snaps_batch.setdefault(row[0], []).append(row)
-
-        for cid, ek, ck_l, _unit, outcome, b in batch:
+        for cid, ek, ck_l, _unit, outcome, liq_val, _td, b in batch:
             raw_snaps = snaps_batch.get(cid)
             if not raw_snaps:
                 continue
@@ -2023,8 +2548,16 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                 lo = hi = None
                 bias = base_sig2 = kernel = kernel2 = 0.0
 
-            ticks: list[tuple[float, float, float, float, float | None, float | None, float | None, float | None]] = []
+            try:
+                target_end_ts = datetime.strptime(
+                    str(_td), "%Y-%m-%d"
+                ).replace(hour=23, minute=59, tzinfo=_city_tz(ck_l)).timestamp()
+            except Exception:
+                target_end_ts = None
+            ticks: list[tuple] = []
             for _cid, ts, p_raw_v, ens_mean, ens_std, metar_max, yb, ya, nb, na in raw_snaps:
+                ts_f = float(ts)
+                hl = max(0.0, (target_end_ts - ts_f) / 3600.0) if target_end_ts is not None else 24.0
                 p_raw = float(p_raw_v)
                 if b is None or ens_mean is None or ens_std is None:
                     p_new = p_raw
@@ -2053,10 +2586,19 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                         pn = po = 0.0
                     p_new = 0.001 if pn < 0.001 else (0.999 if pn > 0.999 else pn)
                     p_old = 0.001 if po < 0.001 else (0.999 if po > 0.999 else po)
-                ticks.append((float(ts), p_raw, p_new, p_old, yb, ya, nb, na))
+                ticks.append((ts_f, p_raw, p_new, p_old, yb, ya, nb, na, hl, liq_val))
 
-            for r_idx, (_name, mode, margin, use_stop, p_idx, max_gap) in enumerate(rules):
-                ret = _sim_rule_fast(outcome, ticks, p_idx, mode, margin, use_stop, max_gap)
+            for r_idx, (_name, mode, margin, use_stop, p_idx, max_gap, opts) in enumerate(rules):
+                ret = _sim_rule_fast(
+                    outcome, ticks, p_idx, mode, margin, use_stop, max_gap,
+                    px_min=float(opts.get("px_min", PX_MIN)),
+                    px_max=float(opts.get("px_max", PX_MAX)),
+                    side_filter=opts.get("side"),
+                    cancel_h=float(opts.get("cancel_h", CANCEL_HOURS_LEFT)),
+                    far_above=bool(opts.get("far_above", False)),
+                    shrink=opts.get("shrink"),
+                    realistic=not bool(opts.get("legacy", False)),
+                )
                 if ret is None:
                     continue
                 if in_train:
@@ -2065,7 +2607,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                     te_by_all[r_idx].setdefault(ek, []).append(ret)
 
     out_strats = []
-    for r_idx, (name, _mode, _margin, _use_stop, _p_idx, _max_gap) in enumerate(rules):
+    for r_idx, (name, _mode, _margin, _use_stop, _p_idx, _max_gap, _opts) in enumerate(rules):
         tr_by = tr_by_all[r_idx]
         te_by = te_by_all[r_idx]
         tr = _agg_event_returns(tr_by)
@@ -2232,9 +2774,11 @@ def compute_provider_quality(conn: sqlite3.Connection, now: float) -> list[dict]
             else:
                 status = f"активен (ключей: {len(ykeys)})" if len(ykeys) > 1 else "активен"
         elif pid == "noaa":
-            status = "активен (США)" if total_cnt > 0 else "ожидает цикл"
+            status = ("сбор (вне резерва, США)" if total_cnt > 0 else "ожидает цикл")
         elif pid == "met_no":
-            status = "не в резерве"
+            status = "сбор (вне резерва)"
+        elif pid == "best_match":
+            status = "свежий сдвиг (ближние рынки)" if total_cnt > 0 else "ожидает цикл"
         elif pid == "open_meteo_5m":
             status = "активен (лёгкий, без 429)" if total_cnt > 0 else "ожидает цикл"
         else:
@@ -2465,6 +3009,49 @@ def _self_check() -> None:
     assert p_ens_wide < p_ens
     p_broken = ensemble_bucket_prob([16.0] * 100, None, 17.5, "C", 0.2, metar_max=20.0)
     assert p_broken < 0.02
+    # METAR: SPECI не учитывается, T-группа десятых имеет приоритет над целой temp
+    assert parse_metar_temp_c({"rawOb": "SPECI VILK 241000Z 22/15 Q1016", "metarType": "SPECI", "temp": 22}) is None
+    assert parse_metar_temp_c({"rawOb": "METAR VILK 241000Z 22/15 Q1016 T02230150", "temp": 22}) == 22.3
+    assert parse_metar_temp_c({"rawOb": "METAR VILK 241000Z M03/M05 Q1016 T10310105", "temp": 22}) == -3.1
+    assert parse_metar_temp_c({"rawOb": "METAR KJFK 100000Z 10/05 Q1016", "temp": 10}) == 10.0
+    # Округление half-up к целому градусу (как в правилах резолва)
+    assert _metar_half_up(13.5) == 14.0 and _metar_half_up(13.4) == 13.0 and _metar_half_up(-1.7) == -2.0
+    assert _metar_value_for_unit({"max_raw": 13.6}, "C") == 14.0
+    assert _metar_value_for_unit({"max_raw": 10.0}, "F") == 50.0
+    # После дневного пика (metar_max >= rem_max) более высокие вёдра схлопываются
+    p_peak_hit = ensemble_bucket_prob([25.0] * 100, 22.5, 23.5, "C", 0.2, metar_max=23.0, rem_max=22.8)
+    p_peak_above = ensemble_bucket_prob([25.0] * 100, 23.5, 24.5, "C", 0.2, metar_max=23.0, rem_max=22.8)
+    assert p_peak_hit > 0.99 and p_peak_above < 0.01
+    # Пока пик впереди, rem_max ограничивает суточный максимум сверху
+    p_rem = ensemble_bucket_prob([25.0] * 100, 23.5, 24.5, "C", 0.2, metar_max=23.0, rem_max=24.0)
+    assert p_rem > 0.4 > ensemble_bucket_prob([25.0] * 100, 24.5, 25.5, "C", 0.2, metar_max=23.0, rem_max=24.0)
+    # Почасовой профиль: остаток дня считается только по часам >= текущего
+    from datetime import timedelta as _td
+    now_test = datetime(2026, 12, 24, 10, 30, tzinfo=timezone.utc)
+    prof = _parse_hourly_profile(
+        {
+            "hourly": {
+                "time": ["2026-12-24T01:00", "2026-12-24T10:00", "2026-12-24T15:00", "2026-12-24T18:00", "2026-12-25T01:00"],
+                "temperature_2m": [20.0, 22.0, 25.0, 21.0, 28.0],
+            }
+        },
+        "2026-12-24",
+        ZoneInfo("UTC"),
+        now_test,
+    )
+    assert prof == {"full_max": 25.0, "rem_max": 25.0}
+    prof2 = _parse_hourly_profile(
+        {
+            "hourly": {
+                "time": ["2026-12-24T01:00", "2026-12-24T10:00", "2026-12-24T17:00", "2026-12-24T18:00"],
+                "temperature_2m": [20.0, 22.0, 23.0, 21.0],
+            }
+        },
+        "2026-12-24",
+        ZoneInfo("UTC"),
+        datetime(2026, 12, 24, 16, 30, tzinfo=timezone.utc),
+    )
+    assert prof2 == {"full_max": 23.0, "rem_max": 23.0}
     assert _extract_event_icao({"description": "weather.gov/api/data/metar?ids=LFPB&hours=30"}) == "LFPB"
     assert _extract_event_icao({"resolutionSource": "https://www.weather.gov.hk/en/cis/climat.htm"}) == "HKO"
     assert _city_tz("panama city").key == "America/Panama"

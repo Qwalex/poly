@@ -76,6 +76,8 @@ CANCEL_ALERT_EVERY = 3             # после стольких неподтв�
 STOP_MAX_FAILURES = 5              # после N подряд неудач FAK-стопа по токену — алерт и пауза стопа
 STOP_PAUSE_SEC = 600.0             # автовыход из паузы стопа через 10 мин (не блокировать навсегда)
 STOP_PRICE_REVIEW_GAP = 0.20       # просадка живого bid от p_ens_entry между снимками — событие price_review
+PRICE_REVIEW_LOG_SEC = 1800.0      # price_review в events_log не чаще раза в 30 мин на токен (без спама)
+PRICE_REVIEW_BID_STEP = 0.03       # или при сдвиге bid >= 3¢ от прошлого записанного
 WALLET_IDLE_TOLERANCE = 0.50      # свободный USDC сверх суммы открытых лимиток считается неиспользованным
 MIN_STAKE_REAL = max(float(MIN_STAKE), float(we.MIN_STAKE))
 
@@ -408,6 +410,7 @@ class WeatherLiveBook:
         self._stop_paused_until: dict[str, float] = {}
         self._stop_alerted: set[str] = set()
         self._price_review_at: dict[str, float] = {}
+        self._price_review_bid: dict[str, float] = {}
         self._last_budget_alert: float | None = None
         self._budget_alert_active: bool = False
         self._budget_guard_streak: int = 0
@@ -1945,8 +1948,8 @@ class WeatherLiveBook:
                         hl = _row_hours_left(order, now)
                     except Exception:
                         hl = 0.0
-                    if hl < 3.0:
-                        reason = "окно закрывается (<3 ч)"
+                    if hl < we.CANCEL_HOURS_LEFT:
+                        reason = f"окно закрывается (<{we.CANCEL_HOURS_LEFT:.0f} ч)"
                     elif cancel_errors > 0 and self._latest_rows:
                         row = self._latest_rows.get(str(order["condition_id"]))
                         if row is None:
@@ -1956,8 +1959,11 @@ class WeatherLiveBook:
                         else:
                             side = str(order["side"])
                             p_side = float(row["p_ens_yes"]) if side == "Yes" else (1.0 - float(row["p_ens_yes"]))
+                            bid_side = row.get("yes_bid" if side == "Yes" else "no_bid")
                             if p_side < float(order["limit_px"]) + we.MAKER_CANCEL_MARGIN - 1e-9:
                                 reason = "ансамбль ушёл от лимитки"
+                            elif we.maker_order_far_above(bid_side, float(order["limit_px"])):
+                                reason = "стакан ушёл далеко вверх от лимитки"
                     if reason:
                         urgent_cancels.append((order, reason))
                 if urgent_cancels:
@@ -2036,6 +2042,8 @@ class WeatherLiveBook:
             for token in list(self._price_review_since):
                 if token not in open_tokens:
                     self._price_review_since.pop(token, None)
+                    self._price_review_at.pop(token, None)
+                    self._price_review_bid.pop(token, None)
         stops_done = 0
         risk = bool(int(self._cfg_now_safe("risk_mode") or 0))
         for pos in stops:
@@ -2047,9 +2055,15 @@ class WeatherLiveBook:
         logged_reviews = 0
         for pos in price_reviews:
             token = str(pos["token_id"])
-            if now - self._price_review_at.get(token, 0.0) < 300.0:
+            last_at = self._price_review_at.get(token, 0.0)
+            last_bid = self._price_review_bid.get(token)
+            cur_bid = float(pos["bid"])
+            if now - last_at < PRICE_REVIEW_LOG_SEC and (
+                last_bid is None or abs(cur_bid - last_bid) < PRICE_REVIEW_BID_STEP - 1e-9
+            ):
                 continue
             self._price_review_at[token] = now
+            self._price_review_bid[token] = cur_bid
             logged_reviews += 1
             with self._lock, self._connect() as conn:
                 self._log_event_conn(
@@ -2196,13 +2210,16 @@ class WeatherLiveBook:
                         hl = _row_hours_left(row, now)
                     except Exception:
                         hl = 0.0
-                    if hl < 3.0:
-                        reason = "окно закрывается (<3 ч)"
+                    if hl < we.CANCEL_HOURS_LEFT:
+                        reason = f"окно закрывается (<{we.CANCEL_HOURS_LEFT:.0f} ч)"
                     else:
                         side = str(order["side"])
                         p_side = float(row["p_ens_yes"]) if side == "Yes" else (1.0 - float(row["p_ens_yes"]))
+                        bid_side = row.get("yes_bid" if side == "Yes" else "no_bid")
                         if p_side < float(order["limit_px"]) + we.MAKER_CANCEL_MARGIN - 1e-9:
                             reason = "ансамбль ушёл от лимитки"
+                        elif we.maker_order_far_above(bid_side, float(order["limit_px"])):
+                            reason = "стакан ушёл далеко вверх от лимитки"
                 if reason:
                     plan_cancels.append((order, reason))
 
@@ -2328,6 +2345,7 @@ class WeatherLiveBook:
                             "p_ens_placed": round(p_side, 4),
                             "stake": order_stake,
                             "shares": shares,
+                            "liq": float(snap.get("liq") or 0.0),
                         }
                     )
                     existing_cids.add(cid)
@@ -2580,7 +2598,8 @@ class WeatherLiveBook:
                             conn,
                             "place_entry",
                             f"{p['side']} {p['city']} {p['bucket_label']} @{float(p.get('limit_px')):.2f} "
-                            f"({float(p['shares']):.2f} шар., {float(p['stake']):.2f} $, P={float(p['p_ens_placed']):.3f})",
+                            f"({float(p['shares']):.2f} шар., {float(p['stake']):.2f} $, P={float(p['p_ens_placed']):.3f}, "
+                            f"liq=${float(p.get('liq') or 0):.0f})",
                             str(p["condition_id"]),
                         )
                         placed += 1
@@ -2845,9 +2864,19 @@ class WeatherLiveBook:
             recent_orders = [
                 dict(r) for r in conn.execute("select * from live_orders order by id desc limit 60").fetchall()
             ]
-            recent_events = [
-                dict(r) for r in conn.execute("select * from events_log order by id desc limit 50").fetchall()
+            # Служебный шум price_review не должен вытеснять сделки/филлы/отмены из ленты summary:
+            # 50 последних рабочих событий + до 10 последних price_review для диагностики.
+            main_events = [
+                dict(r) for r in conn.execute(
+                    "select * from events_log where kind != 'price_review' order by id desc limit 50"
+                ).fetchall()
             ]
+            review_events = [
+                dict(r) for r in conn.execute(
+                    "select * from events_log where kind = 'price_review' order by id desc limit 10"
+                ).fetchall()
+            ]
+            recent_events = sorted(main_events + review_events, key=lambda e: int(e.get("id") or 0), reverse=True)
             eq_rows = conn.execute("select observed_at, equity from equity order by id asc").fetchall()
         source_ts = self._latest_snapshot_ts
         if source_ts is None and self.source_path.exists():

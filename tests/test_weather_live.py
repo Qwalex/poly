@@ -849,10 +849,16 @@ class TestWeatherLiveBook(unittest.TestCase):
         import json
         source = self.tmp / "weather_bt.sqlite"
         store = we.WeatherStore(source)
-        base_t = 1_750_000_000.0
+        from datetime import datetime as _dt, timedelta as _td_delta
+        from zoneinfo import ZoneInfo as _ZoneInfo
         # 9 событий (6 train / 3 test), по каждому 3 тика (постановка, пробой ask, стоп/удержание).
+        # Снимки ставим за ~30ч до локального конца дня события (боевой горизонт входа 8..54ч).
         for idx in range(9):
             td = f"2026-12-{10 + idx:02d}"
+            base_t = (
+                _dt.strptime(td, "%Y-%m-%d").replace(hour=23, minute=59, tzinfo=_ZoneInfo("Europe/London"))
+                - _td_delta(hours=30)
+            ).timestamp()
             cid = f"c{idx}"
             ek = f"london:{td}"
             base = {
@@ -890,7 +896,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(bt_sync["resolvedEvents"], 9)
         self.assertEqual(bt_sync["trainEvents"], 6)
         self.assertEqual(bt_sync["testEvents"], 3)
-        self.assertEqual(len(bt_sync["strategies"]), 7)
+        self.assertEqual(len(bt_sync["strategies"]), 11)
         self.assertGreater(bt_sync["strategies"][0]["train"]["n"], 0)
 
         started = we._schedule_backtest_refresh(source)
@@ -1688,6 +1694,60 @@ class TestWeatherLiveBook(unittest.TestCase):
         res = self.book.apply_snapshot_cycle(rows, self.now)
         # 4 заявки по ~2.70 $ = ~10.80 $ (> 6 $ от старого budget=30, но <= 24 $ от 120 $).
         self.assertEqual(res["placed"], 4)
+
+    def test_far_above_bid_cancels_dead_limit_order(self) -> None:
+        # Busan-кейс: лимитка No @0.63 висит, а bid стороны ушёл на 0.999 -> снимаем (кэш / слот освобождаются).
+        no_row = self.make_row(
+            p_ens_yes=0.35, yes_bid=0.43, yes_ask=0.46,
+            no_bid=0.54, no_ask=0.57, edge_yes=-0.11, edge_no=0.08,
+        )
+        self.ex.quotes["tn1"] = {"bid": 0.54, "ask": 0.57}
+        self.book.set_enabled(True)
+        res = self.book.apply_snapshot_cycle([no_row], self.now)
+        self.assertEqual(res["placed"], 1)
+        oid = next(iter(self.ex.open_orders))
+        # Рынок ушёл далеко вверх: No 0.999, но модель ещё ~0.54 (иначе отменит «ансамбль ушёл» раньше).
+        far_row = self.make_row(
+            p_ens_yes=0.40, yes_bid=0.001, yes_ask=0.002,
+            no_bid=0.999, no_ask=1.0, edge_yes=0.398, edge_no=-0.001,
+        )
+        self.ex.quotes["tn1"] = {"bid": 0.999, "ask": 1.0}
+        self.ex.keep_open = False
+        self.ex.live_orders_list = []  # открытых заявок биржи нет -> подтверждение отмены не мешает
+        res2 = self.book.apply_snapshot_cycle([far_row], self.now + 300)
+        self.assertEqual(res2["cancelled"], 1)
+        order = self.book.summary()["orders"][0]
+        self.assertEqual(order["status"], "cancelled")
+        self.assertIn("далеко вверх", order["reason"])
+        del oid
+
+    def test_price_review_spam_is_rate_limited_and_not_in_main_events(self) -> None:
+        # После 30 минут повторного price_review нет, а лента summary содержит рабочие события и ограниченный price_review.
+        with self.book._lock, self.book._connect() as conn:
+            conn.execute(
+                "insert into events_log (created_at, kind, condition_id, detail) values (?, 'price_review', 'c1', 'detail')",
+                ("2026-12-11T10:00:00+00:00",),
+            )
+            conn.execute(
+                "insert into events_log (created_at, kind, condition_id, detail) values (?, 'place_entry', 'c1', 'place')",
+                ("2026-12-11T10:01:00+00:00",),
+            )
+        s = self.book.summary()
+        self.assertTrue(any(e["kind"] == "place_entry" for e in s["events"]))
+        self.assertTrue(any(e["kind"] == "price_review" for e in s["events"]))
+
+    def test_metar_parser_speci_and_t_group(self) -> None:
+        self.assertIsNone(we.parse_metar_temp_c({"rawOb": "SPECI VILK 241000Z 22/15", "metarType": "SPECI", "temp": 22}))
+        self.assertEqual(we.parse_metar_temp_c({"rawOb": "METAR VILK 241000Z 22/15 T02230150", "temp": 22}), 22.3)
+        self.assertEqual(we._metar_half_up(13.5), 14.0)
+        self.assertEqual(we._metar_half_up(13.4), 13.0)
+
+    def test_post_peak_remaining_day_collapses_higher_buckets(self) -> None:
+        # После дневного пика (metar_max >= rem_max) высокие вёдра не должны оставаться с большой вероятностью.
+        p_hit = we.ensemble_bucket_prob([25.0] * 100, 22.5, 23.5, "C", 0.2, metar_max=23.0, rem_max=22.8)
+        p_above = we.ensemble_bucket_prob([25.0] * 100, 23.5, 24.5, "C", 0.2, metar_max=23.0, rem_max=22.8)
+        self.assertGreater(p_hit, 0.99)
+        self.assertLess(p_above, 0.01)
 
 
 if __name__ == "__main__":
