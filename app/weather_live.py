@@ -80,6 +80,10 @@ PRICE_REVIEW_LOG_SEC = 1800.0      # price_review в events_log не чаще р
 PRICE_REVIEW_BID_STEP = 0.03       # или при сдвиге bid >= 3¢ от прошлого записанного
 WALLET_IDLE_TOLERANCE = 0.50      # свободный USDC сверх суммы открытых лимиток считается неиспользованным
 MIN_STAKE_REAL = max(float(MIN_STAKE), float(we.MIN_STAKE))
+# Недельный эксперимент ограничения риска только для реала (с 2026-12-24 на 7 дней, проверка 2026-12-31):
+# входы < 0.30 в журнале реала (0/3, -$3.25), бумаги (0/5, -$7.80) и на тесте 1/3 (-54.3% ROI)
+# системно проигрывают. Бумага остаётся на we.PX_MIN=0.15 как контроль для парного сравнения.
+LIVE_PX_MIN = 0.30
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED: set[str] = set()
@@ -2296,7 +2300,7 @@ class WeatherLiveBook:
                             continue
                         if ask is None or bid is None:
                             continue
-                        if not (we.PX_MIN <= float(ask) <= we.PX_MAX):
+                        if not (LIVE_PX_MIN <= float(ask) <= we.PX_MAX):
                             continue
                         ask_edge = p_side - float(ask)
                         if ask_edge > we.MAX_EDGE_SANITY:
@@ -2304,7 +2308,7 @@ class WeatherLiveBook:
                         lim = we._cents(min(float(bid), p_side - we.MAKER_MARGIN))
                         gap = p_side - lim
                         if (
-                            we.PX_MIN <= lim <= we.PX_MAX
+                            LIVE_PX_MIN <= lim <= we.PX_MAX
                             and gap >= we.MAKER_MARGIN - 1e-9
                             and gap <= we.MAKER_MAX_GAP + 1e-9
                             and 0.03 <= ask_edge <= we.MAX_EDGE_SANITY
@@ -2512,8 +2516,8 @@ class WeatherLiveBook:
                 gap = p_side - lim
                 ask_edge = p_side - float(ask_live)
                 if not (
-                    we.PX_MIN <= float(ask_live) <= we.PX_MAX
-                    and we.PX_MIN <= lim <= we.PX_MAX
+                    LIVE_PX_MIN <= float(ask_live) <= we.PX_MAX
+                    and LIVE_PX_MIN <= lim <= we.PX_MAX
                     and gap >= we.MAKER_MARGIN - 1e-9
                     and gap <= we.MAKER_MAX_GAP + 1e-9
                     and 0.03 <= ask_edge <= we.MAX_EDGE_SANITY
@@ -2974,6 +2978,8 @@ class WeatherLiveBook:
                 "envSuffix": ENV_SUFFIX,
                 "sourceDb": str(self.source_path.name),
                 "syncHealthy": bool(self.sync_healthy),
+                "pxMin": LIVE_PX_MIN,
+                "pxMax": we.PX_MAX,
             },
         }
 

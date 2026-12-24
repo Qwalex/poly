@@ -776,23 +776,38 @@ class TestWeatherLiveBook(unittest.TestCase):
             wl._fetch_resolution = saved_fetch
 
     def test_fresh_book_recalculates_shares_and_stake(self) -> None:
-        # Снимок дал bid=0.54, но живой bid упал до 0.48: shares и stake пересчитываются под 0.48.
-        # На цене 0.18 (снимок 0.25) 5 шаров стоят 0.90 < MIN_STAKE_REAL=1.05, поэтому
-        # пересчёт обязан поднять shares >= 5.84, чтобы order_stake >= 1.05 и не нарушить минимум CLOB.
+        # Снимок дал bid=0.42, но живой bid упал до 0.34: лимитка пересчитывается по живой книге.
+        row = self.make_row(
+            p_ens_yes=0.50, yes_bid=0.42, yes_ask=0.45,
+            no_bid=0.55, no_ask=0.58, edge_yes=0.05, edge_no=-0.03,
+        )
+        self.ex.quotes["ty1"] = {"bid": 0.34, "ask": 0.36}
+        self.book.set_enabled(True)
+        res = self.book.apply_snapshot_cycle([row], self.now)
+        self.assertEqual(res["placed"], 1)
+        oid, order = next(iter(self.ex.open_orders.items()))
+        self.assertAlmostEqual(order["price"], 0.34)
+        self.assertGreaterEqual(order["shares"] * order["price"], wl.MIN_STAKE_REAL - 1e-9)
+        db_order = self.book.summary()["openOrders"][0]
+        self.assertAlmostEqual(float(db_order["stake"]), round(order["shares"] * 0.34, 2))
+        self.assertAlmostEqual(float(db_order["shares"]), order["shares"])
+
+    def test_cheap_entry_below_live_px_min_is_skipped(self) -> None:
+        # Недельный эксперимент 2026-12-24: реал не входит дешевле LIVE_PX_MIN=0.30 (бумага остаётся на 0.15).
+        self.assertEqual(wl.LIVE_PX_MIN, 0.30)
+        self.assertEqual(we.PX_MIN, 0.15)
         cheap = self.make_row(
             p_ens_yes=0.35, yes_bid=0.25, yes_ask=0.27,
             no_bid=0.73, no_ask=0.75, edge_yes=0.08, edge_no=-0.10,
         )
-        self.ex.quotes["ty1"] = {"bid": 0.18, "ask": 0.20}
+        self.ex.quotes["ty1"] = {"bid": 0.20, "ask": 0.22}
         self.book.set_enabled(True)
         res = self.book.apply_snapshot_cycle([cheap], self.now)
-        self.assertEqual(res["placed"], 1)
-        oid, order = next(iter(self.ex.open_orders.items()))
-        self.assertAlmostEqual(order["price"], 0.18)
-        self.assertGreaterEqual(order["shares"] * order["price"], wl.MIN_STAKE_REAL - 1e-9)
-        db_order = self.book.summary()["openOrders"][0]
-        self.assertAlmostEqual(float(db_order["stake"]), round(order["shares"] * 0.18, 2))
-        self.assertAlmostEqual(float(db_order["shares"]), order["shares"])
+        self.assertEqual(res["placed"], 0)
+        self.assertEqual(self.ex.open_orders, {})
+        s = self.book.summary()
+        self.assertEqual(s["meta"]["pxMin"], 0.30)
+        self.assertEqual(s["meta"]["pxMax"], 0.80)
 
     def test_partial_stop_preserves_entry_price_in_closed_slice(self) -> None:
         self.book.set_enabled(True)
