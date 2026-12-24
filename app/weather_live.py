@@ -982,6 +982,9 @@ class WeatherLiveBook:
                        wallet_checked_at = ? where id = 1""",
                     (float(info["balance"]), float(info.get("allowance") or 0.0), now),
                 )
+                prev_err = str(self._cfg(conn).get("last_error") or "")
+                if prev_err.startswith("Баланс не прочитан"):
+                    conn.execute("update config set last_error = '' where id = 1")
                 shortfall = self._wallet_shortfall_conn(conn)
                 if shortfall > WALLET_IDLE_TOLERANCE:
                     _has_open, has_tracked = self._has_tracked_orders_conn(conn, now_ts)
