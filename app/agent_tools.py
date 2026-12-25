@@ -215,6 +215,11 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "dims": ["side", "trigger", "close_reason", "outcome"],
         "cost": "stake", "value": "shares * COALESCE(mark, entry_px)", "start": 100.0,
     },
+    "bundle": {
+        "title": "Bundle arb (paper)", "db": "bundle_arb.sqlite", "table": "packages", "unit": "row",
+        "opened": "opened_at", "closed": "closed_at", "dims": ["kind", "close_reason"],
+        "cost": "stake", "value": "shares", "start": 100.0,
+    },
 }
 
 
@@ -557,6 +562,7 @@ def freshness() -> dict[str, Any]:
         ("barrier (бумага)", "barrier.sqlite"),
         ("pinnacle (бумага)", "pinnacle_clv.sqlite"),
         ("ai-paper (бумага)", "ai_paper.sqlite"),
+        ("bundle (бумага)", "bundle_arb.sqlite"),
     ):
         books.append(_book_freshness(name, base / db, now))
     overview = (os.environ.get("POLY_OVERVIEW_FRAMES") or "").strip()
@@ -1853,7 +1859,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "strategy": {"type": "string", "description": "Ключ из audit_strategies: live, live-2, live-3, barrier-live, weather-live, pinnacle-live, copy, momoney, pfair, pfair-live, momoney-live, pinnacle, weather, barrier, ai-paper."},
+                    "strategy": {"type": "string", "description": "Ключ из audit_strategies: live, live-2, live-3, barrier-live, weather-live, pinnacle-live, copy, momoney, pfair, pfair-live, momoney-live, pinnacle, weather, barrier, ai-paper, bundle."},
                     "days": {"type": "number", "description": "Необязательно: последние N дней."},
                     "limit": {"type": "integer", "description": "Сколько худших групп показать (по умолчанию 5)."},
                 },

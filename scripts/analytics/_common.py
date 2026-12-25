@@ -116,6 +116,12 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "start": 100.0,
         "dims": ["side", "trigger", "close_reason", "outcome"],
     },
+    "bundle": {
+        "title": "Bundle arb (paper)", "db": "bundle_arb.sqlite", "table": "packages", "unit": "row",
+        "cost": "stake", "value": "shares",
+        "opened": "opened_at", "closed": "closed_at", "start": 100.0,
+        "dims": ["kind", "close_reason"],
+    },
 }
 
 
@@ -197,6 +203,10 @@ def start_cash(key: str, conn: sqlite3.Connection, override: float | None) -> fl
             return float(configured_budget())
         if key == "ai-paper":
             from app.ai_paper import START_CASH  # type: ignore
+
+            return float(START_CASH)
+        if key == "bundle":
+            from app.bundle_arb import START_CASH  # type: ignore
 
             return float(START_CASH)
     except Exception:

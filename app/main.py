@@ -786,6 +786,9 @@ async def lifespan(app: FastAPI):
     # Бумажная ИИ-стратегия по политическим рынкам: своя база ai_paper.sqlite, без ордеров.
     from app.ai_paper import run_loop as ai_paper_loop
     tasks.append(asyncio.create_task(ai_paper_loop(resolve)))
+    # Бумажный арбитраж пакетов исходов: своя база bundle_arb.sqlite, без ордеров.
+    from app.bundle_arb import run_loop as bundle_arb_loop
+    tasks.append(asyncio.create_task(bundle_arb_loop(resolve)))
 
     for tf in HOST.frames.values():
         market = HOST.market_for(tf)
@@ -873,7 +876,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/weather-min30", "/weather-no30", "/weather-no60", "/barrier", "/barrier-live", "/ai-paper") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/weather-min30", "/weather-no30", "/weather-no60", "/barrier", "/barrier-live", "/ai-paper", "/bundle") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -1010,6 +1013,7 @@ _DASHBOARD_TTL = {
     "weather-no60": 15.0,
     "pinnacle": 15.0,
     "ai-paper": 15.0,
+    "bundle": 15.0,
 }
 _dashboard_cache: dict[str, tuple[float, dict]] = {}
 _dashboard_locks: dict[str, asyncio.Lock] = {}
@@ -1044,6 +1048,9 @@ def _dashboard_compute(name: str) -> dict:
         return CopyBook().summary()
     if name == "ai-paper":
         from app.ai_paper import dashboard_summary
+        return dashboard_summary()
+    if name == "bundle":
+        from app.bundle_arb import dashboard_summary
         return dashboard_summary()
     raise KeyError(name)
 
@@ -1284,6 +1291,16 @@ def ai_paper_page() -> HTMLResponse:
 @app.get("/api/ai-paper")
 async def ai_paper_state() -> dict:
     return await _dashboard_get("ai-paper")
+
+
+@app.get("/bundle")
+def bundle_page() -> HTMLResponse:
+    return _html_page("bundle.html")
+
+
+@app.get("/api/bundle")
+async def bundle_state() -> dict:
+    return await _dashboard_get("bundle")
 
 
 @app.get("/pfair")

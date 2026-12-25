@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Арбитраж пакетов исходов — бумажная стратегия (100 $)</title>
+  <link rel="stylesheet" href="/static/style.css?v=19">
+  <script src="/static/perf.js?v=1"></script>
+  <style>
+    .copy-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 16px 0; }
+    .copy-stats article { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .copy-stats strong { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+    .feed-bar { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; align-items: center; }
+    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); font-size: 13px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--down); }
+    .dot.ok { background: var(--up); }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .up { color: var(--up); }
+    .down { color: var(--down); }
+    main { padding: 8px 24px 40px; }
+    .warn { color: #f59e0b; }
+  </style>
+</head>
+<body>
+<header>
+  <div class="header-main">
+    <h1>Арбитраж пакетов исходов (100 $)</h1>
+    <a class="overview-link" href="/">главная</a>
+    <a class="overview-link" href="/markets">к рынкам</a>
+    <a class="overview-link" href="/ai-paper">ии</a>
+    <a class="overview-link" href="/weather">погода</a>
+  </div>
+  <div class="muted small">Изолированный бумажный счёт 100 $ (bundle_arb.sqlite). Живые ордера выключены. Покупка всех взаимоисключающих исходов, если сумма ask после комиссии тейкера меньше 1 $. Бинарный рынок: обе стороны. NegRisk: Yes на каждом исходе. Лестницы «above X» и неполные augmented-события отбрасываются. Лот не меньше 5 шаров и 1 $ на ногу, исполнение по стакану. Подтверждение — 2/3 → 1/3 по событиям, n ≥ 30 и roi_lo &gt; 0. До этого статус — ЭКСПЕРИМЕНТАЛЬНАЯ.</div>
+</header>
+<main>
+  <div class="feed-bar" id="status-bar"></div>
+  <section class="copy-stats" id="paper-stats"></section>
+  <section class="copy-stats" id="perf-stats"></section>
+
+  <article class="card">
+    <div class="card-head"><h2>Открытые пакеты</h2><span class="muted small" id="open-meta"></span></div>
+    <div id="open-pkgs"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Закрытые пакеты</h2><span class="muted small" id="closed-meta"></span></div>
+    <div id="closed-pkgs"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Оценка 2/3 → 1/3 (единица = событие)</h2><span class="muted small" id="bt-label"></span></div>
+    <div id="backtest"></div>
+  </article>
+
+  <article class="card">
+    <div class="card-head"><h2>Последний скан</h2><span class="muted small" id="scan-meta"></span></div>
+    <div id="scans"></div>
+  </article>
+</main>
+<script>
+const tone = (v) => v > 0 ? "up" : v < 0 ? "down" : "";
+const money = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " $";
+const signed = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $</span>`;
+};
+const pct = (v) => {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v) * 100;
+  return `<span class="${tone(n)}">${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toFixed(1)}%</span>`;
+};
+const px = (v) => v == null ? "—" : Number(v).toFixed(3);
+const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function table(columns, rows, empty = "Пока пусто.") {
+  if (!rows.length) return `<p class="muted">${empty}</p>`;
+  const head = "<tr>" + columns.map((c) => `<th class="${c.num ? "num" : ""}">${c.label}</th>`).join("") + "</tr>";
+  const body = rows.map((r) => "<tr>" + columns.map((c) => `<td class="${c.num ? "num" : ""}">${c.cell(r)}</td>`).join("") + "</tr>").join("");
+  return "<div style='overflow-x:auto'><table>" + head + body + "</table></div>";
+}
+const reasonLabel = (d) => ({
+  entered: "вход",
+  enter: "можно войти",
+  raw_sum_ge_1: "сумма ask ≥ 1",
+  fees_eat_edge: "комиссия съела край",
+  thin_book: "мало глубины",
+  missing_ask: "нет ask",
+  incomplete_markets: "неполный набор",
+  augmented_without_other: "augmented без Other",
+  incomplete: "неполный набор",
+  max_open: "лимит пакетов",
+  already_open: "уже открыт",
+  exposure: "лимит экспозиции",
+  cash: "мало кэша",
+}[d] || d || "—");
+
+let painting = false;
+async function paint() {
+  if (painting) return;
+  painting = true;
+  try {
+    const res = await fetch("/api/bundle", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (data.pending) return;
+    const p = data.paper || {};
+    const ageText = data.ageSec == null ? "нет данных" : `${data.ageSec} с назад (${hms(data.lastTs)})`;
+    document.getElementById("status-bar").innerHTML = `
+      <span class="badge"><span class="dot ${data.online ? "ok" : ""}"></span>Сканер: ${data.online ? "онлайн" : "офлайн"} · ${ageText}</span>
+      <span class="badge">Событий: ${data.events || 0} · пакетов в скане: ${data.packages || 0}</span>
+      <span class="badge">Входов за цикл: ${data.enteredLast || 0}</span>
+      <span class="badge">Статус: <strong>${esc(((data.evaluation || {}).status) || "ЭКСПЕРИМЕНТАЛЬНАЯ")}</strong></span>
+    `;
+    const stats = [
+      ["Свободно", money(p.cash)],
+      ["Оценка счёта", money(p.equity)],
+      ["Итоговый PnL", signed(Number(p.equity || 100) - Number(p.start || 100))],
+      ["Закрытый PnL", signed(p.closedPnl)],
+      ["Комиссии", money(p.feesPaid || 0)],
+      ["Плюс / минус", `${p.wins || 0} / ${p.losses || 0}`],
+    ];
+    document.getElementById("paper-stats").innerHTML = stats.map(([k, v]) => `<article><span class="muted small">${k}</span><strong>${v}</strong></article>`).join("");
+    if (window.PerfUI) PerfUI.renderPerfBlock("perf-stats", p.perf);
+
+    const legsText = (r) => (r.legs || []).map((l) => `${esc(l.label)} @ ${px(l.ask)}`).join(" · ");
+    document.getElementById("open-meta").textContent = `открыто ${(p.open || []).length}`;
+    document.getElementById("open-pkgs").innerHTML = table([
+      { label: "Событие", cell: (r) => `<strong>${esc(r.title)}</strong><div class="muted small">${esc(r.event_slug)} · ${esc(r.kind)}</div>` },
+      { label: "Ноги", cell: (r) => `<span class="muted small">${legsText(r)}</span>` },
+      { label: "Сумма / net", num: true, cell: (r) => `${px(r.raw_sum)} / ${px(r.net_sum)}` },
+      { label: "Шары", num: true, cell: (r) => Number(r.shares).toFixed(2) },
+      { label: "Затраты", num: true, cell: (r) => money(Number(r.cost) + Number(r.fee)) },
+    ], p.open || [], "Открытых пакетов нет.");
+
+    document.getElementById("closed-meta").textContent = `закрыто ${(p.closed || []).length}`;
+    document.getElementById("closed-pkgs").innerHTML = table([
+      { label: "Событие", cell: (r) => `<strong>${esc(r.title)}</strong>` },
+      { label: "Причина", cell: (r) => esc(r.close_reason || "—") },
+      { label: "Выплата", num: true, cell: (r) => money(r.payout) },
+      { label: "Итог", num: true, cell: (r) => signed(r.pnl) },
+    ], p.closed || [], "Закрытых пакетов ещё нет.");
+
+    const bt = data.evaluation || {};
+    document.getElementById("bt-label").textContent = `событий закрыто: ${bt.total_events || 0}, на проверке нужно ≥ ${bt.min_confirm || 30}`;
+    document.getElementById("backtest").innerHTML = table([
+      { label: "Период", cell: (r) => r.name },
+      { label: "Событий (n) · плюсов", num: true, cell: (r) => `${r.n} · ${r.wins}` },
+      { label: "ROI (lo 95%)", num: true, cell: (r) => `${pct(r.roi)} (${pct(r.roi_lo)})` },
+    ], [
+      { name: "Подбор (2/3)", ...(bt.train || {}) },
+      { name: "Проверка (1/3)", ...(bt.test || {}) },
+      { name: "Всё", ...(bt.all || {}) },
+    ], "Пакетов ещё нет.");
+
+    const scans = data.recentScans || [];
+    document.getElementById("scan-meta").textContent = `последние ${scans.length}`;
+    document.getElementById("scans").innerHTML = table([
+      { label: "Время", cell: (r) => hms(r.ts) },
+      { label: "Событие", cell: (r) => `<strong>${esc(r.title)}</strong><div class="muted small">${esc(r.event_slug)} · ${esc(r.kind)} · ${r.n_legs} исх.</div>` },
+      { label: "Ask / net", num: true, cell: (r) => `${px(r.raw_sum)} / ${px(r.net_sum)}` },
+      { label: "Полный", cell: (r) => r.complete ? "да" : "нет" },
+      { label: "Решение", cell: (r) => esc(reasonLabel(r.reason || r.decision)) },
+    ], scans, "Скан ещё не писал строки. Нужен цикл сервера или python -m app.bundle_arb once.");
+  } catch (err) {
+    document.getElementById("status-bar").innerHTML = `<span class="badge warn">Ошибка: ${esc(String(err).slice(0, 160))}</span>`;
+  } finally {
+    painting = false;
+  }
+}
+paint();
+setInterval(paint, 15000);
+</script>
+</body>
+</html>
