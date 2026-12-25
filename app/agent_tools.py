@@ -188,6 +188,18 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "dims": ["city", "trigger", "close_reason", "side"],
         "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
     },
+    "weather-no30": {
+        "title": "Weather (только No 0.30–0.80, бумага)", "db": "weather_no30.sqlite", "table": "paper_bets", "unit": "row",
+        "opened": "opened_at", "closed": "closed_at", "start": 75.0,
+        "dims": ["city", "trigger", "close_reason", "side"],
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+    },
+    "weather-no60": {
+        "title": "Weather (только No 0.60–0.85, бумага)", "db": "weather_no60.sqlite", "table": "paper_bets", "unit": "row",
+        "opened": "opened_at", "closed": "closed_at", "start": 75.0,
+        "dims": ["city", "trigger", "close_reason", "side"],
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+    },
     "weather": {
         "title": "Weather", "db": "weather.sqlite", "table": "paper_bets", "unit": "row",
         "opened": "opened_at", "closed": "closed_at", "dims": ["city", "trigger", "close_reason", "side"],

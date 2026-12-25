@@ -1798,6 +1798,62 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(s_ctrl["orders"][0]["limit_px"], 0.42)
         self.assertEqual(we.db_path_min30().name, "weather_min30.sqlite")
 
+    def test_no_only_paper_books_filter_side_and_corridor(self) -> None:
+        # Только No: no30 берёт No 0.60, no60 пропускает 0.60 и берёт 0.68–0.70; Yes не ставится нигде.
+        folder = Path(tempfile.mkdtemp())
+        store = we.WeatherStore(folder / "weather_no30.sqlite")
+        main_store = we.WeatherStore(folder / "weather.sqlite")
+        t0 = time.time()
+        base = {
+            "condition_id": "w-base", "event_key": "berlin:2026-12-24", "city": "Berlin", "city_key": "berlin",
+            "target_date": "2026-12-24", "unit": "C", "bucket_label": "5°C", "title": "Berlin 5°C?",
+            "yes_token": "ty1", "no_token": "tn1", "liq": 3000.0, "hours_left": 24.0,
+            "p_ens_yes": 0.30, "ens_mean": 5.0, "ens_std": 0.8, "ens_n": 120, "metar_max": None,
+            "yes_bid": 0.40, "yes_ask": 0.42, "no_bid": 0.58, "no_ask": 0.60,
+            "edge_yes": -0.12, "edge_no": 0.10,
+        }
+        yes_only = {
+            **base, "condition_id": "w-yes", "event_key": "london:2026-12-24", "city": "London", "city_key": "london",
+            "yes_bid": 0.42, "yes_ask": 0.44, "no_bid": 0.56, "no_ask": 0.58,
+            "p_ens_yes": 0.55, "edge_yes": 0.11, "edge_no": -0.10,
+        }
+        self.assertEqual(
+            store.process_cycle([yes_only], t0, px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX, allowed_sides=("No",))["placed"],
+            0,
+        )
+        self.assertEqual(
+            store.process_cycle([base], t0 + 1, px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX, allowed_sides=("No",))["placed"],
+            1,
+        )
+        only_no = we.WeatherStore(folder / "weather_no60.sqlite")
+        sample_no = {
+            **base, "condition_id": "w-no", "event_key": "rome:2026-12-24", "city": "Rome", "city_key": "rome",
+            "yes_bid": 0.40, "yes_ask": 0.42, "no_bid": 0.58, "no_ask": 0.60,
+        }
+        self.assertEqual(
+            only_no.process_cycle([sample_no], t0 + 2, px_min=we.NO60_PX_MIN, px_max=we.NO60_PX_MAX, allowed_sides=("No",))["placed"],
+            0,
+        )
+        sample_hi = {
+            **sample_no, "condition_id": "w-no-hi", "event_key": "paris:2026-12-24", "city": "Paris", "city_key": "paris",
+            "yes_bid": 0.30, "yes_ask": 0.32, "no_bid": 0.68, "no_ask": 0.70,
+            "p_ens_yes": 0.22, "edge_yes": -0.10, "edge_no": 0.08,
+        }
+        self.assertEqual(
+            only_no.process_cycle([sample_hi], t0 + 3, px_min=we.NO60_PX_MIN, px_max=we.NO60_PX_MAX, allowed_sides=("No",))["placed"],
+            1,
+        )
+        self.assertTrue(we.dashboard_summary(store.path)["control"])
+        self.assertEqual(we.dashboard_summary(store.path)["allowedSides"], ["No"])
+        self.assertEqual(we.dashboard_summary(only_no.path)["pxMin"], we.NO60_PX_MIN)
+        self.assertEqual(we.dashboard_summary(only_no.path)["pxMax"], we.NO60_PX_MAX)
+        self.assertEqual(we.db_path_no30().name, "weather_no30.sqlite")
+        self.assertEqual(we.db_path_no60().name, "weather_no60.sqlite")
+        # На main-базе Yes 0.42 по-прежнему ставится: правила основной книги не изменились.
+        self.assertEqual(main_store.process_cycle([yes_only], t0 + 4)["placed"], 1)
+        with main_store._connect(readonly=True) as conn:
+            self.assertEqual(conn.execute("select count(*) from paper_bets where city = 'Rome'").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

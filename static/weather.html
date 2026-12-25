@@ -45,6 +45,8 @@
     <a class="overview-link" href="/weather-live">реал погода</a>
     <a class="overview-link" href="/weather">бумага 0,15</a>
     <a class="overview-link" href="/weather-min30">бумага 0,30</a>
+    <a class="overview-link" href="/weather-no30">бумага No 0,30</a>
+    <a class="overview-link" href="/weather-no60">бумага No 0,60</a>
     <a class="overview-link" href="/momoney">окна</a>
     <a class="overview-link" href="/pfair">p_fair+</a>
     <a class="overview-link" href="/pinnacle">pinnacle</a>
@@ -128,8 +130,15 @@ const pct = (v) => {
 };
 const px = (v) => v == null ? "—" : Number(v).toFixed(3);
 const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
-const IS_MIN30 = location.pathname.startsWith("/weather-min30");
-const API_URL = IS_MIN30 ? "/api/weather-min30" : "/api/weather";
+const WEATHER_BOOK = location.pathname.startsWith("/weather-no60")
+  ? "no60"
+  : location.pathname.startsWith("/weather-no30")
+    ? "no30"
+    : location.pathname.startsWith("/weather-min30")
+      ? "min30"
+      : "main";
+const IS_CONTROL = WEATHER_BOOK !== "main";
+const API_URL = IS_CONTROL ? `/api/weather-${WEATHER_BOOK}` : "/api/weather";
 
 function moscowDate(time) {
   const sec = typeof time === "number" ? time : Math.floor(Date.UTC(time.year, (time.month || 1) - 1, time.day || 1) / 1000);
@@ -313,11 +322,31 @@ async function paint() {
   }
 }
 
-if (IS_MIN30) {
-  document.title = "Погодный ансамбль — бумага 0,30";
-  document.getElementById("page-title").textContent = "Погодный ансамбль — бумага 0,30 (контроль)";
-  document.getElementById("page-note").textContent = "Контрольная бумажная книга (weather_min30.sqlite): те же сигналы и правила, что у /weather, но вход только от 0,30 (как недельный фильтр реала LIVE_PX_MIN=0.30). Сравнение с бумагой 0,15 и Счётом 3 наглядно показывает вклад отсечения дешёвых входов. Живые ордера выключены.";
-  document.querySelectorAll("#edges-meta, #edges, #backtest").forEach((el) => { if (el) el.closest("article").style.display = "none"; });
+const BOOK_META = {
+  min30: {
+    title: "Погодный ансамбль — бумага 0,30",
+    heading: "Погодный ансамбль — бумага 0,30 (контроль)",
+    note: "Контрольная бумажная книга (weather_min30.sqlite): те же сигналы и правила, что у /weather, но вход только от 0,30 (как недельный фильтр реала LIVE_PX_MIN=0.30). Сравнение с бумагой 0,15 и Счётом 3 наглядно показывает вклад отсечения дешёвых входов. Живые ордера выключены.",
+  },
+  no30: {
+    title: "Погодный ансамбль — только No, 0,30–0,80",
+    heading: "Погодный ансамбль — только No, 0,30–0,80 (бумага)",
+    note: "Экспериментальная бумажная книга (weather_no30.sqlite): те же сигналы и правила, что у /weather-min30, но сторона только No, вход 0,30–0,80. Парное сравнение с min30 на одних город-днях показывает вклад Yes. Статистика с нуля, живые ордера выключены.",
+  },
+  no60: {
+    title: "Погодный ансамбль — только No, 0,60–0,85",
+    heading: "Погодный ансамбль — только No, 0,60–0,85 (бумага)",
+    note: "Экспериментальная бумажная книга (weather_no60.sqlite): те же сигналы, но сторона только No и коридор 0,60–0,85. Парное сравнение с no30 на одних город-днях показывает вклад узкого коридора. Статистика с нуля, живые ордера выключены.",
+  },
+};
+if (IS_CONTROL) {
+  const meta = BOOK_META[WEATHER_BOOK];
+  if (meta) {
+    document.title = meta.title;
+    document.getElementById("page-title").textContent = meta.heading;
+    document.getElementById("page-note").textContent = meta.note;
+  }
+  document.querySelectorAll("#edges-meta, #edges, #backtest, #providers").forEach((el) => { if (el) el.closest("article").style.display = "none"; });
 }
 
 paint().catch((e) => { document.getElementById("status-bar").textContent = String(e); });

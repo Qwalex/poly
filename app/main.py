@@ -873,7 +873,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/weather-min30", "/barrier", "/barrier-live", "/ai-paper") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/weather-min30", "/weather-no30", "/weather-no60", "/barrier", "/barrier-live", "/ai-paper") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -1006,6 +1006,8 @@ _DASHBOARD_TTL = {
     "barrier": 15.0,
     "weather": 15.0,
     "weather-min30": 15.0,
+    "weather-no30": 15.0,
+    "weather-no60": 15.0,
     "pinnacle": 15.0,
     "ai-paper": 15.0,
 }
@@ -1026,6 +1028,12 @@ def _dashboard_compute(name: str) -> dict:
     if name == "weather-min30":
         from app.weather_engine import dashboard_summary_min30
         return dashboard_summary_min30()
+    if name == "weather-no30":
+        from app.weather_engine import dashboard_summary_no30
+        return dashboard_summary_no30()
+    if name == "weather-no60":
+        from app.weather_engine import dashboard_summary_no60
+        return dashboard_summary_no60()
     if name == "pinnacle":
         from app.pinnacle_clv import dashboard_summary
         return dashboard_summary()
@@ -1145,6 +1153,26 @@ def weather_min30_page() -> HTMLResponse:
 @app.get("/api/weather-min30")
 async def weather_min30_state() -> dict:
     return await _dashboard_get("weather-min30")
+
+
+@app.get("/weather-no30")
+def weather_no30_page() -> HTMLResponse:
+    return _html_page("weather.html")
+
+
+@app.get("/api/weather-no30")
+async def weather_no30_state() -> dict:
+    return await _dashboard_get("weather-no30")
+
+
+@app.get("/weather-no60")
+def weather_no60_page() -> HTMLResponse:
+    return _html_page("weather.html")
+
+
+@app.get("/api/weather-no60")
+async def weather_no60_state() -> dict:
+    return await _dashboard_get("weather-no60")
 
 
 @app.get("/weather-live")

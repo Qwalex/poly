@@ -202,8 +202,43 @@ def db_path_min30() -> Path:
     return db_path().parent / "weather_min30.sqlite"
 
 
+def db_path_no30() -> Path:
+    """Третья бумажная книга: только No, вход 0.30–0.80 (контроль вклада Yes)."""
+    raw = (os.environ.get("WEATHER_NO30_DB") or "").strip()
+    if raw:
+        return Path(raw)
+    return db_path().parent / "weather_no30.sqlite"
+
+
+def db_path_no60() -> Path:
+    """Четвёртая бумажная книга: только No, коридор 0.60–0.85 (контроль коридора)."""
+    raw = (os.environ.get("WEATHER_NO60_DB") or "").strip()
+    if raw:
+        return Path(raw)
+    return db_path().parent / "weather_no60.sqlite"
+
+
 # Фильтр контрольной бумажной книги: те же сигналы/правила, но вход только >= 0.30 (как LIVE_PX_MIN реала).
 MIN30_PX_MIN = 0.30
+NO30_PX_MIN = 0.30
+NO30_PX_MAX = 0.80
+NO60_PX_MIN = 0.60
+NO60_PX_MAX = 0.85
+
+# Параметры контрольных книг по имени файла базы. Основная /weather в словарь не входит.
+CONTROL_BOOKS: dict[str, dict] = {
+    "weather_min30.sqlite": {"px_min": MIN30_PX_MIN, "px_max": PX_MAX, "sides": ("Yes", "No")},
+    "weather_no30.sqlite": {"px_min": NO30_PX_MIN, "px_max": NO30_PX_MAX, "sides": ("No",)},
+    "weather_no60.sqlite": {"px_min": NO60_PX_MIN, "px_max": NO60_PX_MAX, "sides": ("No",)},
+}
+
+
+def _book_params(target: Path) -> dict:
+    """Параметры бумажной книги по имени её базы (основная /weather — базовые правила)."""
+    book = CONTROL_BOOKS.get(Path(target).name)
+    if book:
+        return book
+    return {"px_min": PX_MIN, "px_max": PX_MAX, "sides": ("Yes", "No")}
 
 
 def _now_iso() -> str:
@@ -1678,10 +1713,19 @@ class WeatherStore:
             out[key] = [mean + z * std for z in z_grid]
         return out
 
-    def process_cycle(self, rows: list[dict], now: float, px_min: float | None = None) -> dict:
+    def process_cycle(
+        self,
+        rows: list[dict],
+        now: float,
+        px_min: float | None = None,
+        px_max: float | None = None,
+        allowed_sides: set[str] | tuple[str, ...] | list[str] | None = None,
+    ) -> dict:
         if not rows:
             return {"saved": 0, "filled": 0, "placed": 0, "stopped": 0}
         entry_px_min = float(PX_MIN if px_min is None else px_min)
+        entry_px_max = float(PX_MAX if px_max is None else px_max)
+        sides: set[str] | None = None if allowed_sides is None else {str(s) for s in allowed_sides}
         now_iso = _now_iso()
         filled = placed = stopped = 0
 
@@ -1761,6 +1805,12 @@ class WeatherStore:
                     conn.execute("update paper_orders set status = 'canceled', updated_at = ? where condition_id = ?", (now_iso, cid))
                     continue
                 side = ord_row["side"]
+                if sides is not None and str(side) not in sides:
+                    conn.execute(
+                        "update paper_orders set status = 'canceled', updated_at = ? where condition_id = ?",
+                        (now_iso, cid),
+                    )
+                    continue
                 p_side = snap["p_ens_yes"] if side == "Yes" else (1.0 - snap["p_ens_yes"])
                 bid = snap["yes_bid"] if side == "Yes" else snap["no_bid"]
                 ask = snap["yes_ask"] if side == "Yes" else snap["no_ask"]
@@ -1849,11 +1899,13 @@ class WeatherStore:
                     ("Yes", snap["p_ens_yes"], snap["yes_bid"], snap["yes_ask"]),
                     ("No", 1.0 - snap["p_ens_yes"], snap["no_bid"], snap["no_ask"]),
                 ):
+                    if sides is not None and side not in sides:
+                        continue
                     if side == "No" and active_city_no_cnt.get(ck_cur, 0) >= MAX_OPEN_NO_PER_CITY:
                         continue
                     if ask is None or bid is None:
                         continue
-                    if not (entry_px_min <= ask <= PX_MAX):
+                    if not (entry_px_min <= ask <= entry_px_max):
                         continue
                     ask_edge = p_side - ask
                     if ask_edge > MAX_EDGE_SANITY:
@@ -1865,7 +1917,7 @@ class WeatherStore:
                     else:
                         lim = _cents(min(bid, p_side - MAKER_MARGIN))
                         gap = p_side - lim
-                        if entry_px_min <= lim <= PX_MAX and gap >= MAKER_MARGIN - 1e-9 and gap <= MAKER_MAX_GAP + 1e-9 and 0.03 <= ask_edge <= MAX_EDGE_SANITY:
+                        if entry_px_min <= lim <= entry_px_max and gap >= MAKER_MARGIN - 1e-9 and gap <= MAKER_MAX_GAP + 1e-9 and 0.03 <= ask_edge <= MAX_EDGE_SANITY:
                             cand = (p_side - lim, "maker", side, p_side, lim)
                             if best is None or cand[0] > best[0]:
                                 best = cand
@@ -2862,9 +2914,10 @@ def compute_provider_quality(conn: sqlite3.Connection, now: float) -> list[dict]
 
 def dashboard_summary(path: Path | None = None, *, control: bool | None = None) -> dict:
     target = path or db_path()
+    book = _book_params(target)
     if control is None:
-        control = target.name == "weather_min30.sqlite"
-    cache_key = f"{'min30' if control else 'main'}:{target}"
+        control = target.name in CONTROL_BOOKS
+    cache_key = f"{target.name}:{target}"
     now = time.time()
     cached = _DASHBOARD_CACHE.get(cache_key)
     if cached is not None and (now - cached[0]) < _DASHBOARD_TTL:
@@ -2874,7 +2927,7 @@ def dashboard_summary(path: Path | None = None, *, control: bool | None = None) 
         cached = _DASHBOARD_CACHE.get(cache_key)
         if cached is not None and (now - cached[0]) < _DASHBOARD_TTL:
             return cached[1]
-        data = _build_dashboard_summary(target, now, control=bool(control))
+        data = _build_dashboard_summary(target, now, control=bool(control), book=book)
         _DASHBOARD_CACHE[cache_key] = (time.time(), data)
         return data
 
@@ -2884,14 +2937,28 @@ def dashboard_summary_min30() -> dict:
     return dashboard_summary(db_path_min30(), control=True)
 
 
-def _build_dashboard_summary(target: Path, now: float, *, control: bool = False) -> dict:
-    """Сводка бумажной книги. control=True — контрольная книга weather_min30 (те же сигналы, вход >= 0.30)."""
+def dashboard_summary_no30() -> dict:
+    """Сводка бумажной книги «только No, вход 0.30–0.80» (/weather-no30)."""
+    return dashboard_summary(db_path_no30(), control=True)
+
+
+def dashboard_summary_no60() -> dict:
+    """Сводка бумажной книги «только No, 0.60–0.85» (/weather-no60)."""
+    return dashboard_summary(db_path_no60(), control=True)
+
+
+def _build_dashboard_summary(target: Path, now: float, *, control: bool = False, book: dict | None = None) -> dict:
+    """Сводка бумажной книги. control=True — контрольная книга (своя база, свои px_min/px_max/стороны)."""
+    if book is None:
+        book = _book_params(target)
     if not target.exists():
         now_iso = _now_iso()
         return {
             "online": False, "lastTs": None, "ageSec": None,
             "totalEvents": 0, "totalBuckets": 0, "resolvedEvents": 0, "totalSnapshots": 0,
             "liveEdges": [], "byCity": [], "orders": [], "control": bool(control),
+            "pxMin": float(book["px_min"]), "pxMax": float(book["px_max"]),
+            "allowedSides": list(book["sides"]),
             "backtest": {"resolvedEvents": 0, "trainEvents": 0, "testEvents": 0, "minConfirm": MIN_CONFIRM, "ready": False, "strategies": []},
             "paper": {
                 "start": START_CASH, "cash": START_CASH, "equity": START_CASH, "stake": 2.0,
@@ -3024,8 +3091,9 @@ def _build_dashboard_summary(target: Path, now: float, *, control: bool = False)
             "resolvedEvents": res_ev,
             "totalSnapshots": tot_sn,
             "control": bool(control),
-            "pxMin": MIN30_PX_MIN if control else PX_MIN,
-            "pxMax": PX_MAX,
+            "pxMin": float(book["px_min"]),
+            "pxMax": float(book["px_max"]),
+            "allowedSides": list(book["sides"]),
             "liveEdges": live_edges,
             "byCity": by_city,
             "orders": orders,
@@ -3177,15 +3245,55 @@ def _self_check() -> None:
     assert ctrl.process_cycle([sample_ok], t0 + 1, px_min=MIN30_PX_MIN)["placed"] == 1
     ctrl_sum = dashboard_summary(ctrl.path, control=True)
     assert ctrl_sum["control"] and ctrl_sum["pxMin"] == MIN30_PX_MIN and len(ctrl_sum["orders"]) == 1
+    assert ctrl_sum["pxMax"] == PX_MAX and ctrl_sum["allowedSides"] == ["Yes", "No"]
     json.dumps(ctrl_sum, allow_nan=False)
 
+    # Только No: Yes-кандидат 0.42 в no30/no60 не ставится, No в коридоре 0.30–0.80 ставится только no30.
+    no30 = WeatherStore(folder / "weather_no30.sqlite")
+    no60 = WeatherStore(folder / "weather_no60.sqlite")
+    assert no30.process_cycle([sample_ok], t0, px_min=NO30_PX_MIN, px_max=NO30_PX_MAX, allowed_sides=("No",))["placed"] == 0
+    sample_no = {
+        **sample, "condition_id": "wc-no", "event_key": "berlin:2026-12-11", "city": "Berlin", "city_key": "berlin",
+        "yes_token": "ty3", "no_token": "tn3", "yes_bid": 0.40, "yes_ask": 0.42, "no_bid": 0.58, "no_ask": 0.60,
+        "p_ens_yes": 0.30, "edge_yes": -0.12, "edge_no": 0.10,
+    }
+    assert no30.process_cycle([sample_no], t0 + 1, px_min=NO30_PX_MIN, px_max=NO30_PX_MAX, allowed_sides=("No",))["placed"] == 1
+    assert no60.process_cycle([sample_no], t0 + 1, px_min=NO60_PX_MIN, px_max=NO60_PX_MAX, allowed_sides=("No",))["placed"] == 0
+    sample_no_hi = {
+        **sample_no, "condition_id": "wc-no-hi", "event_key": "rome:2026-12-11", "city": "Rome", "city_key": "rome",
+        "yes_token": "ty4", "no_token": "tn4", "yes_bid": 0.30, "yes_ask": 0.32, "no_bid": 0.68, "no_ask": 0.70,
+        "p_ens_yes": 0.22, "edge_yes": -0.10, "edge_no": 0.08,
+    }
+    assert no60.process_cycle([sample_no_hi], t0 + 2, px_min=NO60_PX_MIN, px_max=NO60_PX_MAX, allowed_sides=("No",))["placed"] == 1
+    with store._connect(readonly=True) as conn:
+        assert conn.execute("select count(*) from paper_bets").fetchone()[0] == 1
+        assert conn.execute("select count(*) from paper_bets where status = 'open'").fetchone()[0] == 0
+    no30_sum = dashboard_summary(no30.path, control=True)
+    no60_sum = dashboard_summary(no60.path, control=True)
+    assert no30_sum["control"] and no30_sum["pxMin"] == NO30_PX_MIN and no30_sum["pxMax"] == NO30_PX_MAX
+    assert no30_sum["allowedSides"] == ["No"] and no30_sum["orders"][0]["side"] == "No"
+    assert no60_sum["control"] and no60_sum["pxMin"] == NO60_PX_MIN and no60_sum["pxMax"] == NO60_PX_MAX
+    assert no60_sum["orders"][0]["limit_px"] == 0.68
+    json.dumps(no30_sum, allow_nan=False)
+    json.dumps(no60_sum, allow_nan=False)
 
-def run_min30_cycle(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -> dict:
-    """Один цикл контрольной бумажной книги «мин. вход 0.30» по готовым сигналам основного движка."""
+
+def run_control_cycle(
+    store: WeatherStore,
+    http: httpx.Client,
+    *,
+    px_min: float,
+    px_max: float | None = None,
+    allowed_sides: tuple[str, ...] | list[str] | set[str] | None = None,
+    do_resolve: bool = True,
+) -> dict:
+    """Один цикл контрольной бумажной книги по готовым сигналам основного движка."""
     now_ts = time.time()
     ts, rows = read_latest_signal_rows(db_path(), now_ts)
     if rows:
-        stats = store.process_cycle(rows, now_ts, px_min=MIN30_PX_MIN)
+        stats = store.process_cycle(
+            rows, now_ts, px_min=px_min, px_max=px_max, allowed_sides=allowed_sides
+        )
     else:
         stats = {"saved": 0, "filled": 0, "placed": 0, "stopped": 0}
     resolved = resolve_finished(http, store) if do_resolve else 0
@@ -3197,12 +3305,37 @@ def run_min30_cycle(store: WeatherStore, http: httpx.Client, do_resolve: bool = 
     return {"events": 0, "buckets": len(rows), "resolved": resolved, "sourceTs": ts, **stats}
 
 
+def run_min30_cycle(store: WeatherStore, http: httpx.Client, do_resolve: bool = True) -> dict:
+    """Один цикл контрольной бумажной книги «мин. вход 0.30» по готовым сигналам основного движка."""
+    return run_control_cycle(store, http, px_min=MIN30_PX_MIN, do_resolve=do_resolve)
+
+
+_CONTROL_CLI: dict[str, tuple[str, Path, dict]] = {
+    "collect-min30": ("weather_min30", db_path_min30(), {"px_min": MIN30_PX_MIN}),
+    "collect-no30": (
+        "weather_no30",
+        db_path_no30(),
+        {"px_min": NO30_PX_MIN, "px_max": NO30_PX_MAX, "allowed_sides": ("No",)},
+    ),
+    "collect-no60": (
+        "weather_no60",
+        db_path_no60(),
+        {"px_min": NO60_PX_MIN, "px_max": NO60_PX_MAX, "allowed_sides": ("No",)},
+    ),
+}
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     parser = argparse.ArgumentParser(description="Бумажный погодный ансамбль Open-Meteo + METAR")
-    parser.add_argument("cmd", nargs="?", default="status", choices=("collect", "collect-min30", "once", "status", "backtest"))
+    parser.add_argument(
+        "cmd",
+        nargs="?",
+        default="status",
+        choices=("collect", "collect-min30", "collect-no30", "collect-no60", "once", "status", "backtest"),
+    )
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
 
@@ -3211,23 +3344,34 @@ def main() -> None:
         print("weather_engine ok")
         return
 
-    if args.cmd == "collect-min30":
-        store = WeatherStore(db_path_min30())
-        log.info("старт контрольной книги weather_min30 (paper $%.0f, база %s, вход >= %.2f$)", START_CASH, store.path, MIN30_PX_MIN)
+    if args.cmd in _CONTROL_CLI:
+        label, path, params = _CONTROL_CLI[args.cmd]
+        store = WeatherStore(path)
+        log.info(
+            "старт контрольной книги %s (paper $%.0f, база %s, вход %.2f–%.2f, стороны %s)",
+            label, START_CASH, store.path, float(params["px_min"]), float(params.get("px_max") or PX_MAX),
+            "/".join(params.get("allowed_sides") or ("Yes", "No")),
+        )
         last_resolve = 0.0
         while True:
             t0 = time.time()
             do_res = (t0 - last_resolve) >= RESOLVE_INTERVAL
             try:
                 http = httpx.Client(timeout=20.0, headers={"User-Agent": "Mozilla/5.0"}, trust_env=False)
-                res = run_min30_cycle(store, http, do_resolve=do_res)
+                res = run_control_cycle(
+                    store, http,
+                    px_min=float(params["px_min"]),
+                    px_max=params.get("px_max"),
+                    allowed_sides=params.get("allowed_sides"),
+                    do_resolve=do_res,
+                )
                 http.close()
                 if do_res:
                     last_resolve = t0
-                log.info("цикл weather_min30: buckets=%d placed=%d filled=%d stopped=%d resolved=%d",
-                         res["buckets"], res["placed"], res["filled"], res["stopped"], res["resolved"])
+                log.info("цикл %s: buckets=%d placed=%d filled=%d stopped=%d resolved=%d",
+                         label, res["buckets"], res["placed"], res["filled"], res["stopped"], res["resolved"])
             except Exception:
-                log.warning("ошибка цикла weather_min30", exc_info=True)
+                log.warning("ошибка цикла %s", label, exc_info=True)
             time.sleep(max(15.0, POLL_INTERVAL - (time.time() - t0)))
 
     store = WeatherStore()

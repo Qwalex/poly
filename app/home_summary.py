@@ -1306,6 +1306,30 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
             ),
         ),
         (
+            "weather-no30",
+            lambda: _read_paper_engine(
+                "weather-no30",
+                "Погода — только No, 0,30–0,80",
+                "/weather-no30",
+                "Те же сигналы, что у min30 · сторона только No",
+                "Эксперимент: вклад Yes",
+                weather_engine.db_path_no30(),
+                weather_engine.START_CASH,
+            ),
+        ),
+        (
+            "weather-no60",
+            lambda: _read_paper_engine(
+                "weather-no60",
+                "Погода — только No, 0,60–0,85",
+                "/weather-no60",
+                "Те же сигналы · только No в узком коридоре",
+                "Эксперимент: вклад коридора",
+                weather_engine.db_path_no60(),
+                weather_engine.START_CASH,
+            ),
+        ),
+        (
             "barrier",
             lambda: _read_paper_engine(
                 "barrier",
