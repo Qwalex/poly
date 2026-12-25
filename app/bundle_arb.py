@@ -509,11 +509,26 @@ def clob_winner_token(http: Any, condition_id: str) -> str | None:
     return None
 
 
+def _schema_ready(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "select 1 from sqlite_master where type = 'table' and name = 'paper_account'"
+    ).fetchone()
+    if row is None:
+        return False
+    acc = conn.execute("select cash from paper_account where id = 1").fetchone()
+    return acc is not None
+
+
 def _cash_equity(conn: sqlite3.Connection) -> tuple[float, float]:
-    cash = float(conn.execute("select cash from paper_account where id = 1").fetchone()[0])
+    row = conn.execute("select cash from paper_account where id = 1").fetchone()
+    cash = float(row[0]) if row is not None else START_CASH
     locked = 0.0
-    for row in conn.execute("select shares from packages where status = 'open'"):
-        locked += float(row["shares"]) * 1.0
+    try:
+        open_rows = conn.execute("select shares from packages where status = 'open'")
+    except sqlite3.OperationalError:
+        return cash, cash
+    for item in open_rows:
+        locked += float(item["shares"]) * 1.0
     return cash, cash + locked
 
 
@@ -908,20 +923,23 @@ def dashboard_summary(path: Path | None = None) -> dict[str, Any]:
         "all": _bucket_ci_stats([]), "train": _bucket_ci_stats([]), "test": _bucket_ci_stats([]),
         "min_confirm": MIN_CONFIRM, "confirmed": False, "status": "ЭКСПЕРИМЕНТАЛЬНАЯ",
     }
+    empty = {
+        "online": False, "lastTs": None, "ageSec": None, "events": 0, "packages": 0, "enteredLast": 0,
+        "paper": {
+            "start": START_CASH, "cash": START_CASH, "equity": START_CASH, "locked": 0.0,
+            "closedPnl": 0.0, "feesPaid": 0.0, "wins": 0, "losses": 0,
+            "open": [], "closed": [], "curve": [],
+            "perf": compute_perf(START_CASH, 0.0, _now_iso()),
+        },
+        "evaluation": empty_eval,
+        "recentScans": [],
+    }
     if not target.exists():
-        return {
-            "online": False, "lastTs": None, "ageSec": None, "events": 0, "packages": 0, "enteredLast": 0,
-            "paper": {
-                "start": START_CASH, "cash": START_CASH, "equity": START_CASH, "locked": 0.0,
-                "closedPnl": 0.0, "feesPaid": 0.0, "wins": 0, "losses": 0,
-                "open": [], "closed": [], "curve": [],
-                "perf": compute_perf(START_CASH, 0.0, _now_iso()),
-            },
-            "evaluation": empty_eval,
-            "recentScans": [],
-        }
+        return empty
     conn = connect(target, readonly=True)
     try:
+        if not _schema_ready(conn):
+            return empty
         return summary(conn, time.time())
     finally:
         conn.close()

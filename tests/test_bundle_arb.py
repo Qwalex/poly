@@ -157,6 +157,21 @@ class BundleArbTests(unittest.TestCase):
         judged = ba.evaluate_package(pkg, quotes, books)
         self.assertEqual(judged["reason"], "thin_book")
 
+    def test_dashboard_survives_empty_sqlite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bundle_arb.sqlite"
+            path.write_bytes(b"")
+            empty = ba.dashboard_summary(path)
+            self.assertEqual(empty["paper"]["equity"], ba.START_CASH)
+            conn = ba.connect(path)
+            try:
+                conn.execute("create table paper_account (id integer primary key, cash real, started_at text)")
+                conn.commit()
+            finally:
+                conn.close()
+            half = ba.dashboard_summary(path)
+            self.assertEqual(half["paper"]["cash"], ba.START_CASH)
+
     def test_self_check(self):
         ba._self_check()
 
