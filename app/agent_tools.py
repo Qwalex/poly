@@ -200,6 +200,12 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "dims": ["city", "trigger", "close_reason", "side"],
         "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
     },
+    "weather-no": {
+        "title": "Weather (только No, вход ≥ 0.30, бумага)", "db": "weather_no.sqlite", "table": "paper_bets", "unit": "row",
+        "opened": "opened_at", "closed": "closed_at", "start": 75.0,
+        "dims": ["city", "trigger", "close_reason", "side"],
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+    },
     "weather": {
         "title": "Weather", "db": "weather.sqlite", "table": "paper_bets", "unit": "row",
         "opened": "opened_at", "closed": "closed_at", "dims": ["city", "trigger", "close_reason", "side"],

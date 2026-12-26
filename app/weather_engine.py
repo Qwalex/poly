@@ -5,6 +5,10 @@
 
 Режимы запуска:
   python app/weather_engine.py collect       # фоновый сбор и бумажная торговля каждые 5 мин
+  python app/weather_engine.py collect-min30 # контроль: вход от 0.30, обе стороны
+  python app/weather_engine.py collect-no30  # контроль: только No, 0.30–0.80
+  python app/weather_engine.py collect-no60  # контроль: только No, 0.60–0.85
+  python app/weather_engine.py collect-no    # контроль: только No, вход от 0.30 без потолка 0.80
   python app/weather_engine.py once          # один цикл + сводка
   python app/weather_engine.py status        # состояние базы и живые перекосы
   python app/weather_engine.py backtest      # проверка 2/3 -> 1/3 (единица = город-день)
@@ -218,18 +222,29 @@ def db_path_no60() -> Path:
     return db_path().parent / "weather_no60.sqlite"
 
 
+def db_path_no() -> Path:
+    """Пятая бумажная книга: только No, вход от 0.30 без потолка 0.80."""
+    raw = (os.environ.get("WEATHER_NO_DB") or "").strip()
+    if raw:
+        return Path(raw)
+    return db_path().parent / "weather_no.sqlite"
+
+
 # Фильтр контрольной бумажной книги: те же сигналы/правила, но вход только >= 0.30 (как LIVE_PX_MIN реала).
 MIN30_PX_MIN = 0.30
 NO30_PX_MIN = 0.30
 NO30_PX_MAX = 0.80
 NO60_PX_MIN = 0.60
 NO60_PX_MAX = 0.85
+NO_PX_MIN = 0.30
+NO_PX_MAX = 0.99  # без потолка 0.80; цена CLOB остаётся строго ниже 1
 
 # Параметры контрольных книг по имени файла базы. Основная /weather в словарь не входит.
 CONTROL_BOOKS: dict[str, dict] = {
     "weather_min30.sqlite": {"px_min": MIN30_PX_MIN, "px_max": PX_MAX, "sides": ("Yes", "No")},
     "weather_no30.sqlite": {"px_min": NO30_PX_MIN, "px_max": NO30_PX_MAX, "sides": ("No",)},
     "weather_no60.sqlite": {"px_min": NO60_PX_MIN, "px_max": NO60_PX_MAX, "sides": ("No",)},
+    "weather_no.sqlite": {"px_min": NO_PX_MIN, "px_max": NO_PX_MAX, "sides": ("No",)},
 }
 
 
@@ -2947,6 +2962,11 @@ def dashboard_summary_no60() -> dict:
     return dashboard_summary(db_path_no60(), control=True)
 
 
+def dashboard_summary_no() -> dict:
+    """Сводка бумажной книги «только No, вход от 0.30 без потолка 0.80» (/weather-no)."""
+    return dashboard_summary(db_path_no(), control=True)
+
+
 def _build_dashboard_summary(target: Path, now: float, *, control: bool = False, book: dict | None = None) -> dict:
     """Сводка бумажной книги. control=True — контрольная книга (своя база, свои px_min/px_max/стороны)."""
     if book is None:
@@ -3277,6 +3297,21 @@ def _self_check() -> None:
     json.dumps(no30_sum, allow_nan=False)
     json.dumps(no60_sum, allow_nan=False)
 
+    # Только No без потолка 0.80: дорогой No 0.86 ставится, тот же вход no30 пропускает; Yes не ставится.
+    no_open = WeatherStore(folder / "weather_no.sqlite")
+    sample_no_cap = {
+        **sample_no, "condition_id": "wc-no-cap", "event_key": "milan:2026-12-11", "city": "Milan", "city_key": "milan",
+        "yes_token": "ty5", "no_token": "tn5", "yes_bid": 0.12, "yes_ask": 0.14, "no_bid": 0.86, "no_ask": 0.88,
+        "p_ens_yes": 0.04, "edge_yes": -0.10, "edge_no": 0.08,
+    }
+    assert no30.process_cycle([sample_no_cap], t0 + 3, px_min=NO30_PX_MIN, px_max=NO30_PX_MAX, allowed_sides=("No",))["placed"] == 0
+    assert no_open.process_cycle([sample_ok], t0 + 3, px_min=NO_PX_MIN, px_max=NO_PX_MAX, allowed_sides=("No",))["placed"] == 0
+    assert no_open.process_cycle([sample_no_cap], t0 + 4, px_min=NO_PX_MIN, px_max=NO_PX_MAX, allowed_sides=("No",))["placed"] == 1
+    no_sum = dashboard_summary(no_open.path, control=True)
+    assert no_sum["control"] and no_sum["pxMin"] == NO_PX_MIN and no_sum["pxMax"] == NO_PX_MAX
+    assert no_sum["allowedSides"] == ["No"] and no_sum["orders"][0]["side"] == "No"
+    json.dumps(no_sum, allow_nan=False)
+
 
 def run_control_cycle(
     store: WeatherStore,
@@ -3322,6 +3357,11 @@ _CONTROL_CLI: dict[str, tuple[str, Path, dict]] = {
         db_path_no60(),
         {"px_min": NO60_PX_MIN, "px_max": NO60_PX_MAX, "allowed_sides": ("No",)},
     ),
+    "collect-no": (
+        "weather_no",
+        db_path_no(),
+        {"px_min": NO_PX_MIN, "px_max": NO_PX_MAX, "allowed_sides": ("No",)},
+    ),
 }
 
 
@@ -3334,7 +3374,7 @@ def main() -> None:
         "cmd",
         nargs="?",
         default="status",
-        choices=("collect", "collect-min30", "collect-no30", "collect-no60", "once", "status", "backtest"),
+        choices=("collect", "collect-min30", "collect-no30", "collect-no60", "collect-no", "once", "status", "backtest"),
     )
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()

@@ -6,8 +6,8 @@
 который каждые 5 минут обновляет бумажный weather_engine (та же модель и кэши).
 
 Исполнение:
-- только GTC post_only BUY лимитки (ALLOW_TAKER=False), коридор 0,15–0,80,
-  запас 8¢, потолок p − лимитка <= 24¢, фильтр 0,03 <= ask_edge <= 0,32;
+- только GTC post_only BUY лимитки (ALLOW_TAKER=False), сторона только No,
+  коридор 0,30–0,80, запас 8¢, потолок p − лимитка <= 24¢, фильтр 0,03 <= ask_edge <= 0,32;
 - отмена лимитки, если модель ушла от неё ближе 4¢, рынок закрывается (<3ч) или на паузе;
 - стоп-продажа FAK SELL при развороте ансамбля >= 15 п.п. и p_now <= bid − 4¢;
 - один филл CLOB (size_matched и лента) учитывается один раз; позиция и закрытые
@@ -84,6 +84,8 @@ MIN_STAKE_REAL = max(float(MIN_STAKE), float(we.MIN_STAKE))
 # входы < 0.30 в журнале реала (0/3, -$3.25), бумаги (0/5, -$7.80) и на тесте 1/3 (-54.3% ROI)
 # системно проигрывают. Бумага остаётся на we.PX_MIN=0.15 как контроль для парного сравнения.
 LIVE_PX_MIN = 0.30
+# С 2026-12-26 реал входит только в No: закрытые Yes 0/7. Открытые Yes не переписываются.
+LIVE_ALLOWED_SIDES = ("No",)
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED: set[str] = set()
@@ -1957,6 +1959,8 @@ class WeatherLiveBook:
                         hl = 0.0
                     if hl < we.CANCEL_HOURS_LEFT:
                         reason = f"окно закрывается (<{we.CANCEL_HOURS_LEFT:.0f} ч)"
+                    elif str(order.get("side") or "") not in LIVE_ALLOWED_SIDES:
+                        reason = "сторона больше не торгуется"
                     elif cancel_errors > 0 and self._latest_rows:
                         row = self._latest_rows.get(str(order["condition_id"]))
                         if row is None:
@@ -2219,6 +2223,8 @@ class WeatherLiveBook:
                         hl = 0.0
                     if hl < we.CANCEL_HOURS_LEFT:
                         reason = f"окно закрывается (<{we.CANCEL_HOURS_LEFT:.0f} ч)"
+                    elif str(order.get("side") or "") not in LIVE_ALLOWED_SIDES:
+                        reason = "сторона больше не торгуется"
                     else:
                         side = str(order["side"])
                         p_side = float(row["p_ens_yes"]) if side == "Yes" else (1.0 - float(row["p_ens_yes"]))
@@ -2299,6 +2305,8 @@ class WeatherLiveBook:
                         ("Yes", float(snap["p_ens_yes"]), snap.get("yes_bid"), snap.get("yes_ask")),
                         ("No", 1.0 - float(snap["p_ens_yes"]), snap.get("no_bid"), snap.get("no_ask")),
                     ):
+                        if side not in LIVE_ALLOWED_SIDES:
+                            continue
                         if side == "No" and active_city_no_cnt.get(ck_cur, 0) >= we.MAX_OPEN_NO_PER_CITY:
                             continue
                         if ask is None or bid is None:
@@ -2513,6 +2521,9 @@ class WeatherLiveBook:
                     or not (0 < float(bid_live) < 1) or not (0 < float(ask_live) < 1)
                 ):
                     events.append(f"place-skip {p['side']}: нет живого стакана")
+                    continue
+                if str(p.get("side") or "") not in LIVE_ALLOWED_SIDES:
+                    events.append(f"place-skip {p['side']}: сторона больше не торгуется")
                     continue
                 p_side = float(p["p_ens_placed"])
                 lim = we._cents(min(float(bid_live), p_side - we.MAKER_MARGIN))
@@ -2983,6 +2994,7 @@ class WeatherLiveBook:
                 "syncHealthy": bool(self.sync_healthy),
                 "pxMin": LIVE_PX_MIN,
                 "pxMax": we.PX_MAX,
+                "allowedSides": list(LIVE_ALLOWED_SIDES),
             },
         }
 

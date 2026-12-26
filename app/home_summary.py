@@ -1393,6 +1393,18 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
             ),
         ),
         (
+            "weather-no",
+            lambda: _read_paper_engine(
+                "weather-no",
+                "Погода — только No, вход ≥ 0,30",
+                "/weather-no",
+                "Те же сигналы · только No без потолка 0,80",
+                "Эксперимент: без верхней отсечки цены",
+                weather_engine.db_path_no(),
+                weather_engine.START_CASH,
+            ),
+        ),
+        (
             "barrier",
             lambda: _read_paper_engine(
                 "barrier",

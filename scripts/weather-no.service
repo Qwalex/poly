@@ -1,0 +1,13 @@
+[Unit]
+Description=Weather weather_no paper book (No only, entry >= 0.30, no 0.80 cap)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/docker exec poly-app-1 python3 /app/app/weather_engine.py collect-no
+Restart=always
+RestartSec=20
+
+[Install]
+WantedBy=multi-user.target

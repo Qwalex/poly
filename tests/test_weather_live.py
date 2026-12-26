@@ -32,8 +32,8 @@ class MockExecutor:
         self.keep_open = False
         # Живой стакан для перепроверки входа: токен -> {"bid", "ask"}.
         self.quotes: dict[str, dict] = {
-            "ty1": {"bid": 0.54, "ask": 0.57},
-            "tn1": {"bid": 0.43, "ask": 0.46},
+            "ty1": {"bid": 0.43, "ask": 0.46},
+            "tn1": {"bid": 0.54, "ask": 0.57},
         }
         self.token_balances: dict[str, float] = {}
         self.live_orders_list: list[dict] | None = None
@@ -145,9 +145,9 @@ class TestWeatherLiveBook(unittest.TestCase):
             "condition_id": "wc1", "event_key": "london:2026-12-11", "city": "London", "city_key": "london",
             "target_date": "2026-12-11", "unit": "C", "bucket_label": "12°C",
             "title": "London 12°C Dec 11?", "yes_token": "ty1", "no_token": "tn1", "liq": 3000.0,
-            "outcome": None, "ts": self.now, "p_ens_yes": 0.65, "ens_mean": 12.0, "ens_std": 0.8,
-            "ens_n": 120, "metar_max": None, "yes_bid": 0.54, "yes_ask": 0.57,
-            "no_bid": 0.43, "no_ask": 0.46, "edge_yes": 0.08, "edge_no": -0.11,
+            "outcome": None, "ts": self.now, "p_ens_yes": 0.35, "ens_mean": 12.0, "ens_std": 0.8,
+            "ens_n": 120, "metar_max": None, "yes_bid": 0.43, "yes_ask": 0.46,
+            "no_bid": 0.54, "no_ask": 0.57, "edge_yes": -0.11, "edge_no": 0.08,
         }
         row.update(over)
         return row
@@ -171,11 +171,11 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(res["placed"], 1)
         self.assertEqual(len(self.ex.open_orders), 1)
         oid, order = next(iter(self.ex.open_orders.items()))
-        self.assertEqual(order["token_id"], "ty1")
+        self.assertEqual(order["token_id"], "tn1")
         self.assertAlmostEqual(order["price"], 0.54)
         self.assertGreaterEqual(order["shares"], we.MIN_SHARES)
         db = self.book.summary()["openOrders"][0]
-        self.assertEqual(db["side"], "Yes")
+        self.assertEqual(db["side"], "No")
         self.assertEqual(db["order_id"], oid)
         self.assertAlmostEqual(db["limit_px"], 0.54)
 
@@ -188,9 +188,9 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
         })
-        self.ex.matched[oid.lower()] = {"shares": shares, "price": 0.54, "token_id": "ty1", "status": "MATCHED"}
+        self.ex.matched[oid.lower()] = {"shares": shares, "price": 0.54, "token_id": "tn1", "status": "MATCHED"}
         self.book.sync_orders_and_fills()
         open_rows = self.book.summary()["open"]
         self.assertEqual(len(open_rows), 1)
@@ -207,8 +207,8 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.book.set_enabled(True)
         self.book.apply_snapshot_cycle(self.rows, self.now)
         oid = next(iter(self.ex.open_orders))
-        # p_side Yes = 0.50 < limit 0.54 + 0.04 => отмена
-        self.rows[0] = self.make_row(p_ens_yes=0.50, yes_bid=0.44, yes_ask=0.47)
+        # p_side No = 0.50 < limit 0.54 + 0.04 => отмена
+        self.rows[0] = self.make_row(p_ens_yes=0.50, no_bid=0.44, no_ask=0.47)
         res = self.book.apply_snapshot_cycle(self.rows, self.now + 300)
         self.assertGreaterEqual(res["cancelled"], 1)
         self.assertIn(oid, self.ex.cancelled)
@@ -222,18 +222,18 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]),
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
             "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.ex.token_balances["ty1"] = float(order["shares"])
-        # разворот ансамбля: 0.65 -> 0.30, bid 0.40 <= 0.30? условие p_now <= bid - 0.04 => 0.30 <= 0.36 => стоп
-        self.rows[0] = self.make_row(p_ens_yes=0.30, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.12, edge_no=0.18)
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        self.ex.token_balances["tn1"] = float(order["shares"])
+        # разворот ансамбля: p_no 0.65 -> 0.30, bid 0.40; условие p_now <= bid - 0.04 => 0.30 <= 0.36 => стоп
+        self.rows[0] = self.make_row(p_ens_yes=0.70, no_bid=0.40, no_ask=0.42, edge_yes=0.18, edge_no=-0.12)
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
         res = self.book.apply_snapshot_cycle(self.rows, self.now + 300)
         self.assertEqual(res["stops"], 1)
         self.assertEqual(len(self.ex.fak_sells), 1)
-        self.assertEqual(self.ex.fak_sells[0]["token_id"], "ty1")
+        self.assertEqual(self.ex.fak_sells[0]["token_id"], "tn1")
         s = self.book.summary()
         self.assertEqual(s["open"], [])
         self.assertEqual(s["closedCount"], 1)
@@ -247,14 +247,14 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]),
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
             "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.ex.token_balances["ty1"] = float(order["shares"])
+        self.ex.token_balances["tn1"] = float(order["shares"])
         self.ex.sell_fill_shares = 2.0
-        self.rows[0] = self.make_row(p_ens_yes=0.30, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.12, edge_no=0.18)
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        self.rows[0] = self.make_row(p_ens_yes=0.70, no_bid=0.40, no_ask=0.42, edge_yes=0.18, edge_no=-0.12)
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
         self.book.apply_snapshot_cycle(self.rows, self.now + 300)
         open_rows = self.book.summary()["open"]
         self.assertEqual(len(open_rows), 1)
@@ -270,12 +270,12 @@ class TestWeatherLiveBook(unittest.TestCase):
             "condition_id": "wc1", "event_key": "london:2026-12-11", "city": "London", "city_key": "london",
             "target_date": "2026-12-11", "unit": "C", "bucket_label": "12°C",
             "title": "London 12°C Dec 11?", "yes_token": "ty1", "no_token": "tn1", "liq": 3000.0,
-            "hours_left": 24.0, "p_ens_yes": 0.65, "ens_mean": 12.0, "ens_std": 0.8, "ens_n": 120,
-            "metar_max": None, "yes_bid": 0.54, "yes_ask": 0.57, "no_bid": 0.43, "no_ask": 0.46,
-            "edge_yes": 0.08, "edge_no": -0.11,
+            "hours_left": 24.0, "p_ens_yes": 0.35, "ens_mean": 12.0, "ens_std": 0.8, "ens_n": 120,
+            "metar_max": None, "yes_bid": 0.43, "yes_ask": 0.46, "no_bid": 0.54, "no_ask": 0.57,
+            "edge_yes": -0.11, "edge_no": 0.08,
         }
         store.process_cycle([sample], self.now)
-        store.set_outcome("wc1", "Yes")
+        store.set_outcome("wc1", "No")
         book = wl.WeatherLiveBook(self.tmp / "weather_live.sqlite", executor=self.ex, source_path=source)
         book.set_enabled(True)
         book.apply_snapshot_cycle(self.rows, self.now)
@@ -284,7 +284,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]),
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
             "price": 0.54, "taker": False,
         })
         book.sync_orders_and_fills()
@@ -311,7 +311,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         book2 = wl.WeatherLiveBook(self.book.path, executor=restarted)
         restarted.matched[order["order_id"].lower()] = {
             "shares": 0.0, "price": float(order["limit_px"]),
-            "token_id": "ty1", "status": "LIVE",
+            "token_id": "tn1", "status": "LIVE",
         }
         book2.sync_orders_and_fills()
         self.assertEqual(len(book2.summary()["openOrders"]), 1)
@@ -407,12 +407,12 @@ class TestWeatherLiveBook(unittest.TestCase):
     def test_order_placed_from_fresh_book_and_skipped_when_book_moved(self) -> None:
         self.book.set_enabled(True)
         # Перед постановкой стакан уже ушёл: ask 0.70 выше коридора/порога ⇒ вход пропускается.
-        self.ex.quotes["ty1"] = {"bid": 0.50, "ask": 0.70}
+        self.ex.quotes["tn1"] = {"bid": 0.50, "ask": 0.70}
         res = self.book.apply_snapshot_cycle(self.rows, self.now)
         self.assertEqual(res["placed"], 0)
         self.assertEqual(self.ex.open_orders, {})
         # Свежий стакан чуть ниже снимка: лимитка пересчитана по живому bid, а не по 0.54 из снимка.
-        self.ex.quotes["ty1"] = {"bid": 0.52, "ask": 0.57}
+        self.ex.quotes["tn1"] = {"bid": 0.52, "ask": 0.57}
         res2 = self.book.apply_snapshot_cycle(self.rows, self.now + 10)
         self.assertEqual(res2["placed"], 1)
         oid, order = next(iter(self.ex.open_orders.items()))
@@ -422,7 +422,7 @@ class TestWeatherLiveBook(unittest.TestCase):
 
     def test_live_token_balance_blocks_duplicate_entry(self) -> None:
         self.book.set_enabled(True)
-        self.ex.token_balances["ty1"] = 5.0
+        self.ex.token_balances["tn1"] = 5.0
         res = self.book.apply_snapshot_cycle(self.rows, self.now)
         self.assertEqual(res["placed"], 0)
         self.assertEqual(self.ex.open_orders, {})
@@ -461,9 +461,9 @@ class TestWeatherLiveBook(unittest.TestCase):
             "condition_id": "wc1", "event_key": "london:2026-12-11", "city": "London", "city_key": "london",
             "target_date": "2026-12-11", "unit": "C", "bucket_label": "12°C",
             "title": "London 12°C Dec 11?", "yes_token": "ty1", "no_token": "tn1", "liq": 3000.0,
-            "hours_left": 24.0, "p_ens_yes": 0.65, "ens_mean": 12.0, "ens_std": 0.8, "ens_n": 120,
-            "metar_max": None, "yes_bid": 0.54, "yes_ask": 0.57, "no_bid": 0.43, "no_ask": 0.46,
-            "edge_yes": 0.08, "edge_no": -0.11,
+            "hours_left": 24.0, "p_ens_yes": 0.35, "ens_mean": 12.0, "ens_std": 0.8, "ens_n": 120,
+            "metar_max": None, "yes_bid": 0.43, "yes_ask": 0.46, "no_bid": 0.54, "no_ask": 0.57,
+            "edge_yes": -0.11, "edge_no": 0.08,
         }
         store.process_cycle([sample], time.time())
         book = wl.WeatherLiveBook(self.tmp / "wl2.sqlite", executor=self.ex, source_path=source)
@@ -475,7 +475,7 @@ class TestWeatherLiveBook(unittest.TestCase):
     def test_conditional_zero_does_not_abort_stop(self) -> None:
         # get_balance_allowance(CONDITIONAL) на _3 отдаёт 0 даже при открытой позиции:
         # стоп не должен падать в «на кошельке нет акций», а продавать по книге.
-        self.ex.token_balances["ty1"] = 0.0
+        self.ex.token_balances["tn1"] = 0.0
         self.book.set_enabled(1)
         self.book.apply_snapshot_cycle(self.rows, self.now)
         oid = next(iter(self.ex.open_orders))
@@ -483,12 +483,12 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]),
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
             "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.rows[0] = self.make_row(p_ens_yes=0.30, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.12, edge_no=0.18)
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        self.rows[0] = self.make_row(p_ens_yes=0.70, no_bid=0.40, no_ask=0.42, edge_yes=0.18, edge_no=-0.12)
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
         res = self.book.apply_snapshot_cycle(self.rows, self.now + 300)
         self.assertEqual(res["stops"], 1)
         self.assertEqual(len(self.ex.fak_sells), 1)
@@ -503,14 +503,14 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]),
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
             "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
         # На кошельке меньше шаров, чем в книге: продаём только фактический баланс.
-        self.ex.token_balances["ty1"] = 3.0
-        self.rows[0] = self.make_row(p_ens_yes=0.30, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.12, edge_no=0.18)
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        self.ex.token_balances["tn1"] = 3.0
+        self.rows[0] = self.make_row(p_ens_yes=0.70, no_bid=0.40, no_ask=0.42, edge_yes=0.18, edge_no=-0.12)
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
         res = self.book.apply_snapshot_cycle(self.rows, self.now + 300)
         self.assertEqual(res["stops"], 1)
         self.assertEqual(len(self.ex.fak_sells), 1)
@@ -638,30 +638,30 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]),
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
             "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.rows[0] = self.make_row(p_ens_yes=0.30, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.12, edge_no=0.18)
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        self.rows[0] = self.make_row(p_ens_yes=0.70, no_bid=0.40, no_ask=0.42, edge_yes=0.18, edge_no=-0.12)
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
         self.ex.sell_fail = True
-        self.ex.token_balances["ty1"] = float(order["shares"])
-        pos = {"token_id": "ty1", "p_now": 0.30, "bid": 0.40}
+        self.ex.token_balances["tn1"] = float(order["shares"])
+        pos = {"token_id": "tn1", "p_now": 0.30, "bid": 0.40}
         for i in range(wl.STOP_MAX_FAILURES):
             self.book._stop_attempt_at.clear()
             out = self.book._execute_stop(pos, self.now + i)
             self.assertFalse(out.get("stopped"))
         self.assertTrue(any("не исполняется" in m and "5" in m for m in self.sent))
         # После N неудач стоп на паузе: новых FAK-вызовов нет.
-        self.assertEqual(self.book._stop_failures["ty1"], wl.STOP_MAX_FAILURES)
+        self.assertEqual(self.book._stop_failures["tn1"], wl.STOP_MAX_FAILURES)
         calls_before = len(self.book._exec().fak_sells)
         self.book._stop_attempt_at.clear()
         self.book._execute_stop(pos, self.now + 100)
-        self.assertEqual(self.book._stop_failures["ty1"], wl.STOP_MAX_FAILURES)
+        self.assertEqual(self.book._stop_failures["tn1"], wl.STOP_MAX_FAILURES)
         self.assertEqual(len(self.book._exec().fak_sells), calls_before)
         # Успешный стоп после сброса счётчика снова работает.
         self.ex.sell_fail = False
-        self.book._stop_failures.pop("ty1", None)
+        self.book._stop_failures.pop("tn1", None)
         self.book._stop_attempt_at.clear()
         ok = self.book._execute_stop(pos, self.now + 200)
         self.assertTrue(ok.get("stopped"))
@@ -694,13 +694,13 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]),
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
             "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.ex.token_balances["ty1"] = float(order["shares"])
-        # Живой bid уже упал на 20+ центов, а p_ens из последнего снимка ещё 0.65 (не развернулся).
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        self.ex.token_balances["tn1"] = float(order["shares"])
+        # Живой bid уже упал на 20+ центов, а p_ens стороны из последнего снимка ещё 0.65 (не развернулся).
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
         res = self.book.refresh_marks_and_risk(self.now + 30)
         self.assertEqual(res["stops"], 0)
         self.assertEqual(res["priceReviews"], 1)
@@ -778,10 +778,10 @@ class TestWeatherLiveBook(unittest.TestCase):
     def test_fresh_book_recalculates_shares_and_stake(self) -> None:
         # Снимок дал bid=0.42, но живой bid упал до 0.34: лимитка пересчитывается по живой книге.
         row = self.make_row(
-            p_ens_yes=0.50, yes_bid=0.42, yes_ask=0.45,
-            no_bid=0.55, no_ask=0.58, edge_yes=0.05, edge_no=-0.03,
+            p_ens_yes=0.50, yes_bid=0.55, yes_ask=0.58,
+            no_bid=0.42, no_ask=0.45, edge_yes=-0.03, edge_no=0.05,
         )
-        self.ex.quotes["ty1"] = {"bid": 0.34, "ask": 0.36}
+        self.ex.quotes["tn1"] = {"bid": 0.34, "ask": 0.36}
         self.book.set_enabled(True)
         res = self.book.apply_snapshot_cycle([row], self.now)
         self.assertEqual(res["placed"], 1)
@@ -797,10 +797,10 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(wl.LIVE_PX_MIN, 0.30)
         self.assertEqual(we.PX_MIN, 0.15)
         cheap = self.make_row(
-            p_ens_yes=0.35, yes_bid=0.25, yes_ask=0.27,
-            no_bid=0.73, no_ask=0.75, edge_yes=0.08, edge_no=-0.10,
+            p_ens_yes=0.65, yes_bid=0.73, yes_ask=0.75,
+            no_bid=0.25, no_ask=0.27, edge_yes=-0.10, edge_no=0.08,
         )
-        self.ex.quotes["ty1"] = {"bid": 0.20, "ask": 0.22}
+        self.ex.quotes["tn1"] = {"bid": 0.20, "ask": 0.22}
         self.book.set_enabled(True)
         res = self.book.apply_snapshot_cycle([cheap], self.now)
         self.assertEqual(res["placed"], 0)
@@ -808,6 +808,19 @@ class TestWeatherLiveBook(unittest.TestCase):
         s = self.book.summary()
         self.assertEqual(s["meta"]["pxMin"], 0.30)
         self.assertEqual(s["meta"]["pxMax"], 0.80)
+        self.assertEqual(s["meta"]["allowedSides"], ["No"])
+
+    def test_yes_entry_is_skipped_when_live_is_no_only(self) -> None:
+        self.assertEqual(wl.LIVE_ALLOWED_SIDES, ("No",))
+        yes_row = self.make_row(
+            p_ens_yes=0.65, yes_bid=0.54, yes_ask=0.57,
+            no_bid=0.43, no_ask=0.46, edge_yes=0.08, edge_no=-0.11,
+        )
+        self.ex.quotes["ty1"] = {"bid": 0.54, "ask": 0.57}
+        self.book.set_enabled(True)
+        res = self.book.apply_snapshot_cycle([yes_row], self.now)
+        self.assertEqual(res["placed"], 0)
+        self.assertEqual(self.ex.open_orders, {})
 
     def test_partial_stop_preserves_entry_price_in_closed_slice(self) -> None:
         self.book.set_enabled(True)
@@ -817,14 +830,14 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]),
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
             "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.ex.token_balances["ty1"] = float(order["shares"])
+        self.ex.token_balances["tn1"] = float(order["shares"])
         self.ex.sell_fill_shares = 2.0
-        self.rows[0] = self.make_row(p_ens_yes=0.30, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.12, edge_no=0.18)
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        self.rows[0] = self.make_row(p_ens_yes=0.70, no_bid=0.40, no_ask=0.42, edge_yes=0.18, edge_no=-0.12)
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
         self.book.apply_snapshot_cycle(self.rows, self.now + 300)
         closed = self.book.summary()["closed"][0]
         self.assertAlmostEqual(float(closed["price"]), 0.54, places=2)
@@ -837,7 +850,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         order = self.book.summary()["openOrders"][0]
         shares = float(order["shares"])
         # Лента сделок ещё пуста, но get_order уже вернул полный size_matched.
-        self.ex.matched[oid.lower()] = {"shares": shares, "price": 0.54, "token_id": "ty1", "status": "MATCHED"}
+        self.ex.matched[oid.lower()] = {"shares": shares, "price": 0.54, "token_id": "tn1", "status": "MATCHED"}
         self.book.sync_orders_and_fills()
         s = self.book.summary()
         self.assertEqual(s["openOrders"], [])
@@ -940,13 +953,13 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
         # Стоп в минус: продаём по 0.30, кошелёк заметно меньше стартового бюджета 40.
-        self.ex.token_balances["ty1"] = shares
-        self.rows[0] = self.make_row(p_ens_yes=0.20, yes_bid=0.30, yes_ask=0.32, edge_yes=-0.12, edge_no=0.18)
-        self.ex.quotes["ty1"] = {"bid": 0.30, "ask": 0.32}
+        self.ex.token_balances["tn1"] = shares
+        self.rows[0] = self.make_row(p_ens_yes=0.80, no_bid=0.30, no_ask=0.32, edge_yes=0.18, edge_no=-0.12)
+        self.ex.quotes["tn1"] = {"bid": 0.30, "ask": 0.32}
         self.book.apply_snapshot_cycle(self.rows, self.now + 300)
         self.book.refresh_wallet()
         s = self.book.summary()
@@ -958,7 +971,7 @@ class TestWeatherLiveBook(unittest.TestCase):
             condition_id="wc2", event_key="paris:2026-12-11", city="Paris", city_key="paris",
             yes_token="ty2", no_token="tn2",
         )
-        self.ex.quotes["ty2"] = {"bid": 0.54, "ask": 0.57}
+        self.ex.quotes["tn2"] = {"bid": 0.54, "ask": 0.57}
         res = self.book.apply_snapshot_cycle([row2], self.now + 600)
         self.assertEqual(res["placed"], 1)
 
@@ -975,12 +988,12 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
         saved_fetch = wl._fetch_resolution
         try:
-            wl._fetch_resolution = lambda cid: {"ty1": 1.0, "tn1": 0.0}
+            wl._fetch_resolution = lambda cid: {"ty1": 0.0, "tn1": 1.0}
             self.assertEqual(self.book.settle_open_positions(self.now + 60), 1)
         finally:
             wl._fetch_resolution = saved_fetch
@@ -992,7 +1005,7 @@ class TestWeatherLiveBook(unittest.TestCase):
             condition_id="wc2", event_key="paris:2026-12-11", city="Paris", city_key="paris",
             yes_token="ty2", no_token="tn2",
         )
-        self.ex.quotes["ty2"] = {"bid": 0.54, "ask": 0.57}
+        self.ex.quotes["tn2"] = {"bid": 0.54, "ask": 0.57}
         res = self.book.apply_snapshot_cycle([row2], self.now + 120)
         self.assertEqual(res["placed"], 1)
 
@@ -1011,7 +1024,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.book._match_checked[oid.lower()] = time.time()
         # Отмена ордера: в момент отмены биржа отдала полный size_matched.
         self.ex.matched[oid.lower()] = {
-            "shares": shares, "price": 0.54, "token_id": "ty1", "status": "MATCHED",
+            "shares": shares, "price": 0.54, "token_id": "tn1", "status": "MATCHED",
         }
         cancelled = self.book.cancel_all_open_orders("test old order cancel")
         self.assertEqual(cancelled, 1)
@@ -1042,19 +1055,19 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.ex.token_balances["ty1"] = shares
+        self.ex.token_balances["tn1"] = shares
         self.ex.sell_fail = True
-        stop_row = self.make_row(p_ens_yes=0.25, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.17, edge_no=0.17)
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        stop_row = self.make_row(p_ens_yes=0.75, no_bid=0.40, no_ask=0.42, edge_yes=0.17, edge_no=-0.17)
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
         t = self.now + 300
         for _ in range(wl.STOP_MAX_FAILURES):
             self.book._stop_attempt_at.clear()
             self.book.apply_snapshot_cycle([stop_row], t)
             t += 120
-        self.assertIn("ty1", self.book._stop_paused_until)
+        self.assertIn("tn1", self.book._stop_paused_until)
         # Пока пауза не истекла — продажа не выполняется даже при починенном FAK.
         self.ex.sell_fail = False
         self.book._stop_attempt_at.clear()
@@ -1062,7 +1075,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(res_paused["stops"], 0)
         self.assertEqual(len(self.ex.fak_sells), 0)
         # Сдвигаем паузу в прошлое (истёк STOP_PAUSE_SEC): стоп автоматически возобновляется и закрывает позицию.
-        self.book._stop_paused_until["ty1"] = time.time() - 1.0
+        self.book._stop_paused_until["tn1"] = time.time() - 1.0
         self.book._stop_attempt_at.clear()
         res_resumed = self.book.apply_snapshot_cycle([stop_row], t + wl.STOP_PAUSE_SEC + 10)
         self.assertEqual(res_resumed["stops"], 1)
@@ -1110,18 +1123,18 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.ex.token_balances["ty1"] = shares
-        # Обновляем позицию снимком с пустым стаканом (yes_bid=None, yes_ask=None), но обвалившимся p_ens_yes.
+        self.ex.token_balances["tn1"] = shares
+        # Обновляем позицию снимком с пустым стаканом, но обвалившимся p_ens стороны.
         empty_book_row = self.make_row(
-            p_ens_yes=0.25, yes_bid=None, yes_ask=None, no_bid=None, no_ask=None, edge_yes=None, edge_no=None,
+            p_ens_yes=0.75, yes_bid=None, yes_ask=None, no_bid=None, no_ask=None, edge_yes=None, edge_no=None,
         )
         self.book.apply_snapshot_cycle([empty_book_row], self.now + 300)
         pos = self.book.summary()["open"][0]
         self.assertAlmostEqual(float(pos["p_ens_now"]), 0.25, places=4)
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
         # В risk_only передаём rows=[] — стоп должен сработать по сохранённому p_ens_now=0.25 и живому bid=0.40.
         res = self.book.apply_snapshot_cycle([], self.now + 600, risk_only=True)
         self.assertEqual(res["stops"], 1)
@@ -1136,13 +1149,13 @@ class TestWeatherLiveBook(unittest.TestCase):
         part_sh = round(float(order["shares"]) * 0.6, 4)
         self.ex.fills_to_return.append({
             "fill_key": f"part:{oid}", "trade_id": "part", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": part_sh, "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": part_sh, "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.ex.token_balances["ty1"] = part_sh
+        self.ex.token_balances["tn1"] = part_sh
         self.assertEqual(len(self.book.summary()["openOrders"]), 1)
-        stop_row = self.make_row(p_ens_yes=0.20, yes_bid=0.40, yes_ask=0.42, edge_yes=-0.22, edge_no=0.22)
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": 0.42}
+        stop_row = self.make_row(p_ens_yes=0.80, no_bid=0.40, no_ask=0.42, edge_yes=0.22, edge_no=-0.22)
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
         res = self.book.apply_snapshot_cycle([stop_row], self.now + 300)
         self.assertEqual(res["stops"], 1)
         self.assertIn(oid, self.ex.cancelled)
@@ -1340,12 +1353,12 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": float(order["shares"]), "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]), "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
         saved_fetch = wl._fetch_resolution
         try:
-            wl._fetch_resolution = lambda cid: {"ty1": 1.0, "tn1": 0.0}
+            wl._fetch_resolution = lambda cid: {"ty1": 0.0, "tn1": 1.0}
             self.book.settle_open_positions(self.now + 60)
         finally:
             wl._fetch_resolution = saved_fetch
@@ -1420,7 +1433,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         with self.book._lock, self.book._connect() as conn:
             conn.execute("update live_orders set shares = 10.0, stake = 5.40 where order_id = ?", (oid,))
         # Шаг 1: get_order увидел частичный size_matched = 4.0, лента ещё пуста.
-        self.ex.matched[oid.lower()] = {"shares": 4.0, "price": 0.54, "token_id": "ty1", "status": "LIVE"}
+        self.ex.matched[oid.lower()] = {"shares": 4.0, "price": 0.54, "token_id": "tn1", "status": "LIVE"}
         self.book.sync_orders_and_fills()
         s1 = self.book.summary()
         self.assertEqual(len(s1["open"]), 1)
@@ -1429,7 +1442,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         # Шаг 2: доезжает этот же трейд на 4.0 в ленте get_trades -> дубля нет, остаётся 4.0!
         self.ex.fills_to_return.append({
             "fill_key": f"tr1:{oid}:0", "trade_id": "tr1", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": 4.0, "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": 4.0, "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
         s2 = self.book.summary()
@@ -1438,9 +1451,9 @@ class TestWeatherLiveBook(unittest.TestCase):
         # Шаг 3: приходит новый реальный частичный трейд на 3.0 -> итого ровно 7.0 (не 10 и не 11!).
         self.ex.fills_to_return.append({
             "fill_key": f"tr2:{oid}:0", "trade_id": "tr2", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": 3.0, "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": 3.0, "price": 0.54, "taker": False,
         })
-        self.ex.matched[oid.lower()] = {"shares": 7.0, "price": 0.54, "token_id": "ty1", "status": "LIVE"}
+        self.ex.matched[oid.lower()] = {"shares": 7.0, "price": 0.54, "token_id": "tn1", "status": "LIVE"}
         self.book.sync_orders_and_fills()
         s3 = self.book.summary()
         self.assertAlmostEqual(float(s3["open"][0]["shares"]), 7.0, places=4)
@@ -1459,11 +1472,11 @@ class TestWeatherLiveBook(unittest.TestCase):
         for idx, (city, ck) in enumerate([("London", "london"), ("Paris", "paris"), ("Berlin", "berlin")], start=1):
             ty = f"ty_{idx}"
             tn = f"tn_{idx}"
-            self.ex.quotes[ty] = {"bid": 0.70, "ask": 0.72}
+            self.ex.quotes[tn] = {"bid": 0.70, "ask": 0.72}
             rows.append(self.make_row(
                 condition_id=f"c_{idx}", event_key=f"{ck}:2026-12-11", city=city, city_key=ck,
-                yes_token=ty, no_token=tn, p_ens_yes=0.80, yes_bid=0.70, yes_ask=0.72,
-                no_bid=0.28, no_ask=0.30, edge_yes=0.08, edge_no=-0.10,
+                yes_token=ty, no_token=tn, p_ens_yes=0.20, yes_bid=0.28, yes_ask=0.30,
+                no_bid=0.70, no_ask=0.72, edge_yes=-0.10, edge_no=0.08,
             ))
         res = self.book.apply_snapshot_cycle(rows, self.now)
         self.assertEqual(res["placed"], 2)
@@ -1480,17 +1493,17 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.ex.token_balances["ty1"] = shares
+        self.ex.token_balances["tn1"] = shares
         # Обновляем p_ens_now на просаженное значение без bid (пустой снимок).
         self.book.apply_snapshot_cycle(
-            [self.make_row(p_ens_yes=0.25, yes_bid=None, yes_ask=None, no_bid=None, no_ask=None)],
+            [self.make_row(p_ens_yes=0.75, yes_bid=None, yes_ask=None, no_bid=None, no_ask=None)],
             self.now + 300,
         )
         # Живой стакан CLOB односторонний: bid=0.40, ask=None.
-        self.ex.quotes["ty1"] = {"bid": 0.40, "ask": None}
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": None}
         res = self.book.refresh_marks_and_risk(self.now + 315)
         self.assertEqual(res["stops"], 1)
         self.assertEqual(self.book.summary()["open"], [])
@@ -1505,12 +1518,12 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.open_orders.pop(oid)
         self.ex.fills_to_return.append({
             "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
-            "token_id": "ty1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
+            "token_id": "tn1", "side": "BUY", "shares": shares, "price": 0.54, "taker": False,
         })
         self.book.sync_orders_and_fills()
-        self.ex.token_balances["ty1"] = shares
-        stale_row = self.make_row(p_ens_yes=0.25, yes_bid=0.40, yes_ask=0.42)
-        self.ex.quotes["ty1"] = {}
+        self.ex.token_balances["tn1"] = shares
+        stale_row = self.make_row(p_ens_yes=0.75, no_bid=0.40, no_ask=0.42)
+        self.ex.quotes["tn1"] = {}
         res = self.book.apply_snapshot_cycle([stale_row], self.now + 900, risk_only=True)
         self.assertEqual(res["stops"], 0)
         self.assertEqual(len(self.ex.fak_sells), 0)
@@ -1532,7 +1545,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.fills_to_return = []
         self.ex.last_trades_ok = False
         self.ex.matched[oid.lower()] = {
-            "shares": shares, "price": 0.54, "token_id": "ty1", "status": "MATCHED",
+            "shares": shares, "price": 0.54, "token_id": "tn1", "status": "MATCHED",
         }
         self.book._match_checked[oid.lower()] = time.time()
         self.sent.clear()
@@ -1558,7 +1571,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.ex.fills_to_return = []
         self.ex.last_trades_ok = False
         self.ex.matched[oid.lower()] = {
-            "shares": shares, "price": 0.54, "token_id": "ty1", "status": "MATCHED",
+            "shares": shares, "price": 0.54, "token_id": "tn1", "status": "MATCHED",
         }
         self.book._match_checked[oid.lower()] = time.time()
 
@@ -1705,7 +1718,7 @@ class TestWeatherLiveBook(unittest.TestCase):
                     city=city, city_key=ck, yes_token=f"ty{idx}", no_token=f"tn{idx}",
                 )
             )
-            self.ex.quotes[f"ty{idx}"] = {"bid": 0.54, "ask": 0.57}
+            self.ex.quotes[f"tn{idx}"] = {"bid": 0.54, "ask": 0.57}
         res = self.book.apply_snapshot_cycle(rows, self.now)
         # 4 заявки по ~2.70 $ = ~10.80 $ (> 6 $ от старого budget=30, но <= 24 $ от 120 $).
         self.assertEqual(res["placed"], 4)
@@ -1849,10 +1862,46 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(we.dashboard_summary(only_no.path)["pxMax"], we.NO60_PX_MAX)
         self.assertEqual(we.db_path_no30().name, "weather_no30.sqlite")
         self.assertEqual(we.db_path_no60().name, "weather_no60.sqlite")
+        self.assertEqual(we.db_path_no().name, "weather_no.sqlite")
         # На main-базе Yes 0.42 по-прежнему ставится: правила основной книги не изменились.
         self.assertEqual(main_store.process_cycle([yes_only], t0 + 4)["placed"], 1)
         with main_store._connect(readonly=True) as conn:
             self.assertEqual(conn.execute("select count(*) from paper_bets where city = 'Rome'").fetchone()[0], 0)
+
+    def test_no_open_paper_book_takes_expensive_no_without_yes(self) -> None:
+        folder = Path(tempfile.mkdtemp())
+        no30 = we.WeatherStore(folder / "weather_no30.sqlite")
+        no_open = we.WeatherStore(folder / "weather_no.sqlite")
+        t0 = time.time()
+        expensive = {
+            "condition_id": "w-exp", "event_key": "milan:2026-12-24", "city": "Milan", "city_key": "milan",
+            "target_date": "2026-12-24", "unit": "C", "bucket_label": "9°C", "title": "Milan 9°C?",
+            "yes_token": "tye", "no_token": "tne", "liq": 3000.0, "hours_left": 24.0,
+            "p_ens_yes": 0.04, "ens_mean": 5.0, "ens_std": 0.8, "ens_n": 120, "metar_max": None,
+            "yes_bid": 0.12, "yes_ask": 0.14, "no_bid": 0.86, "no_ask": 0.88,
+            "edge_yes": -0.10, "edge_no": 0.08,
+        }
+        yes_only = {
+            **expensive, "condition_id": "w-yes2", "event_key": "paris:2026-12-24", "city": "Paris", "city_key": "paris",
+            "yes_bid": 0.42, "yes_ask": 0.44, "no_bid": 0.56, "no_ask": 0.58,
+            "p_ens_yes": 0.55, "edge_yes": 0.11, "edge_no": -0.10,
+        }
+        self.assertEqual(
+            no30.process_cycle([expensive], t0, px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX, allowed_sides=("No",))["placed"],
+            0,
+        )
+        self.assertEqual(
+            no_open.process_cycle([yes_only], t0, px_min=we.NO_PX_MIN, px_max=we.NO_PX_MAX, allowed_sides=("No",))["placed"],
+            0,
+        )
+        self.assertEqual(
+            no_open.process_cycle([expensive], t0 + 1, px_min=we.NO_PX_MIN, px_max=we.NO_PX_MAX, allowed_sides=("No",))["placed"],
+            1,
+        )
+        summary = we.dashboard_summary(no_open.path)
+        self.assertEqual(summary["allowedSides"], ["No"])
+        self.assertEqual(summary["pxMin"], we.NO_PX_MIN)
+        self.assertEqual(summary["pxMax"], we.NO_PX_MAX)
 
 
 if __name__ == "__main__":

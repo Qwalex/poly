@@ -47,6 +47,7 @@
     <a class="overview-link" href="/weather-min30">бумага 0,30</a>
     <a class="overview-link" href="/weather-no30">бумага No 0,30</a>
     <a class="overview-link" href="/weather-no60">бумага No 0,60</a>
+    <a class="overview-link" href="/weather-no">бумага No ≥ 0,30</a>
     <a class="overview-link" href="/momoney">окна</a>
     <a class="overview-link" href="/pfair">p_fair+</a>
     <a class="overview-link" href="/pinnacle">pinnacle</a>
@@ -134,9 +135,11 @@ const WEATHER_BOOK = location.pathname.startsWith("/weather-no60")
   ? "no60"
   : location.pathname.startsWith("/weather-no30")
     ? "no30"
-    : location.pathname.startsWith("/weather-min30")
-      ? "min30"
-      : "main";
+    : location.pathname === "/weather-no" || location.pathname.startsWith("/weather-no?")
+      ? "no"
+      : location.pathname.startsWith("/weather-min30")
+        ? "min30"
+        : "main";
 const IS_CONTROL = WEATHER_BOOK !== "main";
 const API_URL = IS_CONTROL ? `/api/weather-${WEATHER_BOOK}` : "/api/weather";
 
@@ -337,6 +340,11 @@ const BOOK_META = {
     title: "Погодный ансамбль — только No, 0,60–0,85",
     heading: "Погодный ансамбль — только No, 0,60–0,85 (бумага)",
     note: "Экспериментальная бумажная книга (weather_no60.sqlite): те же сигналы, но сторона только No и коридор 0,60–0,85. Парное сравнение с no30 на одних город-днях показывает вклад узкого коридора. Статистика с нуля, живые ордера выключены.",
+  },
+  no: {
+    title: "Погодный ансамбль — только No, вход ≥ 0,30",
+    heading: "Погодный ансамбль — только No, вход ≥ 0,30 (бумага)",
+    note: "Экспериментальная бумажная книга (weather_no.sqlite): те же сигналы и правила, что у /weather-no30, но сторона только No, вход от 0,30 без потолка 0,80. Парное сравнение с no30 на одних город-днях показывает вклад верхней отсечки цены. Статистика с нуля, живые ордера выключены.",
   },
 };
 if (IS_CONTROL) {
