@@ -876,7 +876,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/weather-min30", "/weather-no30", "/weather-no60", "/barrier", "/barrier-live", "/ai-paper", "/bundle") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/weather-min30", "/weather-no30", "/weather-no60", "/barrier", "/barrier-no40", "/barrier-dip40", "/barrier-live", "/ai-paper", "/bundle") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -1007,6 +1007,8 @@ _DASHBOARD_TTL = {
     "pfair": 5.0,
     "copy": 5.0,
     "barrier": 15.0,
+    "barrier-no40": 15.0,
+    "barrier-dip40": 15.0,
     "weather": 15.0,
     "weather-min30": 15.0,
     "weather-no30": 15.0,
@@ -1026,6 +1028,12 @@ def _dashboard_compute(name: str) -> dict:
     if name == "barrier":
         from app.barrier_engine import dashboard_summary
         return dashboard_summary()
+    if name == "barrier-no40":
+        from app.barrier_engine import dashboard_summary_no40
+        return dashboard_summary_no40()
+    if name == "barrier-dip40":
+        from app.barrier_engine import dashboard_summary_dip40
+        return dashboard_summary_dip40()
     if name == "weather":
         from app.weather_engine import dashboard_summary
         return dashboard_summary()
@@ -1236,6 +1244,26 @@ def barrier_page() -> HTMLResponse:
 @app.get("/api/barrier")
 async def barrier_state() -> dict:
     return await _dashboard_get("barrier")
+
+
+@app.get("/barrier-no40")
+def barrier_no40_page() -> HTMLResponse:
+    return _html_page("barrier.html")
+
+
+@app.get("/api/barrier-no40")
+async def barrier_no40_state() -> dict:
+    return await _dashboard_get("barrier-no40")
+
+
+@app.get("/barrier-dip40")
+def barrier_dip40_page() -> HTMLResponse:
+    return _html_page("barrier.html")
+
+
+@app.get("/api/barrier-dip40")
+async def barrier_dip40_state() -> dict:
+    return await _dashboard_get("barrier-dip40")
 
 
 @app.get("/barrier-live")

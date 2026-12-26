@@ -210,6 +210,18 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "dims": ["asset", "horizon", "trigger", "close_reason", "side"],
         "cost": "stake", "value": "shares * COALESCE(mark, entry_px)", "start": 75.0,
     },
+    "barrier-no40": {
+        "title": "Barrier (только No, вход ≥ 0.40, бумага)", "db": "barrier_no40.sqlite", "table": "paper_bets", "unit": "row",
+        "opened": "opened_at", "closed": "closed_at", "start": 75.0,
+        "dims": ["asset", "horizon", "trigger", "close_reason", "side"],
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+    },
+    "barrier-dip40": {
+        "title": "Barrier (только dip-No, вход ≥ 0.40, бумага)", "db": "barrier_dip40.sqlite", "table": "paper_bets", "unit": "row",
+        "opened": "opened_at", "closed": "closed_at", "start": 75.0,
+        "dims": ["asset", "horizon", "trigger", "close_reason", "side"],
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+    },
     "ai-paper": {
         "title": "AI Politics (paper)", "db": "ai_paper.sqlite", "table": "paper_bets", "unit": "row",
         "opened": "opened_at", "closed": "closed_at", "dims": ["side", "trigger", "close_reason", "outcome"],
@@ -560,6 +572,8 @@ def freshness() -> dict[str, Any]:
         ("copytrade (бумага)", "copytrade.sqlite"),
         ("weather (бумага)", "weather.sqlite"),
         ("barrier (бумага)", "barrier.sqlite"),
+        ("barrier-no40 (бумага)", "barrier_no40.sqlite"),
+        ("barrier-dip40 (бумага)", "barrier_dip40.sqlite"),
         ("pinnacle (бумага)", "pinnacle_clv.sqlite"),
         ("ai-paper (бумага)", "ai_paper.sqlite"),
         ("bundle (бумага)", "bundle_arb.sqlite"),
@@ -1859,7 +1873,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "strategy": {"type": "string", "description": "Ключ из audit_strategies: live, live-2, live-3, barrier-live, weather-live, pinnacle-live, copy, momoney, pfair, pfair-live, momoney-live, pinnacle, weather, barrier, ai-paper, bundle."},
+                    "strategy": {"type": "string", "description": "Ключ из audit_strategies: live, live-2, live-3, barrier-live, weather-live, pinnacle-live, copy, momoney, pfair, pfair-live, momoney-live, pinnacle, weather, barrier, barrier-no40, barrier-dip40, ai-paper, bundle."},
                     "days": {"type": "number", "description": "Необязательно: последние N дней."},
                     "limit": {"type": "integer", "description": "Сколько худших групп показать (по умолчанию 5)."},
                 },

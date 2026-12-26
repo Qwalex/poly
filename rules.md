@@ -101,7 +101,14 @@
 - **Кошелёк `_3`** закреплён за реальным погодным ансамблем (`weather_live`). `momoney_live` и архивный `live_copy_2` на нём не запускаются; в `app/main.py` цикл `momoney_live_loop` не создаётся, страница/API `/momoney-live` остаются дашбордом/архивом.
 - **`pfair_live`** остаётся на `_2`, при включении проверяет активные книги на том же суффиксе.
 
+## Бумажные барьеры Deribit IV (`/barrier`, `barrier.sqlite`, `app/barrier_engine.py`)
+
+Контрольная книга `/barrier` не меняется: Yes/No, коридор 0,12–0,82, мейкер `ask <= L` или `bid < L`. Реал `/barrier-live` по-прежнему читает её снимки.
+
+- **Две новые бумажные книги (с 2026-12-26):** `barrier_no40.sqlite` (`/barrier-no40`, `python app/barrier_engine.py collect-no40`) — те же сигналы, только **No**, вход **от 0,40**; `barrier_dip40.sqlite` (`/barrier-dip40`, `collect-dip40`) — только **dip**, только **No**, вход **от 0,40**. Мейкер контрольных книг исполняется только по `ask <= L`. Банк 75 $, статистика с нуля, живые ордера не отправляют, снимок берут из `barrier.sqlite`. Парное сравнение: `/barrier` vs no40 — вклад дешёвого входа и Yes; no40 vs dip40 — вклад reach-No. Обе экспериментальные, реал Счёта 2 не меняют.
+
 ## Реальный Deribit IV (`/barrier-live`, `barrier_live.sqlite`, `app/barrier_live.py`)
+
 
 Реальная торговля той же стратегией, что у бумажного `/barrier`, на Polymarket CLOB V2, кошелёк **Счёта 2** (ключи `_2`). Стартовала 23.12.2026 со статистикой с нуля в собственной базе `barrier_live.sqlite`; бумажный `barrier.sqlite` и `live_copy_3.sqlite` (архив) не смешиваются.
 

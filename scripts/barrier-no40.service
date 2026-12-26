@@ -1,0 +1,13 @@
+[Unit]
+Description=Barrier barrier_no40 paper book (No only, entry >= 0.40)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/docker exec poly-app-1 python3 /app/app/barrier_engine.py collect-no40
+Restart=always
+RestartSec=20
+
+[Install]
+WantedBy=multi-user.target

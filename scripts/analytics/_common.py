@@ -110,6 +110,18 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "opened": "opened_at", "closed": "closed_at", "start": 100.0,
         "dims": ["asset", "horizon", "trigger", "close_reason", "side"],
     },
+    "barrier-no40": {
+        "title": "Barrier (только No, вход ≥ 0.40, бумага)", "db": "barrier_no40.sqlite", "table": "paper_bets", "unit": "row",
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+        "opened": "opened_at", "closed": "closed_at", "start": 75.0,
+        "dims": ["asset", "horizon", "trigger", "close_reason", "side"],
+    },
+    "barrier-dip40": {
+        "title": "Barrier (только dip-No, вход ≥ 0.40, бумага)", "db": "barrier_dip40.sqlite", "table": "paper_bets", "unit": "row",
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+        "opened": "opened_at", "closed": "closed_at", "start": 75.0,
+        "dims": ["asset", "horizon", "trigger", "close_reason", "side"],
+    },
     "ai-paper": {
         "title": "AI Politics (paper)", "db": "ai_paper.sqlite", "table": "paper_bets", "unit": "row",
         "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",

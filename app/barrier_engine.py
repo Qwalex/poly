@@ -6,6 +6,8 @@
 
 Режимы запуска:
   python app/barrier_engine.py collect       # фоновый сбор и бумажная торговля каждые 3 мин
+  python app/barrier_engine.py collect-no40  # контроль: только No, вход от 0.40
+  python app/barrier_engine.py collect-dip40 # контроль: только dip-No, вход от 0.40
   python app/barrier_engine.py once          # один цикл + сводка
   python app/barrier_engine.py status        # состояние базы и живые перекосы
   python app/barrier_engine.py backtest      # проверка 2/3 -> 1/3 (единица = актив-экспирация-направление)
@@ -54,6 +56,8 @@ STAKE_PCT = 0.02
 MIN_LIQ = 2000.0
 PX_MIN = 0.12
 PX_MAX = 0.82
+NO40_PX_MIN = 0.40
+DIP40_PX_MIN = 0.40
 MAKER_MARGIN = 0.05
 MAKER_CANCEL_MARGIN = 0.02
 TAKER_EDGE = 0.08
@@ -81,6 +85,51 @@ def db_path() -> Path:
     if volume.is_dir():
         return volume / "barrier.sqlite"
     return Path(__file__).resolve().parent.parent / "data" / "barrier.sqlite"
+
+
+def db_path_no40() -> Path:
+    """Бумажная книга: только No, вход от 0.40."""
+    raw = (os.environ.get("BARRIER_NO40_DB") or "").strip()
+    if raw:
+        return Path(raw)
+    return db_path().parent / "barrier_no40.sqlite"
+
+
+def db_path_dip40() -> Path:
+    """Бумажная книга: только dip-No, вход от 0.40."""
+    raw = (os.environ.get("BARRIER_DIP40_DB") or "").strip()
+    if raw:
+        return Path(raw)
+    return db_path().parent / "barrier_dip40.sqlite"
+
+
+CONTROL_BOOKS: dict[str, dict] = {
+    "barrier_no40.sqlite": {
+        "px_min": NO40_PX_MIN,
+        "allowed_sides": ("No",),
+        "allowed_directions": ("reach", "dip"),
+        "maker_fill": "ask",
+    },
+    "barrier_dip40.sqlite": {
+        "px_min": DIP40_PX_MIN,
+        "allowed_sides": ("No",),
+        "allowed_directions": ("dip",),
+        "maker_fill": "ask",
+    },
+}
+
+
+def _hours_left(snap: dict, now: float) -> float:
+    raw = snap.get("hours_left")
+    if raw is not None:
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            pass
+    exp = snap.get("expiry_ts")
+    if exp is None:
+        return 0.0
+    return (float(exp) - now) / 3600.0
 
 
 def _now_iso() -> str:
@@ -491,15 +540,29 @@ class BarrierStore:
             (_now_iso(), round(cash, 4), round(eq, 4)),
         )
 
-    def process_cycle(self, rows: list[dict], now: float) -> dict:
+    def process_cycle(
+        self,
+        rows: list[dict],
+        now: float,
+        *,
+        px_min: float | None = None,
+        allowed_sides: tuple[str, ...] | list[str] | None = None,
+        allowed_directions: tuple[str, ...] | list[str] | None = None,
+        maker_fill: str = "bid",
+    ) -> dict:
         if not rows:
             return {"saved": 0, "filled": 0, "placed": 0}
         now_iso = _now_iso()
         filled = placed = 0
+        px_floor = PX_MIN if px_min is None else float(px_min)
+        sides = tuple(allowed_sides) if allowed_sides else ("Yes", "No")
+        directions = tuple(allowed_directions) if allowed_directions else ("reach", "dip")
+        honest_maker = str(maker_fill or "bid").lower() == "ask"
 
         with self._connect() as conn:
             by_cid: dict[str, dict] = {}
             for r in rows:
+                r["hours_left"] = _hours_left(r, now)
                 cid = r["condition_id"]
                 by_cid[cid] = r
                 conn.execute(
@@ -548,9 +611,10 @@ class BarrierStore:
                 bid = snap["yes_bid"] if side == "Yes" else snap["no_bid"]
                 ask = snap["yes_ask"] if side == "Yes" else snap["no_ask"]
                 lim = float(ord_row["limit_px"])
-                if now > float(ord_row["placed_at"]) + 1e-6 and (
-                    (ask is not None and ask <= lim + 1e-9) or (bid is not None and bid < lim - 1e-9)
-                ):
+                maker_hit = ask is not None and ask <= lim + 1e-9
+                if not honest_maker:
+                    maker_hit = maker_hit or (bid is not None and bid < lim - 1e-9)
+                if now > float(ord_row["placed_at"]) + 1e-6 and maker_hit:
                     cash, _eq = self._balances(conn)
                     stake = min(float(ord_row["stake"]), _cents(cash))
                     shares = stake / lim
@@ -596,7 +660,14 @@ class BarrierStore:
             )
             for snap in candidates:
                 cid = snap["condition_id"]
-                if cid in existing_bet_cids or cid in open_order_cids or snap["horizon"] not in TRADE_HORIZONS or snap["liq"] < MIN_LIQ or snap["hours_left"] < 2.0:
+                if (
+                    cid in existing_bet_cids
+                    or cid in open_order_cids
+                    or snap["horizon"] not in TRADE_HORIZONS
+                    or snap["liq"] < MIN_LIQ
+                    or snap["hours_left"] < 2.0
+                    or snap.get("direction") not in directions
+                ):
                     continue
                 cash, equity = self._balances(conn)
                 if cash + 1e-9 < MIN_STAKE or total_open >= equity * MAX_TOTAL_EXPOSURE_PCT:
@@ -607,7 +678,9 @@ class BarrierStore:
                     ("Yes", snap["p_fair_yes"], snap["yes_bid"], snap["yes_ask"]),
                     ("No", 1.0 - snap["p_fair_yes"], snap["no_bid"], snap["no_ask"]),
                 ):
-                    if ask is None or bid is None or not (PX_MIN <= ask <= PX_MAX):
+                    if side not in sides:
+                        continue
+                    if ask is None or bid is None or not (px_floor <= ask <= PX_MAX):
                         continue
                     dv = directional_view(snap["direction"], side)
                     if dir_stake.get((snap["asset"], dv), 0.0) >= equity * MAX_DIR_EXPOSURE_PCT:
@@ -621,7 +694,7 @@ class BarrierStore:
                             best = cand
                     else:
                         lim = _cents(min(bid, p_side - MAKER_MARGIN))
-                        if PX_MIN <= lim <= PX_MAX and (p_side - lim) >= MAKER_MARGIN - 1e-9 and 0.02 <= ask_edge <= MAX_EDGE_SANITY:
+                        if px_floor <= lim <= PX_MAX and (p_side - lim) >= MAKER_MARGIN - 1e-9 and 0.02 <= ask_edge <= MAX_EDGE_SANITY:
                             cand = (p_side - lim, "maker", side, dv, p_side, lim)
                             if best is None or cand[0] > best[0]:
                                 best = cand
@@ -1074,6 +1147,126 @@ def dashboard_summary(path: Path | None = None) -> dict:
         conn.close()
 
 
+def dashboard_summary_no40() -> dict:
+    return dashboard_summary(db_path_no40())
+
+
+def dashboard_summary_dip40() -> dict:
+    return dashboard_summary(db_path_dip40())
+
+
+def read_latest_signal_rows(source_path: Path | None = None, now: float | None = None) -> tuple[float | None, list[dict]]:
+    """Последний снимок каждого нерешённого рынка из основной barrier.sqlite."""
+    path = Path(source_path) if source_path else db_path()
+    if not path.exists():
+        return None, []
+    now_ts = time.time() if now is None else float(now)
+    conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("pragma query_only=ON")
+        raw = conn.execute(
+            """select m.condition_id, m.asset, m.direction, m.strike, m.horizon,
+                      m.expiry_ts, m.expiry_date, m.title, m.yes_token, m.no_token, m.liq,
+                      s.ts, s.spot, s.iv, s.p_fair_yes,
+                      s.yes_bid, s.yes_ask, s.no_bid, s.no_ask, s.edge_yes, s.edge_no
+               from markets m
+               join snapshots s on s.id = (
+                   select s2.id from snapshots s2
+                   where s2.condition_id = m.condition_id
+                   order by s2.id desc limit 1
+               )
+               where (m.outcome is null or m.outcome = '')"""
+        ).fetchall()
+    except Exception:
+        log.warning("barrier control: не удалось прочитать %s", path, exc_info=True)
+        return None, []
+    finally:
+        conn.close()
+    rows = []
+    for r in raw:
+        item = dict(r)
+        item["hours_left"] = _hours_left(item, now_ts)
+        rows.append(item)
+    ts = max((_finite(r.get("ts")) or 0.0) for r in rows) if rows else None
+    return (ts if ts and ts > 0 else None), rows
+
+
+def sync_outcomes_from_source(store: "BarrierStore", source_path: Path | None = None) -> int:
+    """Закрывает бумажные ставки контрольной книги по исходам основной barrier.sqlite."""
+    path = Path(source_path) if source_path else db_path()
+    if not path.exists():
+        return 0
+    src = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True, timeout=10)
+    src.row_factory = sqlite3.Row
+    try:
+        src.execute("pragma query_only=ON")
+        resolved = {
+            r["condition_id"]: r["outcome"]
+            for r in src.execute("select condition_id, outcome from markets where outcome in ('Yes','No','void')")
+        }
+    finally:
+        src.close()
+    n = 0
+    with store._connect(readonly=True) as conn:
+        pending = [
+            r["condition_id"]
+            for r in conn.execute(
+                """select condition_id from paper_bets where status = 'open'
+                   union
+                   select condition_id from markets where outcome is null or outcome = ''"""
+            )
+        ]
+    for cid in pending:
+        outcome = resolved.get(cid)
+        if outcome:
+            store.set_outcome(cid, outcome)
+            n += 1
+    return n
+
+
+def run_control_cycle(
+    store: "BarrierStore",
+    *,
+    px_min: float,
+    allowed_sides: tuple[str, ...] | list[str],
+    allowed_directions: tuple[str, ...] | list[str],
+    maker_fill: str = "ask",
+    do_resolve: bool = True,
+    source_path: Path | None = None,
+) -> dict:
+    """Один цикл контрольной книги по готовым снимкам основного barrier.sqlite."""
+    now_ts = time.time()
+    ts, rows = read_latest_signal_rows(source_path, now_ts)
+    if rows:
+        stats = store.process_cycle(
+            rows,
+            now_ts,
+            px_min=px_min,
+            allowed_sides=allowed_sides,
+            allowed_directions=allowed_directions,
+            maker_fill=maker_fill,
+        )
+    else:
+        stats = {"saved": 0, "filled": 0, "placed": 0}
+    resolved = sync_outcomes_from_source(store, source_path) if do_resolve else 0
+    return {"markets": len(rows), "resolved": resolved, "sourceTs": ts, **stats}
+
+
+_CONTROL_CLI: dict[str, tuple[str, Path, dict]] = {
+    "collect-no40": (
+        "barrier_no40",
+        db_path_no40(),
+        CONTROL_BOOKS["barrier_no40.sqlite"],
+    ),
+    "collect-dip40": (
+        "barrier_dip40",
+        db_path_dip40(),
+        CONTROL_BOOKS["barrier_dip40.sqlite"],
+    ),
+}
+
+
 def _self_check() -> None:
     import tempfile
 
@@ -1108,13 +1301,74 @@ def _self_check() -> None:
     assert s["paper"]["wins"] == 1 and s["paper"]["equity"] > START_CASH
     json.dumps(s, allow_nan=False)
 
+    # 3. Контрольные книги: только No, цена от 0.40, dip-only, честный филл ask <= L
+    no40 = BarrierStore(folder / "barrier_no40.sqlite")
+    cheap_no = {
+        **row, "condition_id": "bc2", "direction": "dip", "strike": 45000.0,
+        "p_fair_yes": 0.70, "yes_bid": 0.62, "yes_ask": 0.64, "no_bid": 0.34, "no_ask": 0.36,
+        "edge_yes": 0.06, "edge_no": -0.06,
+    }
+    r_skip = no40.process_cycle(
+        [cheap_no], t0, px_min=NO40_PX_MIN, allowed_sides=("No",), maker_fill="ask",
+    )
+    assert r_skip["placed"] == 0 and r_skip["filled"] == 0
+    yes_edge = {
+        **row, "condition_id": "bc3", "p_fair_yes": 0.80,
+        "yes_bid": 0.50, "yes_ask": 0.52, "no_bid": 0.46, "no_ask": 0.48,
+        "edge_yes": 0.28, "edge_no": -0.28,
+    }
+    r_yes = no40.process_cycle(
+        [yes_edge], t0, px_min=NO40_PX_MIN, allowed_sides=("No",), maker_fill="ask",
+    )
+    assert r_yes["placed"] == 0 and r_yes["filled"] == 0
+    good_no = {
+        **row, "condition_id": "bc4", "direction": "dip", "strike": 45000.0,
+        "p_fair_yes": 0.35, "yes_bid": 0.40, "yes_ask": 0.42, "no_bid": 0.56, "no_ask": 0.58,
+        "edge_yes": -0.07, "edge_no": 0.07,
+    }
+    r_place = no40.process_cycle(
+        [good_no], t0, px_min=NO40_PX_MIN, allowed_sides=("No",), maker_fill="ask",
+    )
+    assert r_place["placed"] == 1 and r_place["filled"] == 0
+    r_bid_only = no40.process_cycle(
+        [{**good_no, "no_bid": 0.54, "no_ask": 0.57}], t0 + 180,
+        px_min=NO40_PX_MIN, allowed_sides=("No",), maker_fill="ask",
+    )
+    assert r_bid_only["filled"] == 0
+    r_ask = no40.process_cycle(
+        [{**good_no, "no_bid": 0.54, "no_ask": 0.55}], t0 + 360,
+        px_min=NO40_PX_MIN, allowed_sides=("No",), maker_fill="ask",
+    )
+    assert r_ask["filled"] == 1
+    dip40 = BarrierStore(folder / "barrier_dip40.sqlite")
+    reach_no = {
+        **row, "condition_id": "bc5", "direction": "reach",
+        "p_fair_yes": 0.35, "yes_bid": 0.40, "yes_ask": 0.42, "no_bid": 0.56, "no_ask": 0.58,
+        "edge_yes": -0.07, "edge_no": 0.07,
+    }
+    r_reach = dip40.process_cycle(
+        [reach_no], t0, px_min=DIP40_PX_MIN, allowed_sides=("No",),
+        allowed_directions=("dip",), maker_fill="ask",
+    )
+    assert r_reach["placed"] == 0 and r_reach["filled"] == 0
+    r_dip = dip40.process_cycle(
+        [{**good_no, "condition_id": "bc6"}], t0,
+        px_min=DIP40_PX_MIN, allowed_sides=("No",), allowed_directions=("dip",), maker_fill="ask",
+    )
+    assert r_dip["placed"] == 1
+    assert db_path_no40().name == "barrier_no40.sqlite"
+    assert db_path_dip40().name == "barrier_dip40.sqlite"
+
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     parser = argparse.ArgumentParser(description="Бумажный движок крипто-барьерных опционов Deribit IV")
-    parser.add_argument("cmd", nargs="?", default="status", choices=("collect", "once", "status", "backtest"))
+    parser.add_argument(
+        "cmd", nargs="?", default="status",
+        choices=("collect", "collect-no40", "collect-dip40", "once", "status", "backtest"),
+    )
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
 
@@ -1122,6 +1376,37 @@ def main() -> None:
         _self_check()
         print("barrier_engine ok")
         return
+
+    if args.cmd in _CONTROL_CLI:
+        label, path, params = _CONTROL_CLI[args.cmd]
+        store = BarrierStore(path)
+        log.info(
+            "старт контрольной книги %s (paper $%.0f, база %s, вход %.2f–%.2f, стороны %s, направления %s, филл %s)",
+            label, START_CASH, store.path, float(params["px_min"]), PX_MAX,
+            "/".join(params["allowed_sides"]), "/".join(params["allowed_directions"]), params["maker_fill"],
+        )
+        last_resolve = 0.0
+        while True:
+            t0 = time.time()
+            do_res = (t0 - last_resolve) >= RESOLVE_INTERVAL
+            try:
+                res = run_control_cycle(
+                    store,
+                    px_min=float(params["px_min"]),
+                    allowed_sides=params["allowed_sides"],
+                    allowed_directions=params["allowed_directions"],
+                    maker_fill=str(params["maker_fill"]),
+                    do_resolve=do_res,
+                )
+                if do_res:
+                    last_resolve = t0
+                log.info(
+                    "цикл %s: mkts=%d placed=%d filled=%d resolved=%d",
+                    label, res["markets"], res["placed"], res["filled"], res["resolved"],
+                )
+            except Exception:
+                log.warning("ошибка цикла %s", label, exc_info=True)
+            time.sleep(max(15.0, POLL_INTERVAL - (time.time() - t0)))
 
     store = BarrierStore()
     if args.cmd == "status":

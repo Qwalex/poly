@@ -43,12 +43,15 @@
     <a class="overview-link" href="/copy">копирование</a>
     <a class="overview-link" href="/live">реал</a>
     <a class="overview-link" href="/barrier-live">реал барьеры</a>
+    <a class="overview-link" href="/barrier">барьеры</a>
+    <a class="overview-link" href="/barrier-no40">No 0,40</a>
+    <a class="overview-link" href="/barrier-dip40">dip 0,40</a>
     <a class="overview-link" href="/momoney">окна</a>
     <a class="overview-link" href="/pfair">p_fair+</a>
     <a class="overview-link" href="/pinnacle">pinnacle</a>
     <a class="overview-link" href="/weather">погода</a>
   </div>
-  <div class="muted small">Изолированный демо-счёт 75 $ (barrier.sqlite). Поверхность ATM implied volatility Deribit (BTC/ETH, поправка VRP ×0,85, без OTM-улыбки) &rarr; аналитическая вероятность касания One-Touch Barrier. Торгуются 7d/1m страйки (1d — только сбор данных; 5m/15m HFT исключены). Коридор 0,12–0,82, двусторонние консервативные мейкер-лимитки Yes/No (запас 5 ¢, исполнение ask &le; L или bid &lt; L), жёсткий лимит направленной дельты 12 % equity на актив. Живые ордера выключены.</div>
+  <div class="muted small" id="book-note">Изолированный демо-счёт 75 $ (barrier.sqlite). Поверхность ATM implied volatility Deribit (BTC/ETH, поправка VRP ×0,85, без OTM-улыбки) &rarr; аналитическая вероятность касания One-Touch Barrier. Торгуются 7d/1m страйки (1d — только сбор данных; 5m/15m HFT исключены). Коридор 0,12–0,82, двусторонние консервативные мейкер-лимитки Yes/No (запас 5 ¢, исполнение ask &le; L или bid &lt; L), жёсткий лимит направленной дельты 12 % equity на актив. Живые ордера выключены.</div>
 </header>
 <main>
   <div class="feed-bar" id="status-bar"></div>
@@ -195,8 +198,28 @@ function table(columns, rows, empty = "Пока пусто.") {
   return "<div style='overflow-x:auto'><table>" + head + body + "</table></div>";
 }
 
+const BARRIER_BOOK = location.pathname.startsWith("/barrier-dip40")
+  ? "dip40"
+  : location.pathname.startsWith("/barrier-no40")
+    ? "no40"
+    : "main";
+const API_URL = BARRIER_BOOK === "main" ? "/api/barrier" : `/api/barrier-${BARRIER_BOOK}`;
+const BOOK_NOTES = {
+  main: "Изолированный демо-счёт 75 $ (barrier.sqlite). Поверхность ATM implied volatility Deribit (BTC/ETH, поправка VRP ×0,85, без OTM-улыбки) → аналитическая вероятность касания One-Touch Barrier. Торгуются 7d/1m страйки (1d — только сбор данных; 5m/15m HFT исключены). Коридор 0,12–0,82, двусторонние консервативные мейкер-лимитки Yes/No (запас 5 ¢, исполнение ask ≤ L или bid < L), жёсткий лимит направленной дельты 12 % equity на актив. Живые ордера выключены.",
+  no40: "Экспериментальная бумажная книга (barrier_no40.sqlite): те же сигналы, что у /barrier, но только No и вход от 0,40. Мейкер исполняется только если ask ≤ лимитки. Статистика с нуля, живые ордера выключены, реал не кормит.",
+  dip40: "Экспериментальная бумажная книга (barrier_dip40.sqlite): те же сигналы, что у /barrier, но только dip, только No и вход от 0,40. Reach-рынки не торгуются. Мейкер исполняется только если ask ≤ лимитки. Статистика с нуля, живые ордера выключены.",
+};
+if (document.getElementById("book-note")) {
+  document.getElementById("book-note").textContent = BOOK_NOTES[BARRIER_BOOK];
+}
+if (BARRIER_BOOK !== "main") {
+  document.title = BARRIER_BOOK === "dip40"
+    ? "Барьеры dip-No от 0,40 (бумага)"
+    : "Барьеры No от 0,40 (бумага)";
+}
+
 async function paint() {
-  const data = await fetch("/api/barrier", { cache: "no-store" }).then((r) => r.json());
+  const data = await fetch(API_URL, { cache: "no-store" }).then((r) => r.json());
   if (data.pending) return;
   const p = data.paper || {};
   const spots = Object.entries(data.spots || {}).map(([k, v]) => `${k}: $${Number(v).toLocaleString("en-US")}`).join(" · ");
