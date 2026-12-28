@@ -109,6 +109,7 @@ docker compose up -d --build
 - `app/main.py` — API и фоновые задачи, один процесс на все активы
 - `app/weather_live.py` — реальный погодный ансамбль на Счёте 3 (`/weather-live`, `weather_live.sqlite`); сигналы из `weather.sqlite`, вход только No от 0,30
 - бумажные контроли погоды: `/weather-min30`, `/weather-no30`, `/weather-no60`, `/weather-no` (только No от 0,30 без потолка 0,80)
+- формат заголовков погодных вёдер Polymarket и защита от смены форматов: `rules.md` (раздел «Погода») и ключ `weather_unparsed_buckets` в `weather.sqlite`
 - `app/pinnacle_live.py` — реальный Pinnacle CLV на Счёте 4 (`/pinnacle-live`, `pinnacle_live.sqlite`); сигналы — из `pinnacle_clv.sqlite`, FAK BUY с комиссией тейкера
 - `app/ai_scan.py` — архив закрытых политических рынков Gamma и история цен (`ai_scan.sqlite`): схема, ключи, фенды; без ордеров и торговли
 - `app/ai_paper.py` — бумажная ИИ-стратегия на политических рынках (`/ai-paper`, `ai_paper.sqlite`): слепая оценка ИИ + новости, тейкер, журнал, `2/3 → 1/3`; см. `docs/ai_paper.md`

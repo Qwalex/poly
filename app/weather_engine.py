@@ -340,6 +340,41 @@ def _norm_cdf(x: float) -> float:
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
+_UNPARSED_BUCKET_KEY = "weather_unparsed_buckets"
+
+
+def _note_unparsed_bucket(
+    store: "WeatherStore | None",
+    city_key: str,
+    label: str,
+    now_ts: float,
+) -> None:
+    """Фиксирует нераспознанный заголовок ведра в kv_cache (последние 20 меток) и пишет warning."""
+    clean = " ".join(str(label or "").split())[:120]
+    if not clean:
+        return
+    warned = getattr(_note_unparsed_bucket, "_warned", None)
+    if warned is None:
+        warned = {}
+        setattr(_note_unparsed_bucket, "_warned", warned)
+    if clean not in warned or (now_ts - float(warned.get(clean, 0.0))) > 3600:
+        warned[clean] = now_ts
+        log.warning("weather: не удалось разобрать температурное ведро %s (%s)", clean, city_key)
+    if store is None:
+        return
+    try:
+        rec = store.get_kv(_UNPARSED_BUCKET_KEY)
+        items = json.loads(rec) if rec else []
+        if not isinstance(items, list):
+            items = []
+        items.append({"ts": round(float(now_ts), 0), "city": str(city_key), "label": clean})
+        if len(items) > 20:
+            items = items[-20:]
+        store.set_kv(_UNPARSED_BUCKET_KEY, json.dumps(items, ensure_ascii=False), now_ts)
+    except Exception:
+        log.info("weather: не удалось записать unparsed bucket", exc_info=True)
+
+
 def parse_temp_bucket(label: str, question: str = "") -> tuple[float | None, float | None, str] | None:
     """Разбирает температурное ведро в полуоткрытый интервал (low, high, unit 'C'|'F')."""
     text = f"{label or ''} {question or ''}".replace("º", "°")
@@ -480,11 +515,13 @@ def ensemble_bucket_prob(
     return max(0.001, min(0.999, acc / len(eff)))
 
 
-def fetch_weather_events(http: httpx.Client) -> list[dict]:
+def fetch_weather_events(http: httpx.Client, store: "WeatherStore | None" = None) -> list[dict]:
     """Загружает все активные дневные температурные события Polymarket с постраничной пагинацией."""
     raw_events: list[dict] = []
     seen_ids: set[str] = set()
     page_size = 100
+    store_kv = store
+    now_ts = time.time()
     for offset in range(0, 600, page_size):
         try:
             r = http.get(
@@ -538,8 +575,13 @@ def fetch_weather_events(http: httpx.Client) -> list[dict]:
             yes_idx = 0 if outs[0].lower() == "yes" else (1 if outs[1].lower() == "yes" else None)
             if yes_idx is None:
                 continue
-            b = parse_temp_bucket(str(m.get("groupItemTitle") or ""), str(m.get("question") or ""))
+            gtitle = str(m.get("groupItemTitle") or "").strip()
+            question = str(m.get("question") or "").strip()
+            b = parse_temp_bucket(gtitle, question)
             if b is None:
+                # Рынок с температурным заголовком не разобрался: фиксируем метку в kv_cache,
+                # чтобы смена формата Polymarket не прошла незамеченной.
+                _note_unparsed_bucket(store_kv, city_key, gtitle or question[:80], now_ts)
                 continue
             low, high, unit = b
             buckets.append({
@@ -553,6 +595,10 @@ def fetch_weather_events(http: httpx.Client) -> list[dict]:
                 "no_token": tids[1 - yes_idx],
                 "liq": liq,
             })
+        if not buckets:
+            unparsed = [str(m.get("groupItemTitle") or "").strip() for m in ev.get("markets") or [] if not m.get("closed") and m.get("active")]
+            if unparsed:
+                _note_unparsed_bucket(store_kv, city_key, f"event {target_date}: " + "; ".join(unparsed[:5]), now_ts)
         if buckets:
             out.append({
                 "event_key": f"{city_key}:{target_date}",
@@ -2181,7 +2227,7 @@ def run_once(
                 pass
         _YANDEX_LAST_ERR = store.get_kv("yandex_last_err") or ""
 
-    events = fetch_weather_events(http)
+    events = fetch_weather_events(http, store=store)
     all_tokens = [tok for ev in events for b in ev["buckets"] for tok in (b["yes_token"], b["no_token"])]
     quotes = fetch_clob_quotes(http, all_tokens)
     unit_by_city = {ev["city_key"]: ev["unit"] for ev in events}
@@ -3184,6 +3230,10 @@ def _self_check() -> None:
     assert parse_temp_bucket("70°F to 71°F") == (69.5, 71.5, "F")
     assert parse_temp_bucket("46°F to 47°F") == (45.5, 47.5, "F")
     assert parse_temp_bucket("-2°C to -1°C") == (-2.5, -0.5, "C")
+    assert parse_temp_bucket("70 °F to 71 °F") == (69.5, 71.5, "F")
+    assert parse_temp_bucket("70°F – 71°F") == (69.5, 71.5, "F")
+    assert parse_temp_bucket("70–71°F") == (69.5, 71.5, "F")
+    assert parse_temp_bucket("70°F-71°F") == (69.5, 71.5, "F")
     assert should_model_stop(0.54, 0.85, 0.45, 0.60) is False
     assert should_model_stop(0.54, 0.85, 0.30, 0.40) is True
     assert _maker_stake(100.0, 100.0, 0.71) == 3.55

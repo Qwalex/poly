@@ -1788,11 +1788,28 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertLess(p_day, 0.95)
 
     def test_parse_temp_bucket_fahrenheit_to_ranges(self) -> None:
-        self.assertEqual(we.parse_temp_bucket("70°F to 71°F"), (69.5, 71.5, "F"))
+        for label in (
+            "58-59°F", "70°F to 71°F", "70 °F to 71 °F", "70°F – 71°F",
+            "70–71°F", "70°F-71°F",
+        ):
+            self.assertEqual(we.parse_temp_bucket(label), (69.5, 71.5, "F") if "7" in label else (57.5, 59.5, "F"))
         self.assertEqual(we.parse_temp_bucket("46°F to 47°F"), (45.5, 47.5, "F"))
         self.assertEqual(we.parse_temp_bucket("-2°C to -1°C"), (-2.5, -0.5, "C"))
-        self.assertEqual(we.parse_temp_bucket("58-59°F"), (57.5, 59.5, "F"))
         self.assertEqual(we.parse_temp_bucket("12°C"), (11.5, 12.5, "C"))
+        # Любой новый формат, который парсер не знает, возвращает None, а фетчер пишет его в kv_cache.
+        self.assertIsNone(we.parse_temp_bucket("between seventy and seventy-one °F"))
+        self.assertIsNone(we.parse_temp_bucket("70 Fahrenheit"))
+
+    def test_unparsed_bucket_is_recorded_in_kv_cache(self) -> None:
+        folder = Path(tempfile.mkdtemp())
+        store = we.WeatherStore(folder / "weather_unparsed.sqlite")
+        we._note_unparsed_bucket(store, "dallas", "70 Fahrenheit", time.time())
+        raw = store.get_kv("weather_unparsed_buckets")
+        self.assertIsNotNone(raw)
+        import json
+        items = json.loads(raw)
+        self.assertEqual(items[-1]["label"], "70 Fahrenheit")
+        self.assertEqual(items[-1]["city"], "dallas")
 
     def test_model_stop_skipped_when_in_profit(self) -> None:
         # 1. Предикат: при bid >= entry_px стоп не срабатывает, при bid < entry_px — срабатывает.
