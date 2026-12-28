@@ -1290,14 +1290,10 @@ class WeatherLiveBook:
             if pos.get("p_now") is not None
             else (cur["p_ens_now"] if cur["p_ens_now"] is not None else cur["p_ens_entry"])
         )
-        # Стоп решается строго по живому bid из CLOB (без слепого FAK по устаревшему снимку).
+        # Стоп решается строго по живому bid из CLOB (без слепого FAK по устаревшему снимку)
+        # и только в убытке (bid < price).
         bid_for_rule = fresh_bid
-        if (
-            bid_for_rule is None
-            or float(bid_for_rule) < 0.05
-            or (float(cur["p_ens_entry"]) - p_now) < we.STOP_PROB_DROP - 1e-9
-            or p_now > float(bid_for_rule) - we.STOP_BID_MARGIN + 1e-9
-        ):
+        if not we.should_model_stop(float(cur["price"]), float(cur["p_ens_entry"]), p_now, bid_for_rule):
             return {"stopped": False}
         min_px = float(bid_for_rule)
         if min_px < 0.01:
@@ -2011,11 +2007,7 @@ class WeatherLiveBook:
                     (float(mk), token),
                 )
                 updated += 1
-                if (
-                    float(bid) >= 0.05
-                    and (float(pos["p_ens_entry"]) - p_now) >= we.STOP_PROB_DROP - 1e-9
-                    and p_now <= float(bid) - we.STOP_BID_MARGIN + 1e-9
-                ):
+                if we.should_model_stop(float(pos["price"]), float(pos["p_ens_entry"]), p_now, bid):
                     stops.append({**pos, "bid": float(bid), "p_now": round(p_now, 4)})
                 elif (
                     float(bid) >= 0.05
@@ -2194,12 +2186,7 @@ class WeatherLiveBook:
                         plan_stops.append({**pos, "bid": float(bid) if bid is not None else None,
                                            "p_now": round(p_now, 4), "risk_only": True})
                     continue
-                if (
-                    bid is not None
-                    and float(bid) >= 0.05
-                    and (float(pos["p_ens_entry"]) - p_now) >= we.STOP_PROB_DROP - 1e-9
-                    and p_now <= float(bid) - we.STOP_BID_MARGIN + 1e-9
-                ):
+                if we.should_model_stop(float(pos["price"]), float(pos["p_ens_entry"]), p_now, bid):
                     plan_stops.append({**pos, "bid": float(bid), "p_now": round(p_now, 4)})
 
             # 2. Отмена лимиток, которые модель уже не поддерживает.

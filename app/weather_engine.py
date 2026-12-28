@@ -73,13 +73,16 @@ MAKER_CANCEL_MARGIN = 0.04
 CANCEL_HOURS_LEFT = 3.0   # не держать входную лимитку ближе этого числа часов до конца локального дня
 FAR_ABOVE_CANCEL_MARGIN = 0.15  # bid ушёл на +15¢ выше лимитки — заявка уже «мёртвая», снимаем
 FAR_ABOVE_CANCEL_BID = 0.92     # или bid стороны >= 0.92
-BACKTEST_REV = 6           # rev 6: реалистичные фильтры (liq, 8..54ч, отмена <3ч) + гипотезы входа/отмены
+BACKTEST_REV = 7           # rev 7: фикс парсера °F to, буфер коллапса rem_max, стоп только в убытке + No 0.30-0.80
 ALLOW_TAKER = False      # тейкер отключён по бэктесту 2/3 -> 1/3 (-40.6% train / -22.7% test)
 TAKER_EDGE = 0.14
 MAX_EDGE_SANITY = 0.32   # >32¢ расхождение с ликвидным рынком — почти всегда смещение станции, пропускаем
 MIN_HOURS_LEFT = 8.0     # не входим после локального дневного пика температуры
 STOP_PROB_DROP = 0.15
 STOP_BID_MARGIN = 0.04
+PEAK_COLLAPSE_HOURS_LEFT = 6.0   # схлопывание в 0.999/0.001 только вечером после 18:00 локального времени
+PEAK_COLLAPSE_MARGIN_C = 1.5     # запас над hourly best_match (°C) перед жёстким схлопыванием
+PEAK_COLLAPSE_MARGIN_F = 2.7     # то же в °F (1.5 * 9/5)
 MAX_POS_PER_CITY_DAY = 2
 MAX_OPEN_NO_PER_CITY = 2     # не набираем однотипные No подряд по одному городу на несколько дней
 MAX_DAY_EXPOSURE_PCT = 0.20
@@ -274,6 +277,33 @@ def maker_order_far_above(bid: float | None, limit_px: float) -> bool:
     return b >= lim + FAR_ABOVE_CANCEL_MARGIN - 1e-9 or b >= FAR_ABOVE_CANCEL_BID - 1e-9
 
 
+def should_model_stop(
+    entry_px: float,
+    p_entry: float,
+    p_now: float,
+    bid: float | None,
+) -> bool:
+    """Единое правило model_stop для бумаги, бэктеста и реала: только в убытке (bid < entry_px)."""
+    if bid is None:
+        return False
+    try:
+        bid_f = float(bid)
+        entry_f = float(entry_px)
+        pe_f = float(p_entry)
+        pn_f = float(p_now)
+    except (TypeError, ValueError):
+        return False
+    if bid_f < 0.05:
+        return False
+    # Не стопать позицию в плюсе: тейкер-продажа в bid срезает будущие победы и платит комиссию.
+    if bid_f >= entry_f - 1e-9:
+        return False
+    return (
+        (pe_f - pn_f) >= STOP_PROB_DROP - 1e-9
+        and pn_f <= bid_f - STOP_BID_MARGIN + 1e-9
+    )
+
+
 def _cents(v: float) -> float:
     return int(float(v) * 100 + 1e-6) / 100.0
 
@@ -330,8 +360,12 @@ def parse_temp_bucket(label: str, question: str = "") -> tuple[float | None, flo
         lo = float(m.group(1))
         return (lo - 0.5, None, unit)
 
-    # Range: "50-51°F" / "between 50 and 51°F" / "50–51°F"
-    m = re.search(r"(-?\d+(?:\.\d+)?)\s*(?:-|–|to|and)\s*(-?\d+(?:\.\d+)?)\s*°[CF]", src, re.I)
+    # Range: "50-51°F" / "70°F to 71°F" / "between 50 and 51°F" / "50–51°F"
+    m = re.search(
+        r"(-?\d+(?:\.\d+)?)\s*(?:°[CF])?\s*(?:-|–|to|and)\s*(-?\d+(?:\.\d+)?)\s*°[CF]",
+        src,
+        re.I,
+    )
     if m:
         a, b = float(m.group(1)), float(m.group(2))
         lo, hi = min(a, b), max(a, b)
@@ -393,6 +427,7 @@ def ensemble_bucket_prob(
     sigma_mult: float = SIGMA_CALIB_MULT,
     kernel_sigma: float | None = None,
     rem_max: float | None = None,
+    hours_left: float | None = None,
 ) -> float:
     """Вероятность ведра по ансамблю (чистый разброс членов) + поправка смещения + METAR пол.
 
@@ -401,19 +436,23 @@ def ensemble_bucket_prob(
     (KERNEL_SIGMA_C/F или явный kernel_sigma), без широкого ядра base_sigma * 1.3.
 
     `rem_max` — ожидаемый максимум температуры за оставшиеся часы локального дня (в тех же
-    единицах, что `members`). Если он ниже уже зафиксированного `metar_max`, суточный максимум
-    считается определённым (точечная масса в ведро с metar_max): после дневного пика
-    вероятности более высоких вёдер схлопываются к 0.001 и срабатывает штатный model_stop.
+    единицах, что `members`). Жёсткое схлопывание в 0.999/0.001 допускается только вечером
+    (`hours_left <= PEAK_COLLAPSE_HOURS_LEFT`) и с температурным запасом над `rem_eff`
+    (`PEAK_COLLAPSE_MARGIN_C/F`), чтобы шум hourly `best_match` в разгар дня не обнулял
+    вероятность вёдер и не вызывал ложные `model_stop`.
     """
     if not members:
         return 0.0
     shifted = [v + bias_shift for v in members] if bias_shift else list(members)
     rem_eff = (float(rem_max) + bias_shift) if rem_max is not None else None
+    margin = PEAK_COLLAPSE_MARGIN_F if unit == "F" else PEAK_COLLAPSE_MARGIN_C
     if rem_eff is not None:
-        # Оставшаяся часть дня не может поднять суточный максимум выше rem_max.
-        shifted = [min(v, rem_eff) for v in shifted]
+        # Мягкий потолок с запасом на ошибку hourly best_match.
+        cap = rem_eff + margin
+        shifted = [min(v, cap) for v in shifted]
     if metar_max is not None:
-        if rem_eff is not None and float(metar_max) >= rem_eff - 1e-9:
+        past_peak_window = hours_left is None or float(hours_left) <= PEAK_COLLAPSE_HOURS_LEFT + 1e-9
+        if rem_eff is not None and past_peak_window and float(metar_max) >= rem_eff + margin - 1e-9:
             val = float(metar_max)
             in_bucket = (low is None or val >= float(low) - 1e-9) and (
                 high is None or val < float(high) - 1e-9
@@ -1789,13 +1828,8 @@ class WeatherStore:
                         "update paper_bets set mark = ?, p_ens_now = ? where condition_id = ?",
                         (mk, round(p_now, 4), cid),
                     )
-                # Стоп-продажа в bid при сильном развороте ансамбля против нашей стороны (taker sell)
-                if (
-                    bid is not None
-                    and bid >= 0.05
-                    and (float(bet["p_ens_entry"]) - p_now) >= STOP_PROB_DROP
-                    and p_now <= bid - STOP_BID_MARGIN
-                ):
+                # Стоп-продажа в bid при сильном развороте ансамбля против нашей стороны (только в убытке)
+                if should_model_stop(float(bet["entry_px"]), float(bet["p_ens_entry"]), p_now, bid):
                     entry_fee = float(bet["fee"] if "fee" in bet.keys() and bet["fee"] is not None else 0.0)
                     proceeds, sell_fee = taker_sell_net_proceeds(float(bet["shares"]), float(bid), FEE_RATE_WEATHER)
                     pnl = proceeds - float(bet["stake"]) - entry_fee
@@ -2319,6 +2353,7 @@ def run_once(
             p_yes = ensemble_bucket_prob(
                 members, b["low"], b["high"], b["unit"], days_ahead, metar_val,
                 bias_shift=bias_shift, sigma_mult=SIGMA_CALIB_MULT, rem_max=rem_max,
+                hours_left=hours_left,
             )
             edge_yes = (p_yes - qy["ask"]) if qy.get("ask") is not None else None
             edge_no = ((1.0 - p_yes) - qn["ask"]) if qn.get("ask") is not None else None
@@ -2515,18 +2550,20 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             train_city_bias[ck_l] = max(-clip, min(clip, sum(errs) / len(errs)))
 
     # Правила: (name, mode, margin, use_stop, p_idx, max_gap, opts).
-    # Базовое правило приведено 1:1 с боевым process_cycle/weather_live (rev 6):
-    # ликвидность, горизонт входа 8..54ч, отмена лимитки при <3ч, «мёртвая» лимитка,
-    # опционально px_min / сторона / early_cancel_h / shrinkage / «стакан ушёл вверх».
+    # Базовое правило приведено 1:1 с боевым process_cycle/weather_live (rev 7):
+    # исправленный парсер °F to, ликвидность, горизонт входа, отмена лимитки, стоп только в убытке.
     rules = (
-        ("weather_maker (база rev6, как реал: liq+8..54ч+отмена 3ч)", "maker", 0.08, True, 2, MAKER_MAX_GAP, {}),
-        ("weather_maker rev6: PX_MIN 0.35 (без дешёвых Yes)", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"px_min": 0.35}),
-        ("weather_maker rev6: PX_MIN 0.45", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"px_min": 0.45}),
-        ("weather_maker rev6: ранняя отмена <12ч", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"cancel_h": 12.0}),
-        ("weather_maker rev6: снятие ушедших лимиток", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"far_above": True}),
-        ("weather_maker rev6: shrinkage w=0.6 к рынку", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"shrink": 0.6}),
-        ("weather_maker rev6: только No 0.55-0.80", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"side": "No", "px_min": 0.55}),
-        ("weather_maker rev6: только No 0.60-0.85", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"side": "No", "px_min": 0.60, "px_max": 0.85}),
+        ("weather_maker (база rev7: Yes+No 0.15-0.80, стоп в убытке)", "maker", 0.08, True, 2, MAKER_MAX_GAP, {}),
+        ("weather_maker rev7: только No 0.30-0.80 (как реал, стоп в убытке)", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"side": "No", "px_min": 0.30}),
+        ("weather_maker rev7: только No 0.30-0.80 без стопа (hold)", "maker", 0.08, False, 2, MAKER_MAX_GAP, {"side": "No", "px_min": 0.30}),
+        ("weather_maker rev7: только No 0.30-0.80, 24-54ч + отмена <12ч (hold)", "maker", 0.08, False, 2, MAKER_MAX_GAP, {"side": "No", "px_min": 0.30, "min_h": 24.0, "cancel_h": 12.0}),
+        ("weather_maker rev7: PX_MIN 0.35 (без дешёвых Yes)", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"px_min": 0.35}),
+        ("weather_maker rev7: PX_MIN 0.45", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"px_min": 0.45}),
+        ("weather_maker rev7: ранняя отмена <12ч", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"cancel_h": 12.0}),
+        ("weather_maker rev7: снятие ушедших лимиток", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"far_above": True}),
+        ("weather_maker rev7: shrinkage w=0.6 к рынку", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"shrink": 0.6}),
+        ("weather_maker rev7: только No 0.55-0.80", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"side": "No", "px_min": 0.55}),
+        ("weather_maker rev7: только No 0.60-0.85", "maker", 0.08, True, 2, MAKER_MAX_GAP, {"side": "No", "px_min": 0.60, "px_max": 0.85}),
         ("weather_maker (чистый ансамбль, потолок 24¢)", "maker", 0.08, False, 2, MAKER_MAX_GAP, {"legacy": True}),
         ("weather_maker (старое ядро 1.3x, потолок 24¢)", "maker", 0.08, False, 3, MAKER_MAX_GAP, {"legacy": True}),
         ("weather_taker (чистый ансамбль, ask edge >= 14¢)", "taker", 0.14, True, 2, None, {"legacy": True}),
@@ -2544,6 +2581,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
         px_max: float = PX_MAX,
         side_filter: str | None = None,
         cancel_h: float = CANCEL_HOURS_LEFT,
+        min_h: float = MIN_HOURS_LEFT,
         far_above: bool = False,
         shrink: float | None = None,
         realistic: bool = True,
@@ -2562,12 +2600,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                     side, entry_px, p_entry = pos
                     p_now = p_yes if side == "Yes" else (1.0 - p_yes)
                     bid = tk[4] if side == "Yes" else tk[6]
-                    if (
-                        bid is not None
-                        and bid >= 0.05
-                        and (p_entry - p_now) >= STOP_PROB_DROP
-                        and p_now <= bid - STOP_BID_MARGIN
-                    ):
+                    if should_model_stop(entry_px, p_entry, p_now, bid):
                         entry_mult = 1.0 + (FEE_RATE_WEATHER * (1.0 - entry_px) if is_taker else 0.0)
                         sell_mult = 1.0 - FEE_RATE_WEATHER * (1.0 - float(bid))
                         return (float(bid) * sell_mult) / (entry_px * entry_mult) - 1.0
@@ -2596,7 +2629,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
             if order is None:
                 if realistic and (liq is None or float(liq) < MIN_LIQ):
                     continue
-                if realistic and (hl is None or hl < MIN_HOURS_LEFT or hl > 54.0):
+                if realistic and (hl is None or hl < min_h or hl > 54.0):
                     continue
                 p_mid_yes = None
                 if shrink is not None and tk[4] is not None and tk[5] is not None:
@@ -2723,6 +2756,7 @@ def compute_backtest_data(conn: sqlite3.Connection) -> dict:
                     px_max=float(opts.get("px_max", PX_MAX)),
                     side_filter=opts.get("side"),
                     cancel_h=float(opts.get("cancel_h", CANCEL_HOURS_LEFT)),
+                    min_h=float(opts.get("min_h", MIN_HOURS_LEFT)),
                     far_above=bool(opts.get("far_above", False)),
                     shrink=opts.get("shrink"),
                     realistic=not bool(opts.get("legacy", False)),
@@ -3147,6 +3181,11 @@ def _self_check() -> None:
     assert parse_temp_bucket("25°C or higher") == (24.5, None, "C")
     assert parse_temp_bucket("18°C") == (17.5, 18.5, "C")
     assert parse_temp_bucket("50-51°F") == (49.5, 51.5, "F")
+    assert parse_temp_bucket("70°F to 71°F") == (69.5, 71.5, "F")
+    assert parse_temp_bucket("46°F to 47°F") == (45.5, 47.5, "F")
+    assert parse_temp_bucket("-2°C to -1°C") == (-2.5, -0.5, "C")
+    assert should_model_stop(0.54, 0.85, 0.45, 0.60) is False
+    assert should_model_stop(0.54, 0.85, 0.30, 0.40) is True
     assert _maker_stake(100.0, 100.0, 0.71) == 3.55
     assert _maker_stake(200.0, 200.0, 0.50) == 4.00
     assert _maker_stake(100.0, 2.00, 0.71) is None
@@ -3178,13 +3217,18 @@ def _self_check() -> None:
     assert _metar_half_up(13.5) == 14.0 and _metar_half_up(13.4) == 13.0 and _metar_half_up(-1.7) == -2.0
     assert _metar_value_for_unit({"max_raw": 13.6}, "C") == 14.0
     assert _metar_value_for_unit({"max_raw": 10.0}, "F") == 50.0
-    # После дневного пика (metar_max >= rem_max) более высокие вёдра схлопываются
-    p_peak_hit = ensemble_bucket_prob([25.0] * 100, 22.5, 23.5, "C", 0.2, metar_max=23.0, rem_max=22.8)
-    p_peak_above = ensemble_bucket_prob([25.0] * 100, 23.5, 24.5, "C", 0.2, metar_max=23.0, rem_max=22.8)
+    # После вечернего пика (hours_left <= 6 и metar_max >= rem_max + margin) более высокие вёдра схлопываются,
+    # а днём (hours_left = 10) при малом превышении METAR над rem_max схлопывания в 0.999/0.001 нет.
+    p_peak_hit = ensemble_bucket_prob([25.0] * 100, 22.5, 23.5, "C", 0.2, metar_max=23.0, rem_max=20.5, hours_left=4.0)
+    p_peak_above = ensemble_bucket_prob([25.0] * 100, 23.5, 24.5, "C", 0.2, metar_max=23.0, rem_max=20.5, hours_left=4.0)
     assert p_peak_hit > 0.99 and p_peak_above < 0.01
-    # Пока пик впереди, rem_max ограничивает суточный максимум сверху
-    p_rem = ensemble_bucket_prob([25.0] * 100, 23.5, 24.5, "C", 0.2, metar_max=23.0, rem_max=24.0)
-    assert p_rem > 0.4 > ensemble_bucket_prob([25.0] * 100, 24.5, 25.5, "C", 0.2, metar_max=23.0, rem_max=24.0)
+    p_day_no_collapse = ensemble_bucket_prob(
+        [12.0, 12.5, 13.0, 13.5] * 25, 11.5, 12.5, "C", 0.4, metar_max=12.0, rem_max=11.8, hours_left=10.0,
+    )
+    assert 0.05 < p_day_no_collapse < 0.95
+    # Пока пик впереди, rem_max + margin мягко ограничивает суточный максимум сверху
+    p_rem = ensemble_bucket_prob([28.0] * 100, 25.5, 26.5, "C", 0.2, metar_max=23.0, rem_max=24.0, hours_left=8.0)
+    assert p_rem < 0.6 and ensemble_bucket_prob([28.0] * 100, 26.5, 27.5, "C", 0.2, metar_max=23.0, rem_max=24.0, hours_left=8.0) < 0.05
     # Почасовой профиль: остаток дня считается только по часам >= текущего
     from datetime import timedelta as _td
     now_test = datetime(2026, 12, 24, 10, 30, tzinfo=timezone.utc)

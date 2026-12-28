@@ -924,7 +924,7 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(bt_sync["resolvedEvents"], 9)
         self.assertEqual(bt_sync["trainEvents"], 6)
         self.assertEqual(bt_sync["testEvents"], 3)
-        self.assertEqual(len(bt_sync["strategies"]), 11)
+        self.assertEqual(len(bt_sync["strategies"]), 14)
         self.assertGreater(bt_sync["strategies"][0]["train"]["n"], 0)
 
         started = we._schedule_backtest_refresh(source)
@@ -1771,11 +1771,86 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(we._metar_half_up(13.4), 13.0)
 
     def test_post_peak_remaining_day_collapses_higher_buckets(self) -> None:
-        # После дневного пика (metar_max >= rem_max) высокие вёдра не должны оставаться с большой вероятностью.
-        p_hit = we.ensemble_bucket_prob([25.0] * 100, 22.5, 23.5, "C", 0.2, metar_max=23.0, rem_max=22.8)
-        p_above = we.ensemble_bucket_prob([25.0] * 100, 23.5, 24.5, "C", 0.2, metar_max=23.0, rem_max=22.8)
+        # Вечером после дневного пика (hours_left <= 6 и metar_max >= rem_max + margin) высокие вёдра схлопываются.
+        p_hit = we.ensemble_bucket_prob(
+            [25.0] * 100, 22.5, 23.5, "C", 0.2, metar_max=23.0, rem_max=20.5, hours_left=4.0,
+        )
+        p_above = we.ensemble_bucket_prob(
+            [25.0] * 100, 23.5, 24.5, "C", 0.2, metar_max=23.0, rem_max=20.5, hours_left=4.0,
+        )
         self.assertGreater(p_hit, 0.99)
         self.assertLess(p_above, 0.01)
+        # Днём (hours_left = 10) малое превышение METAR над rem_max не должно схлопывать ведро в 0.999/0.001.
+        p_day = we.ensemble_bucket_prob(
+            [12.0, 12.5, 13.0, 13.5] * 25, 11.5, 12.5, "C", 0.4, metar_max=12.0, rem_max=11.8, hours_left=10.0,
+        )
+        self.assertGreater(p_day, 0.05)
+        self.assertLess(p_day, 0.95)
+
+    def test_parse_temp_bucket_fahrenheit_to_ranges(self) -> None:
+        self.assertEqual(we.parse_temp_bucket("70°F to 71°F"), (69.5, 71.5, "F"))
+        self.assertEqual(we.parse_temp_bucket("46°F to 47°F"), (45.5, 47.5, "F"))
+        self.assertEqual(we.parse_temp_bucket("-2°C to -1°C"), (-2.5, -0.5, "C"))
+        self.assertEqual(we.parse_temp_bucket("58-59°F"), (57.5, 59.5, "F"))
+        self.assertEqual(we.parse_temp_bucket("12°C"), (11.5, 12.5, "C"))
+
+    def test_model_stop_skipped_when_in_profit(self) -> None:
+        # 1. Предикат: при bid >= entry_px стоп не срабатывает, при bid < entry_px — срабатывает.
+        self.assertFalse(we.should_model_stop(0.54, 0.85, 0.45, 0.60))
+        self.assertFalse(we.should_model_stop(0.54, 0.85, 0.45, 0.54))
+        self.assertTrue(we.should_model_stop(0.54, 0.85, 0.30, 0.40))
+
+        # 2. Бумажный движок не закрывает позицию в плюсе по model_stop.
+        folder = Path(tempfile.mkdtemp())
+        store = we.WeatherStore(folder / "weather_profit_stop.sqlite")
+        t0 = time.time()
+        row0 = {
+            "condition_id": "wp1", "event_key": "chengdu:2026-12-27", "city": "Chengdu", "city_key": "chengdu",
+            "target_date": "2026-12-27", "unit": "C", "bucket_label": "12°C", "title": "Chengdu 12°C?",
+            "yes_token": "typ1", "no_token": "tnp1", "liq": 3000.0, "hours_left": 24.0,
+            "p_ens_yes": 0.25, "ens_mean": 10.5, "ens_std": 0.6, "ens_n": 120, "metar_max": None,
+            "yes_bid": 0.44, "yes_ask": 0.46, "no_bid": 0.54, "no_ask": 0.56,
+            "edge_yes": -0.21, "edge_no": 0.19,
+        }
+        self.assertEqual(store.process_cycle([row0], t0)["placed"], 1)
+        # Исполняем лимитку 0.54 через ask_through (0.53); p_no = 0.75
+        self.assertEqual(store.process_cycle([{**row0, "no_bid": 0.51, "no_ask": 0.53}], t0 + 300)["filled"], 1)
+        # Модель откатывается (p_no 0.75 -> 0.45, drop 0.30 >= 0.15, 0.45 <= 0.56), но bid = 0.60 >= entry 0.54 -> стопа нет!
+        r_prof = store.process_cycle(
+            [{**row0, "p_ens_yes": 0.55, "no_bid": 0.60, "no_ask": 0.62}], t0 + 600,
+        )
+        self.assertEqual(r_prof["stopped"], 0)
+        # Как только bid падает ниже входа (0.40 < 0.54) и p_no = 0.30 <= 0.36 -> стоп срабатывает.
+        r_loss = store.process_cycle(
+            [{**row0, "p_ens_yes": 0.70, "no_bid": 0.40, "no_ask": 0.42}], t0 + 900,
+        )
+        self.assertEqual(r_loss["stopped"], 1)
+
+        # 3. Реал weather_live тоже не стопает в плюсе (bid 0.60 >= entry 0.54), но стопает в убытке (0.40 < 0.54).
+        self.book.set_enabled(1)
+        self.book.apply_snapshot_cycle(self.rows, self.now)
+        oid = next(iter(self.ex.open_orders))
+        order = self.book.summary()["openOrders"][0]
+        self.ex.open_orders.pop(oid)
+        self.ex.fills_to_return.append({
+            "fill_key": f"trade:{oid}", "trade_id": "trade", "order_id": oid,
+            "token_id": "tn1", "side": "BUY", "shares": float(order["shares"]),
+            "price": 0.54, "taker": False,
+        })
+        self.book.sync_orders_and_fills()
+        self.ex.token_balances["tn1"] = float(order["shares"])
+        # bid=0.60 >= 0.54, p_no 0.65 -> 0.45 (drop 0.20 >= 0.15, 0.45 <= 0.56): в плюсе стопа нет!
+        self.rows[0] = self.make_row(p_ens_yes=0.55, no_bid=0.60, no_ask=0.62, edge_yes=0.17, edge_no=-0.17)
+        self.ex.quotes["tn1"] = {"bid": 0.60, "ask": 0.62}
+        res_prof = self.book.apply_snapshot_cycle(self.rows, self.now + 300)
+        self.assertEqual(res_prof["stops"], 0)
+        self.assertEqual(len(self.ex.fak_sells), 0)
+        # bid=0.40 < 0.54, p_no=0.30 <= 0.36: в убытке стоп срабатывает.
+        self.rows[0] = self.make_row(p_ens_yes=0.70, no_bid=0.40, no_ask=0.42, edge_yes=0.18, edge_no=-0.12)
+        self.ex.quotes["tn1"] = {"bid": 0.40, "ask": 0.42}
+        res_loss = self.book.apply_snapshot_cycle(self.rows, self.now + 600)
+        self.assertEqual(res_loss["stops"], 1)
+        self.assertEqual(len(self.ex.fak_sells), 1)
 
     def test_min30_paper_control_skips_cheap_entries_but_main_keeps(self) -> None:
         # Контрольная книга /weather-min30: те же строки, но вход только >= 0.30 (MIN30_PX_MIN).
