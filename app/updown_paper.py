@@ -493,7 +493,7 @@ def summary(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Any
         row["value"] = round(float(row["shares"]) * mk, 4)
         row["pnl"] = round(row["value"] - float(row["stake"]) - float(row["fee"]), 4)
     curve = [dict(r) for r in conn.execute(
-        "select observed_at, cash, equity from equity_snapshots order by id desc limit 400"
+        "select observed_at, cash, equity from equity_snapshots order by id desc limit 2000"
     )]
     curve.reverse()
     closed_pnl = float(conn.execute(
