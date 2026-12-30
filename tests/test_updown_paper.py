@@ -30,7 +30,7 @@ class _FakeHttp:
     def __init__(self, start: int):
         self.event = {
             "slug": TF_4H.slug_for(start),
-            "eventMetadata": {"priceToBeat": 50000.0},
+            "eventMetadata": {"priceToBeat": 49050.0},
             "markets": [{
                 "question": "Bitcoin Up or Down 4h",
                 "conditionId": "c1",
@@ -52,7 +52,7 @@ class _FakeHttp:
                 {"outcome": "Down", "winner": self.winner == "Down"},
             ]})
         if "binance" in url:
-            return _Resp([[0, 0, 0, 0, 49000.0, 0], [0, 0, 0, 0, 49100.0, 0], [0, 0, 0, 0, 49050.0, 0]])
+            return _Resp([[0, 0, 0, 0, 49000.0, 0], [0, 0, 0, 0, 49250.0, 0], [0, 0, 0, 0, 49200.0, 0]])
         return _Resp({})
 
     def post(self, url, json=None, timeout=None):
@@ -83,7 +83,7 @@ class UpDownPaperTests(unittest.TestCase):
         self.assertEqual(bet["entry_ask"], 0.92)
         self.assertAlmostEqual(bet["shares"], 5.0, places=6)
         self.assertAlmostEqual(bet["shares"] * bet["entry_ask"], bet["stake"], places=6)
-        self.assertEqual(bet["window_range"], 100.0)
+        self.assertEqual(bet["window_range"], 250.0)
         http.winner = "Up"
         r2 = up.run_once(conn, http, now=self.end + 10)
         self.assertEqual(r2["resolved"], 1)
@@ -104,12 +104,26 @@ class UpDownPaperTests(unittest.TestCase):
         http.quotes = {"tu": {"BUY": "0.85", "SELL": "0.86"}, "td": {"BUY": "0.14", "SELL": "0.15"}}
         self.assertEqual(up.run_once(conn, http, now=self.start + 3700)["entered"], 0)
 
+    def test_near_strike_window_is_skipped(self) -> None:
+        conn = self._conn("n.sqlite")
+        http = _FakeHttp(self.start)
+        # ptb 49050, spot 49050 — дистанция 0 < $50
+        def get(url, params=None, timeout=None):
+            if "binance" in url:
+                return _Resp([[0, 0, 0, 0, 49000.0, 0], [0, 0, 0, 0, 49050.0, 0]])
+            return orig(url, params=params, timeout=timeout)
+        orig = http.get
+        http.get = get
+        r = up.run_once(conn, http, now=self.start + 3700)
+        self.assertEqual(r["entered"], 0)
+        self.assertEqual(r["skippedNear"], 1)
+
     def test_wide_range_window_is_skipped(self) -> None:
         conn = self._conn("c.sqlite")
         http = _FakeHttp(self.start)
 
         def wide():  # размах $400 > $300
-            return [[0, 0, 0, 0, 48600.0, 0], [0, 0, 0, 0, 49000.0, 0]]
+            return [[0, 0, 0, 0, 48600.0, 0], [0, 0, 0, 0, 49250.0, 0]]
 
         orig = http.get
 
