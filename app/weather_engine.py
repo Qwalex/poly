@@ -241,6 +241,14 @@ def db_path_no30h30() -> Path:
     return db_path().parent / "weather_no30h30.sqlite"
 
 
+def db_path_no50h30s() -> Path:
+    """Седьмая бумажная книга: No 0.30–0.50, сильный сигнал модели p>=0.65 и gap>=0.12, 30–54 ч, hold."""
+    raw = (os.environ.get("WEATHER_NO50H30S_DB") or "").strip()
+    if raw:
+        return Path(raw)
+    return db_path().parent / "weather_no50h30s.sqlite"
+
+
 # Фильтр контрольной бумажной книги: те же сигналы/правила, но вход только >= 0.30 (как LIVE_PX_MIN реала).
 MIN30_PX_MIN = 0.30
 NO30_PX_MIN = 0.30
@@ -253,6 +261,14 @@ NO_PX_MAX = 0.99  # без потолка 0.80; цена CLOB остаётся �
 NO30H30_MIN_HOURS = 30.0
 NO30H30_CANCEL_HOURS = 12.0
 NO30H30_USE_STOP = False
+# Кандидат-7 (30.12): дешёвый No 0.30–0.50 + сильный сигнал модели p_side >= 0.65 и gap >= 0.12,
+# горизонт 30–54 ч, отмена <12 ч, без стопа. Требует признаков рынка (mid), поэтому только бумага.
+NO50H30S_PX_MAX = 0.50
+NO50H30S_MIN_P = 0.65
+NO50H30S_MIN_GAP = 0.12
+NO50H30S_MIN_HOURS = 30.0
+NO50H30S_CANCEL_HOURS = 12.0
+NO50H30S_USE_STOP = False
 
 # Параметры контрольных книг по имени файла базы. Основная /weather в словарь не входит.
 CONTROL_BOOKS: dict[str, dict] = {
@@ -264,6 +280,12 @@ CONTROL_BOOKS: dict[str, dict] = {
         "px_min": NO30_PX_MIN, "px_max": NO30_PX_MAX, "sides": ("No",),
         "min_hours": NO30H30_MIN_HOURS, "cancel_hours": NO30H30_CANCEL_HOURS,
         "use_stop": NO30H30_USE_STOP,
+    },
+    "weather_no50h30s.sqlite": {
+        "px_min": NO30_PX_MIN, "px_max": NO50H30S_PX_MAX, "sides": ("No",),
+        "min_hours": NO50H30S_MIN_HOURS, "cancel_hours": NO50H30S_CANCEL_HOURS,
+        "use_stop": NO50H30S_USE_STOP,
+        "min_p_side": NO50H30S_MIN_P, "min_gap_mid": NO50H30S_MIN_GAP,
     },
 }
 
@@ -1840,6 +1862,8 @@ class WeatherStore:
         min_hours: float | None = None,
         cancel_hours: float | None = None,
         use_stop: bool | None = None,
+        min_p_side: float | None = None,
+        min_gap_mid: float | None = None,
     ) -> dict:
         if not rows:
             return {"saved": 0, "filled": 0, "placed": 0, "stopped": 0}
@@ -1849,6 +1873,8 @@ class WeatherStore:
         entry_min_hours = float(MIN_HOURS_LEFT if min_hours is None else min_hours)
         entry_cancel_hours = float(CANCEL_HOURS_LEFT if cancel_hours is None else cancel_hours)
         stop_enabled = True if use_stop is None else bool(use_stop)
+        entry_min_p_side = None if min_p_side is None else float(min_p_side)
+        entry_min_gap_mid = None if min_gap_mid is None else float(min_gap_mid)
         now_iso = _now_iso()
         filled = placed = stopped = 0
 
@@ -2014,9 +2040,12 @@ class WeatherStore:
                 # Выбираем лучшую сторону (Yes или No) в коридоре 0.15–0.80 с защитой от station bias (>32¢)
                 ck_cur = str(snap["city_key"])
                 best = None
+                yb, ya = snap["yes_bid"], snap["yes_ask"]
+                nb, na = snap["no_bid"], snap["no_ask"]
+                mid_yes = 0.5 * (yb + ya) if (yb is not None and ya is not None and 0 < yb < 1 and 0 < ya < 1) else None
                 for side, p_side, bid, ask in (
-                    ("Yes", snap["p_ens_yes"], snap["yes_bid"], snap["yes_ask"]),
-                    ("No", 1.0 - snap["p_ens_yes"], snap["no_bid"], snap["no_ask"]),
+                    ("Yes", snap["p_ens_yes"], yb, ya),
+                    ("No", 1.0 - snap["p_ens_yes"], nb, na),
                 ):
                     if sides is not None and side not in sides:
                         continue
@@ -2026,6 +2055,14 @@ class WeatherStore:
                         continue
                     if not (entry_px_min <= ask <= entry_px_max):
                         continue
+                    if entry_min_p_side is not None and p_side < entry_min_p_side - 1e-9:
+                        continue
+                    if entry_min_gap_mid is not None:
+                        if mid_yes is None:
+                            continue
+                        p_mid_side = mid_yes if side == "Yes" else (1.0 - mid_yes)
+                        if (p_side - p_mid_side) < entry_min_gap_mid - 1e-9:
+                            continue
                     ask_edge = p_side - ask
                     if ask_edge > MAX_EDGE_SANITY:
                         continue
@@ -3076,6 +3113,11 @@ def dashboard_summary_no30h30() -> dict:
     return dashboard_summary(db_path_no30h30(), control=True)
 
 
+def dashboard_summary_no50h30s() -> dict:
+    """Сводка бумажной книги «No 0.30–0.50, p>=0.65, gap>=0.12, 30–54 ч, hold» (/weather-no50h30s)."""
+    return dashboard_summary(db_path_no50h30s(), control=True)
+
+
 def _build_dashboard_summary(target: Path, now: float, *, control: bool = False, book: dict | None = None) -> dict:
     """Сводка бумажной книги. control=True — контрольная книга (своя база, свои px_min/px_max/стороны)."""
     if book is None:
@@ -3267,6 +3309,8 @@ def _self_check() -> None:
     assert should_model_stop(0.54, 0.85, 0.30, 0.40) is True
     assert db_path_no30h30().name == "weather_no30h30.sqlite"
     assert NO30H30_MIN_HOURS == 30.0 and NO30H30_CANCEL_HOURS == 12.0 and NO30H30_USE_STOP is False
+    assert db_path_no50h30s().name == "weather_no50h30s.sqlite"
+    assert (NO50H30S_PX_MAX, NO50H30S_MIN_P, NO50H30S_MIN_GAP) == (0.50, 0.65, 0.12)
     assert _maker_stake(100.0, 100.0, 0.71) == 3.55
     assert _maker_stake(200.0, 200.0, 0.50) == 4.00
     assert _maker_stake(100.0, 2.00, 0.71) is None
@@ -3448,6 +3492,8 @@ def run_control_cycle(
     min_hours: float | None = None,
     cancel_hours: float | None = None,
     use_stop: bool | None = None,
+    min_p_side: float | None = None,
+    min_gap_mid: float | None = None,
     do_resolve: bool = True,
 ) -> dict:
     """Один цикл контрольной бумажной книги по готовым сигналам основного движка."""
@@ -3457,6 +3503,7 @@ def run_control_cycle(
         stats = store.process_cycle(
             rows, now_ts, px_min=px_min, px_max=px_max, allowed_sides=allowed_sides,
             min_hours=min_hours, cancel_hours=cancel_hours, use_stop=use_stop,
+            min_p_side=min_p_side, min_gap_mid=min_gap_mid,
         )
     else:
         stats = {"saved": 0, "filled": 0, "placed": 0, "stopped": 0}
@@ -3500,6 +3547,16 @@ _CONTROL_CLI: dict[str, tuple[str, Path, dict]] = {
             "use_stop": NO30H30_USE_STOP,
         },
     ),
+    "collect-no50h30s": (
+        "weather_no50h30s",
+        db_path_no50h30s(),
+        {
+            "px_min": NO30_PX_MIN, "px_max": NO50H30S_PX_MAX, "allowed_sides": ("No",),
+            "min_hours": NO50H30S_MIN_HOURS, "cancel_hours": NO50H30S_CANCEL_HOURS,
+            "use_stop": NO50H30S_USE_STOP,
+            "min_p_side": NO50H30S_MIN_P, "min_gap_mid": NO50H30S_MIN_GAP,
+        },
+    ),
 }
 
 
@@ -3512,7 +3569,7 @@ def main() -> None:
         "cmd",
         nargs="?",
         default="status",
-        choices=("collect", "collect-min30", "collect-no30", "collect-no60", "collect-no", "collect-no30h30", "once", "status", "backtest"),
+        choices=("collect", "collect-min30", "collect-no30", "collect-no60", "collect-no", "collect-no30h30", "collect-no50h30s", "once", "status", "backtest"),
     )
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
@@ -3544,6 +3601,8 @@ def main() -> None:
                     min_hours=params.get("min_hours"),
                     cancel_hours=params.get("cancel_hours"),
                     use_stop=params.get("use_stop"),
+                    min_p_side=params.get("min_p_side"),
+                    min_gap_mid=params.get("min_gap_mid"),
                     do_resolve=do_res,
                 )
                 http.close()

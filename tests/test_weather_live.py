@@ -2056,6 +2056,47 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(summary["allowedSides"], ["No"])
         self.assertEqual(we.db_path_no30h30().name, "weather_no30h30.sqlite")
 
+    def test_no50h30s_paper_book_cheap_strong_signal(self) -> None:
+        # Кандидат-7: только No 0.30–0.50, p_side >= 0.65, gap над mid >= 0.12, 30–54 ч, hold.
+        folder = Path(tempfile.mkdtemp())
+        book = we.WeatherStore(folder / "weather_no50h30s.sqlite")
+        t0 = time.time()
+        base = {
+            "condition_id": "w-s50", "event_key": "berlin:2026-12-25", "city": "Berlin", "city_key": "berlin",
+            "target_date": "2026-12-25", "unit": "C", "bucket_label": "10°C", "title": "Berlin 10°C?",
+            "yes_token": "tys1", "no_token": "tns1", "liq": 3000.0, "hours_left": 40.0,
+            "p_ens_yes": 0.30, "ens_mean": 10.5, "ens_std": 0.8, "ens_n": 120, "metar_max": None,
+            "yes_bid": 0.50, "yes_ask": 0.54, "no_bid": 0.46, "no_ask": 0.50,
+            "edge_yes": -0.24, "edge_no": 0.20,
+        }
+        # p_no = 0.70 >= 0.65, mid_no = (0.46+0.50)/2 = 0.48, gap = 0.22 >= 0.12;
+        # лимитка lim = min(0.46, 0.62) = 0.46, gap до лимитки 0.24 <= MAKER_MAX_GAP -> вход разрешён.
+        r1 = book.process_cycle(
+            [base], t0, px_min=we.NO30_PX_MIN, px_max=we.NO50H30S_PX_MAX, allowed_sides=("No",),
+            min_hours=we.NO50H30S_MIN_HOURS, cancel_hours=we.NO50H30S_CANCEL_HOURS, use_stop=we.NO50H30S_USE_STOP,
+            min_p_side=we.NO50H30S_MIN_P, min_gap_mid=we.NO50H30S_MIN_GAP,
+        )
+        self.assertEqual(r1["placed"], 1)
+        # Слабый сигнал p_no = 0.58 < 0.65 -> пропуск.
+        r2 = book.process_cycle(
+            [{**base, "condition_id": "w-s50-2", "event_key": "paris:2026-12-25", "city": "Paris", "city_key": "paris",
+              "p_ens_yes": 0.42, "yes_bid": 0.42, "yes_ask": 0.46, "no_bid": 0.54, "no_ask": 0.58}], t0 + 1,
+            px_min=we.NO30_PX_MIN, px_max=we.NO50H30S_PX_MAX, allowed_sides=("No",),
+            min_hours=we.NO50H30S_MIN_HOURS, cancel_hours=we.NO50H30S_CANCEL_HOURS, use_stop=we.NO50H30S_USE_STOP,
+            min_p_side=we.NO50H30S_MIN_P, min_gap_mid=we.NO50H30S_MIN_GAP,
+        )
+        self.assertEqual(r2["placed"], 0)
+        # Уверенность высокая, но цена No 0.55 > 0.50 -> пропуск.
+        r3 = book.process_cycle(
+            [{**base, "condition_id": "w-s50-3", "event_key": "rome:2026-12-25", "city": "Rome", "city_key": "rome",
+              "yes_bid": 0.44, "yes_ask": 0.46, "no_bid": 0.54, "no_ask": 0.58}], t0 + 2,
+            px_min=we.NO30_PX_MIN, px_max=we.NO50H30S_PX_MAX, allowed_sides=("No",),
+            min_hours=we.NO50H30S_MIN_HOURS, cancel_hours=we.NO50H30S_CANCEL_HOURS, use_stop=we.NO50H30S_USE_STOP,
+            min_p_side=we.NO50H30S_MIN_P, min_gap_mid=we.NO50H30S_MIN_GAP,
+        )
+        self.assertEqual(r3["placed"], 0)
+        self.assertEqual(we.db_path_no50h30s().name, "weather_no50h30s.sqlite")
+
 
 if __name__ == "__main__":
     unittest.main()

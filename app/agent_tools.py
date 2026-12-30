@@ -212,6 +212,12 @@ STRATEGIES: dict[str, dict[str, Any]] = {
         "dims": ["city", "trigger", "close_reason", "side"],
         "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
     },
+    "weather-no50h30s": {
+        "title": "Weather (No 0.30–0.50, p>=0.65, gap>=0.12, 30–54 ч, hold)", "db": "weather_no50h30s.sqlite", "table": "paper_bets", "unit": "row",
+        "opened": "opened_at", "closed": "closed_at", "start": 75.0,
+        "dims": ["city", "trigger", "close_reason", "side"],
+        "cost": "stake", "value": "shares * COALESCE(mark, entry_px)",
+    },
     "weather": {
         "title": "Weather", "db": "weather.sqlite", "table": "paper_bets", "unit": "row",
         "opened": "opened_at", "closed": "closed_at", "dims": ["city", "trigger", "close_reason", "side"],

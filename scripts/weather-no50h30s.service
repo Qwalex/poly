@@ -1,0 +1,13 @@
+[Unit]
+Description=Weather weather_no50h30s paper book (No 0.30-0.50, p>=0.65, gap>=0.12, horizon 30-54h, hold)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/docker exec poly-app-1 python3 /app/app/weather_engine.py collect-no50h30s
+Restart=always
+RestartSec=20
+
+[Install]
+WantedBy=multi-user.target
