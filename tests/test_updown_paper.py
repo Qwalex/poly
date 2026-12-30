@@ -104,20 +104,6 @@ class UpDownPaperTests(unittest.TestCase):
         http.quotes = {"tu": {"BUY": "0.85", "SELL": "0.86"}, "td": {"BUY": "0.14", "SELL": "0.15"}}
         self.assertEqual(up.run_once(conn, http, now=self.start + 3700)["entered"], 0)
 
-    def test_near_strike_window_is_skipped(self) -> None:
-        conn = self._conn("n.sqlite")
-        http = _FakeHttp(self.start)
-        # ptb 49050, spot 49050 — дистанция 0 < $50
-        def get(url, params=None, timeout=None):
-            if "binance" in url:
-                return _Resp([[0, 0, 0, 0, 49000.0, 0], [0, 0, 0, 0, 49050.0, 0]])
-            return orig(url, params=params, timeout=timeout)
-        orig = http.get
-        http.get = get
-        r = up.run_once(conn, http, now=self.start + 3700)
-        self.assertEqual(r["entered"], 0)
-        self.assertEqual(r["skippedNear"], 1)
-
     def test_wide_range_window_is_skipped(self) -> None:
         conn = self._conn("c.sqlite")
         http = _FakeHttp(self.start)

@@ -59,9 +59,6 @@ MAX_WINDOW_RANGE = 300.0
 # Стоп по рынку: продаём сторону, если её bid упал до 0.40 или ниже (резкое падение котировки,
 # рынок уже «сдал» сторону). Проверка 2/3→1/3: test ROI +4.72% (t=3.58) против +4.31% (t=2.53) без стопа.
 STOP_BID = 0.40
-# Вход только при запасе до страйка > $50 (BTC уже ушёл в пользу фаворита; не берём «на самом дне»).
-# Проверка 2/3→1/3: test ROI +3.64% (n=120) при том же стопе; база без фильтра +4.72%.
-MIN_DISTANCE_USD = 50.0
 MIN_SHARES = 5.0
 MIN_STAKE = 1.0
 STAKE_PCT = 0.02
@@ -306,16 +303,6 @@ def window_stats(http: httpx.Client, start: int, now: float) -> tuple[float, flo
     return max(closes) - min(closes), closes[-1]
 
 
-def window_calm(http: httpx.Client, start: int, now: float) -> float | None:
-    st = window_stats(http, start, now)
-    return None if st is None else st[0]
-
-
-def _distance_usd(spot: float, ptb: float, side: str) -> float:
-    """Насколько BTC ушёл от price_to_beat в пользу купленной стороны, $."""
-    return (spot - ptb) if side == "Up" else (ptb - spot)
-
-
 def clob_winner(http: httpx.Client, condition_id: str) -> str | None:
     try:
         r = http.get(f"{CLOB_BASE}/markets/{condition_id}", timeout=HTTP_TIMEOUT)
@@ -432,7 +419,6 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
     resolved = 0
     stopped = 0
     skipped_range = 0
-    skipped_near = 0
 
     with conn:
         # 1. Текущее окно: запись метаданных, котировки, вход/маркировка
@@ -473,19 +459,11 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
                 ask, side, bid = best
                 stats = window_stats(http, cur_start, now_f)
                 rng = None if stats is None else stats[0]
-                spot = None if stats is None else stats[1]
                 # Отсечка разболтанных окон: путь BTC от старта шире $300 — не входим
                 calm = rng is not None and rng <= MAX_WINDOW_RANGE
                 if rng is not None and not calm:
                     skipped_range += 1
-                # Запас до страйка: BTC должен быть в пользу фаворита не ближе $50 от price_to_beat
-                dist = None
-                if spot is not None and window["price_to_beat"] is not None:
-                    dist = _distance_usd(spot, float(window["price_to_beat"]), side)
-                dist_ok = dist is not None and dist >= MIN_DISTANCE_USD
-                if calm and dist is not None and not dist_ok:
-                    skipped_near += 1
-                if calm and dist_ok and ask >= MIN_ASK and ask < 1.0:
+                if calm and ask >= MIN_ASK and ask < 1.0:
                     _cash, equity = _balances(conn)
                     stake = _stake_for(equity, _cash, ask)
                     if stake is not None and window["condition_id"]:
@@ -562,7 +540,7 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
         _record_equity(conn, now_f)
 
     return {"start": cur_start, "entered": entered, "resolved": resolved,
-            "stopped": stopped, "skippedRange": skipped_range, "skippedNear": skipped_near}
+            "stopped": stopped, "skippedRange": skipped_range}
 
 
 def summary(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Any]:
@@ -613,7 +591,6 @@ def summary(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Any
             "priceToBeat": cur["price_to_beat"] if cur is not None else None,
             "entryOffset": int(MIN_ENTRY_OFFSET),
             "maxRange": MAX_WINDOW_RANGE,
-            "minDistance": MIN_DISTANCE_USD,
             "stopBid": STOP_BID,
         },
         "paper": {
@@ -646,7 +623,7 @@ def dashboard_summary(path: Path | None = None) -> dict[str, Any]:
         "online": False, "lastTs": None, "ageSec": None,
         "window": {"start": 0, "end": 0, "offset": 0, "priceToBeat": None,
                    "entryOffset": int(MIN_ENTRY_OFFSET), "maxRange": MAX_WINDOW_RANGE,
-                   "minDistance": MIN_DISTANCE_USD, "stopBid": STOP_BID},
+                   "stopBid": STOP_BID},
         "paper": {
             "start": START_CASH, "cash": START_CASH, "equity": START_CASH, "locked": 0.0,
             "closedPnl": 0.0, "feesPaid": 0.0, "wins": 0, "losses": 0,
@@ -685,9 +662,9 @@ async def run_loop(resolve_client: Any = None) -> None:
             res = await asyncio.to_thread(_cycle, db_path(), now)
             last_resolve = now
             log.info(
-                "updown-paper цикл: start=%s entered=%d resolved=%d stopped=%d skipped_range=%d skipped_near=%d",
+                "updown-paper цикл: start=%s entered=%d resolved=%d stopped=%d skipped_range=%d",
                 res["start"], res["entered"], res["resolved"], res.get("stopped", 0),
-                res.get("skippedRange", 0), res.get("skippedNear", 0),
+                res.get("skippedRange", 0),
             )
         except Exception:
             log.warning("ошибка цикла updown-paper", exc_info=True)
@@ -759,14 +736,6 @@ def _self_check() -> None:
     s = summary(conn, end + 20)
     assert s["paper"]["wins"] == 1 and s["paper"]["equity"] > START_CASH
     json.dumps(s, allow_nan=False)
-
-    # дистанция < $50 до страйка: BTC почти вернулся к цене старта — не входим
-    conn_near = connect(folder / "near.sqlite")
-    init_db(conn_near)
-    http_near = FakeHttp()
-    http_near.event["eventMetadata"]["priceToBeat"] = 49200.0
-    assert run_once(conn_near, http_near, now=start + 3700)["entered"] == 0
-    assert run_once(conn_near, http_near, now=start + 3700)["skippedNear"] == 1
 
     # стоп: bid стороны упал до 0.40 — продаём и закрываем ставку
     http2 = FakeHttp()
