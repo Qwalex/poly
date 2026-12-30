@@ -1116,6 +1116,70 @@ def _read_bundle() -> dict[str, Any]:
         conn.close()
 
 
+def _read_updown() -> dict[str, Any]:
+    """Бумажный фаворит 4h ≥ 0.90 (data/updown_paper.sqlite)."""
+    from app.updown_paper import START_CASH, db_path
+
+    subtitle = "BTC 4h · сторона с ask ≥ 0,90 после 30 с · тейкер 1%"
+    note = "Эксперимент · бумага, без ордеров"
+    conn = _open_ro(db_path())
+    if conn is None:
+        return _offline_card("updown", "Фаворит 4h ≥ 0,90 (бумага)", "/updown", "paper", subtitle, START_CASH)
+    try:
+        acc = conn.execute("SELECT cash, started_at FROM paper_account WHERE id = 1").fetchone()
+        if not acc:
+            return _offline_card("updown", "Фаворит 4h ≥ 0,90 (бумага)", "/updown", "paper", subtitle, START_CASH)
+        cash = float(acc["cash"])
+        op = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(shares * COALESCE(mark, entry_ask)), 0) AS val
+               FROM paper_bets WHERE status = 'open'"""
+        ).fetchone()
+        cl = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN COALESCE(pnl, 0) > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                      MAX(closed_at) AS last_at
+               FROM paper_bets WHERE status = 'closed'"""
+        ).fetchone()
+        open_cnt = int(op["cnt"] or 0)
+        open_val = float(op["val"] or 0.0)
+        closed_cnt = int(cl["cnt"] or 0)
+        wins = int(cl["wins"] or 0)
+        equity = cash + open_val
+        pnl = equity - START_CASH
+        spark = _append_current(_sparkline(conn, "equity_snapshots"), START_CASH, equity)
+        last_eq = conn.execute("SELECT MAX(observed_at) AS ts FROM equity_snapshots").fetchone()
+        updated = (last_eq["ts"] if last_eq and last_eq["ts"] else None) or cl["last_at"] or acc["started_at"]
+        return {
+            "key": "updown",
+            "title": "Фаворит 4h ≥ 0,90 (бумага)",
+            "href": "/updown",
+            "mode": "paper",
+            "status": "active",
+            "available": True,
+            "subtitle": subtitle,
+            "note": note,
+            "start": round(START_CASH, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "locked": round(open_val, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, START_CASH),
+            "openPositions": open_cnt,
+            "openOrders": 0,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "ставок",
+            "sparkline": spark,
+            "startedAt": acc["started_at"],
+            "updatedAt": updated,
+        }
+    finally:
+        conn.close()
+
+
 def _read_paper_engine(
     key: str,
     title: str,
@@ -1466,6 +1530,7 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
         ),
         ("ai-paper", _read_ai_paper),
         ("bundle", _read_bundle),
+        ("updown", _read_updown),
         ("markets", lambda: _read_markets_auto(state, host)),
     )
 
