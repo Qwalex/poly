@@ -12,6 +12,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 import traceback
 from datetime import datetime
@@ -33,6 +34,12 @@ STALE_ON = 60
 STALE_OFF = 15
 START_GRACE = 90
 STATE_PATH = db.DATA_DIR / "telegram_state.json"
+OUTBOX_PATH = db.DATA_DIR / "telegram_outbox.sqlite"
+OUTBOX_RETRY_AFTER = 15.0
+OUTBOX_TTL = 24 * 3600
+OUTBOX_MAX_TRIES = 48
+OUTBOX_KEEP_DAYS = 7
+_OUTBOX_LOCK = threading.Lock()
 
 PROG = {"off": tr("none"), "add": tr("add stake"), "multiply": tr("multiply stake")}
 PROG_ORDER = ("off", "add", "multiply")
@@ -114,40 +121,191 @@ def credentials() -> tuple[str, set[int]]:
     return token, chats
 
 
-def notify_text(text: str) -> bool:
-    """Синхронно шлёт обычный текст в чаты из credentials. Сбой чата не поднимает исключение."""
+def _outbox_connect() -> sqlite3.Connection:
+    """Очередь недоставленных уведомлений: отдельная база, сбои не должны ронять торговлю."""
+    OUTBOX_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(OUTBOX_PATH, timeout=10, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at REAL NOT NULL,
+            chat_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            tries INTEGER NOT NULL DEFAULT 0,
+            next_try_at REAL NOT NULL,
+            last_error TEXT NOT NULL DEFAULT '',
+            delivered_at REAL
+        )""")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox (delivered_at, next_try_at, id)")
+    return conn
+
+
+def _send_telegram_chat(client: httpx.Client, token: str, chat: int, body: str) -> tuple[bool, str]:
+    """Одна попытка отправки одному чату. Исключение не поднимает: (успех, причина)."""
+    try:
+        response = client.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": chat,
+                "text": body[:4000],
+                "disable_web_page_preview": True,
+            },
+        )
+        try:
+            data = response.json()
+        except Exception:
+            data = {}
+        if response.status_code == 200 and data.get("ok"):
+            return True, ""
+        desc = data.get("description") or f"HTTP {response.status_code}"
+        return False, _redact(str(desc), token)
+    except Exception as exc:
+        return False, _redact(str(exc), token)
+
+
+def _outbox_enqueue(body: str, chats: set[int], reason: str) -> bool:
+    now = time.time()
+    try:
+        with _OUTBOX_LOCK:
+            conn = _outbox_connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for chat in sorted(chats):
+                    conn.execute(
+                        "INSERT INTO outbox (created_at, chat_id, text, next_try_at, last_error) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (now, int(chat), body[:4000], now + OUTBOX_RETRY_AFTER, reason[:300]),
+                    )
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+    except Exception as exc:
+        log.warning("телеграм: очередь недоступна: %s", _redact(str(exc), ""))
+        return False
+
+
+def _ping_body(text) -> str:
+    body = str(text or "").strip()
+    return body if len(body) <= 4000 else body[:3999] + "…"
+
+
+def _prune_outbox(conn: sqlite3.Connection, now: float) -> None:
+    keep = now - OUTBOX_KEEP_DAYS * 24 * 3600
+    try:
+        conn.execute(
+            "DELETE FROM outbox WHERE (delivered_at IS NOT NULL AND delivered_at < ?) "
+            "OR (delivered_at IS NULL AND created_at < ?)",
+            (keep, now - OUTBOX_TTL),
+        )
+    except sqlite3.Error:
+        pass
+
+
+def flush_outbox(limit: int = 50, now: float | None = None) -> dict:
+    """Повторяет недоставленные сообщения из outbox. Вызывается из цикла бота и при старте."""
+    now = time.time() if now is None else float(now)
     token, chats = credentials()
-    body = (text or "").strip()
+    if not token or not chats:
+        return {"sent": 0, "kept": 0, "dropped": 0}
+    sent = kept = dropped = 0
+    try:
+        with _OUTBOX_LOCK:
+            conn = _outbox_connect()
+            try:
+                _prune_outbox(conn, now)
+                rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM outbox WHERE delivered_at IS NULL AND next_try_at <= ? "
+                    "ORDER BY id ASC LIMIT ?", (now, int(limit)))]
+                if not rows:
+                    return {"sent": 0, "kept": 0, "dropped": 0}
+                with httpx.Client(timeout=8.0, trust_env=False) as client:
+                    for row in rows:
+                        chat = int(row["chat_id"])
+                        body = str(row["text"] or "").strip()
+                        if chat not in chats:
+                            conn.execute(
+                                "UPDATE outbox SET delivered_at = ?, last_error = ? WHERE id = ?",
+                                (now, "чат не в TELEGRAM_CHAT_ID", row["id"]),
+                            )
+                            dropped += 1
+                            continue
+                        if not body:
+                            conn.execute("DELETE FROM outbox WHERE id = ?", (row["id"],))
+                            dropped += 1
+                            continue
+                        ok, err = _send_telegram_chat(client, token, chat, body)
+                        if ok:
+                            conn.execute(
+                                "UPDATE outbox SET delivered_at = ?, last_error = '', tries = tries + 1 WHERE id = ?",
+                                (now, row["id"]),
+                            )
+                            sent += 1
+                            continue
+                        tries = int(row["tries"] or 0) + 1
+                        age = now - float(row["created_at"] or now)
+                        if tries >= OUTBOX_MAX_TRIES or age >= OUTBOX_TTL:
+                            conn.execute("DELETE FROM outbox WHERE id = ?", (row["id"],))
+                            dropped += 1
+                            log.warning("телеграм: сообщение из очереди снято после %s попыток: %s", tries, err)
+                        else:
+                            delay = min(300.0, OUTBOX_RETRY_AFTER * (2 ** min(tries, 5)))
+                            conn.execute(
+                                "UPDATE outbox SET tries = ?, next_try_at = ?, last_error = ? WHERE id = ?",
+                                (tries, now + delay, err[:300], row["id"]),
+                            )
+                            kept += 1
+                            log.warning("телеграм: повтор из очереди не удался в %s: %s", chat, err)
+            finally:
+                conn.close()
+    except Exception as exc:
+        log.warning("телеграм: очередь не открылась: %s", _redact(str(exc), token))
+        return {"sent": sent, "kept": kept, "dropped": dropped}
+    if sent:
+        log.info("телеграм: из очереди дослано %d", sent)
+    return {"sent": sent, "kept": kept, "dropped": dropped}
+
+
+def notify_text(text: str) -> bool:
+    """Синхронно шлёт обычный текст в чаты из credentials. Сбой чата не поднимает исключение.
+    True — доставлено или надёжно сохранено в очереди; False — сообщение потеряно."""
+    token, chats = credentials()
+    body = _ping_body(text)
     if not token or not chats or not body:
         if body and (not token or not chats):
             log.info("телеграм: сообщение не отправлено, нет токена или чата")
         return False
+    failed_chats: list[int] = []
     ok = False
     try:
         with httpx.Client(timeout=8.0, trust_env=False) as client:
             for chat in sorted(chats):
-                try:
-                    response = client.post(
-                        f"https://api.telegram.org/bot{token}/sendMessage",
-                        json={
-                            "chat_id": chat,
-                            "text": body[:4000],
-                            "disable_web_page_preview": True,
-                        },
-                    )
-                    try:
-                        data = response.json()
-                    except Exception:
-                        data = {}
-                    if response.status_code == 200 and data.get("ok"):
-                        ok = True
-                    else:
-                        desc = data.get("description") or response.status_code
-                        log.warning("телеграм: не отправилось в %s: %s", chat, _redact(str(desc), token))
-                except Exception as exc:
-                    log.warning("телеграм: не отправилось в %s: %s", chat, _redact(str(exc), token))
+                delivered, err = _send_telegram_chat(client, token, chat, body)
+                if delivered:
+                    ok = True
+                else:
+                    failed_chats.append(chat)
+                    log.warning("телеграм: не отправилось в %s: %s", chat, err)
     except Exception as exc:
+        failed_chats = sorted(chats)
         log.warning("телеграм: отправка не удалась: %s", _redact(str(exc), token))
+    if failed_chats:
+        queued = _outbox_enqueue(body, set(failed_chats), "не доставлено")
+        if queued:
+            log.info("телеграм: сообщение поставлено в очередь для чатов %s", failed_chats)
+            return True
+        log.warning("телеграм: сообщение потеряно, очередь недоступна")
     return ok
 
 
@@ -1561,11 +1719,16 @@ class Bot:
 
     async def watch(self) -> None:
         await asyncio.sleep(2)
+        try:
+            await asyncio.to_thread(flush_outbox)
+        except Exception as exc:
+            log.warning("телеграм: очередь при старте: %s", _redact(str(exc), self.token))
         while True:
             try:
                 if not self.store.data.get("bootstrapped"):
                     await self._arm()
                 await self._sync()
+                await asyncio.to_thread(flush_outbox)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
