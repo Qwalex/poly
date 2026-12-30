@@ -251,7 +251,7 @@ class CopyBook:
                   created_at text not null
                 );
                 create table if not exists positions (
-                  token_id text primary key,
+                  token_id text not null,
                   leader_wallet text not null default '',
                   leader_name text not null default '',
                   condition_id text not null default '',
@@ -267,7 +267,8 @@ class CopyBook:
                   close_price real,
                   pnl real,
                   close_reason text not null default '',
-                  mark real
+                  mark real,
+                  primary key (token_id, leader_wallet)
                 );
                 create table if not exists ledger (
                   id integer primary key autoincrement,
@@ -278,11 +279,12 @@ class CopyBook:
                   note text not null default ''
                 );
                 create table if not exists follows (
-                  token_id text primary key,
+                  token_id text not null,
                   leader_wallet text not null default '',
                   leader_usdc real not null default 0,
                   copied_usdc real not null default 0,
-                  leader_shares real not null default 0
+                  leader_shares real not null default 0,
+                  primary key (token_id, leader_wallet)
                 );
                 create table if not exists equity_snapshots (
                   id integer primary key autoincrement,
@@ -310,15 +312,86 @@ class CopyBook:
                 ("leader_wallet", "text not null default ''"),
                 ("leader_name", "text not null default ''"),
                 ("fee", "real not null default 0"),
+                ("condition_id", "text not null default ''"),
+                ("title", "text not null default ''"),
+                ("outcome", "text not null default ''"),
+                ("event_slug", "text not null default ''"),
+                ("close_reason", "text not null default ''"),
+                ("closed_at", "text"),
+                ("close_price", "real"),
+                ("pnl", "real"),
             ):
                 if col not in pos_cols:
                     conn.execute(f"alter table positions add column {col} {ddl}")
+            # Ключ позиции — пара (лидер, токен): чужой лидер не должен доливать или закрывать нашу позицию.
+            pos_pk = [
+                r[1]
+                for r in sorted(conn.execute("pragma table_info(positions)").fetchall(), key=lambda r: r[5])
+                if int(r[5] or 0) > 0
+            ]
+            if pos_pk != ["token_id", "leader_wallet"]:
+                conn.executescript(
+                    """
+                    create table positions_v2 (
+                      token_id text not null,
+                      leader_wallet text not null default '',
+                      leader_name text not null default '',
+                      condition_id text not null default '',
+                      title text not null default '',
+                      outcome text not null default '',
+                      event_slug text not null default '',
+                      shares real not null,
+                      price real not null,
+                      stake real not null,
+                      opened_at text not null,
+                      status text not null,
+                      closed_at text,
+                      close_price real,
+                      pnl real,
+                      close_reason text not null default '',
+                      mark real,
+                      fee real not null default 0,
+                      primary key (token_id, leader_wallet)
+                    );
+                    insert into positions_v2 (
+                      token_id, leader_wallet, leader_name, condition_id, title, outcome, event_slug,
+                      shares, price, stake, opened_at, status, closed_at, close_price, pnl, close_reason, mark, fee
+                    )
+                    select token_id, lower(leader_wallet), leader_name, condition_id, title, outcome, event_slug,
+                           shares, price, stake, opened_at, status, closed_at, close_price, pnl, close_reason, mark, fee
+                    from positions;
+                    drop table positions;
+                    alter table positions_v2 rename to positions;
+                    """
+                )
 
             fol_cols = {r[1] for r in conn.execute("pragma table_info(follows)")}
             if "leader_shares" not in fol_cols:
                 conn.execute("alter table follows add column leader_shares real not null default 0")
             if "leader_wallet" not in fol_cols:
                 conn.execute("alter table follows add column leader_wallet text not null default ''")
+            fol_pk = [
+                r[1]
+                for r in sorted(conn.execute("pragma table_info(follows)").fetchall(), key=lambda r: r[5])
+                if int(r[5] or 0) > 0
+            ]
+            if fol_pk != ["token_id", "leader_wallet"]:
+                conn.executescript(
+                    """
+                    create table follows_v2 (
+                      token_id text not null,
+                      leader_wallet text not null default '',
+                      leader_usdc real not null default 0,
+                      copied_usdc real not null default 0,
+                      leader_shares real not null default 0,
+                      primary key (token_id, leader_wallet)
+                    );
+                    insert or ignore into follows_v2 (token_id, leader_wallet, leader_usdc, copied_usdc, leader_shares)
+                    select token_id, lower(leader_wallet), leader_usdc, copied_usdc, leader_shares from follows;
+                    drop table follows;
+                    alter table follows_v2 rename to follows;
+                    """
+                )
 
             ldr_cols = {r[1] for r in conn.execute("pragma table_info(leaders)")}
             if "budget" not in ldr_cols:
@@ -464,19 +537,23 @@ class CopyBook:
         copied_usdc: float,
         leader_shares: float,
     ) -> None:
+        lw = (leader_wallet or "").strip().lower()
         conn.execute(
             """insert into follows (token_id, leader_wallet, leader_usdc, copied_usdc, leader_shares)
                values (?, ?, ?, ?, ?)
-               on conflict(token_id) do update set
-                 leader_wallet = excluded.leader_wallet,
+               on conflict(token_id, leader_wallet) do update set
                  leader_usdc = excluded.leader_usdc,
                  copied_usdc = excluded.copied_usdc,
                  leader_shares = excluded.leader_shares""",
-            (token, leader_wallet, leader_usdc, copied_usdc, leader_shares),
+            (token, lw, leader_usdc, copied_usdc, leader_shares),
         )
 
-    def _forget(self, conn: sqlite3.Connection, token: str) -> None:
-        conn.execute("delete from follows where token_id = ?", (token,))
+    def _forget(self, conn: sqlite3.Connection, token: str, leader_wallet: str = "") -> None:
+        lw = (leader_wallet or "").strip().lower()
+        if lw:
+            conn.execute("delete from follows where token_id = ? and lower(leader_wallet) = ?", (token, lw))
+        else:
+            conn.execute("delete from follows where token_id = ?", (token,))
 
     def _buy_share(
         self,
@@ -494,8 +571,10 @@ class CopyBook:
         his_shares: float,
         fee_rate: float = 0.0,
     ) -> tuple[str, float | None, float | None, float]:
+        lw = (leader_wallet or "").strip().lower()
         row = conn.execute(
-            "select leader_usdc, copied_usdc, leader_shares from follows where token_id = ?", (token,)
+            "select leader_usdc, copied_usdc, leader_shares from follows where token_id = ? and lower(leader_wallet) = ?",
+            (token, lw),
         ).fetchone()
         leader_usdc = float(row["leader_usdc"]) if row else 0.0
         copied = float(row["copied_usdc"]) if row else 0.0
@@ -503,9 +582,10 @@ class CopyBook:
         leader_usdc += his
         leader_shares += his_shares
 
-        budget, leader_cash, leader_equity, _leader_open_cost = self._leader_account(conn, leader_wallet)
+        budget, leader_cash, leader_equity, _leader_open_cost = self._leader_account(conn, lw)
         open_row = conn.execute(
-            "select status, shares, stake, coalesce(fee, 0) as fee from positions where token_id = ?", (token,)
+            "select status, shares, stake, coalesce(fee, 0) as fee from positions where token_id = ? and lower(leader_wallet) = ?",
+            (token, lw),
         ).fetchone()
         is_open = open_row is not None and open_row["status"] == "open"
         already_stake = float(open_row["stake"]) if is_open else 0.0
@@ -570,17 +650,17 @@ class CopyBook:
                      token_id, leader_wallet, leader_name, condition_id, title, outcome, event_slug,
                      shares, price, stake, fee, opened_at, status, mark
                    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)""",
-                (token, leader_wallet, leader_name, condition, title, outcome, event_slug, shares, fill_price, stake, fee, _now(), fill_price),
+                (token, lw, leader_name, condition, title, outcome, event_slug, shares, fill_price, stake, fee, _now(), fill_price),
             )
             kind, decision = "open", "opened"
         elif open_row["status"] != "open":
             conn.execute(
                 """update positions
-                   set leader_wallet = ?, leader_name = ?, condition_id = ?, title = ?, outcome = ?, event_slug = ?,
+                   set leader_name = ?, condition_id = ?, title = ?, outcome = ?, event_slug = ?,
                        shares = ?, price = ?, stake = ?, fee = ?, opened_at = ?, status = 'open',
                        closed_at = null, close_price = null, pnl = null, close_reason = '', mark = ?
-                   where token_id = ?""",
-                (leader_wallet, leader_name, condition, title, outcome, event_slug, shares, fill_price, stake, fee, _now(), fill_price, token),
+                   where token_id = ? and lower(leader_wallet) = ?""",
+                (leader_name, condition, title, outcome, event_slug, shares, fill_price, stake, fee, _now(), fill_price, token, lw),
             )
             kind, decision = "open", "opened"
         else:
@@ -590,8 +670,8 @@ class CopyBook:
             conn.execute(
                 """update positions
                    set shares = ?, stake = ?, fee = ?, price = ?, condition_id = ?, title = ?, outcome = ?, event_slug = ?, mark = ?
-                   where token_id = ? and status = 'open'""",
-                (total_shares, total_stake, total_fee, total_stake / total_shares, condition, title, outcome, event_slug, fill_price, token),
+                   where token_id = ? and lower(leader_wallet) = ? and status = 'open'""",
+                (total_shares, total_stake, total_fee, total_stake / total_shares, condition, title, outcome, event_slug, fill_price, token, lw),
             )
             kind, decision = "add", "added"
         conn.execute(
@@ -610,15 +690,18 @@ class CopyBook:
         his_shares: float | None,
         fee_rate: float = 0.0,
     ) -> tuple[str, float | None, float | None, float]:
+        lw = (leader_wallet or "").strip().lower()
         row = conn.execute(
-            "select * from positions where token_id = ? and status = 'open'", (token,)
+            "select * from positions where token_id = ? and lower(leader_wallet) = ? and status = 'open'",
+            (token, lw),
         ).fetchone()
         if row is None:
-            self._forget(conn, token)
+            self._forget(conn, token, lw)
             return "no_position", None, None, 0.0
 
         follow = conn.execute(
-            "select leader_usdc, copied_usdc, leader_shares from follows where token_id = ?", (token,)
+            "select leader_usdc, copied_usdc, leader_shares from follows where token_id = ? and lower(leader_wallet) = ?",
+            (token, lw),
         ).fetchone()
         leader_shares = float(follow["leader_shares"]) if follow else 0.0
         if his_shares is not None and his_shares > 0 and leader_shares > 1e-9:
@@ -642,14 +725,14 @@ class CopyBook:
         net_proceeds = max(0.0, gross_proceeds - sell_fee)
 
         if is_full:
-            self._forget(conn, token)
+            self._forget(conn, token, lw)
             pnl = net_proceeds - stake - entry_fee
             conn.execute("update account set cash = cash + ? where id = 1", (net_proceeds,))
             conn.execute(
                 """update positions
                    set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, fee = ?, close_reason = 'sell', mark = ?
-                   where token_id = ?""",
-                (_now(), fill_price, pnl, entry_fee + sell_fee, fill_price, token),
+                   where token_id = ? and lower(leader_wallet) = ?""",
+                (_now(), fill_price, pnl, entry_fee + sell_fee, fill_price, token, lw),
             )
             conn.execute(
                 "insert into ledger (ts, kind, amount, token_id, note) values (?, 'sell', ?, ?, ?)",
@@ -664,8 +747,8 @@ class CopyBook:
         conn.execute(
             """update positions
                set shares = ?, stake = ?, fee = ?, price = ?, mark = ?
-               where token_id = ? and status = 'open'""",
-            (rem_shares, rem_stake, rem_fee, rem_stake / rem_shares if rem_shares > 0 else fill_price, fill_price, token),
+               where token_id = ? and lower(leader_wallet) = ? and status = 'open'""",
+            (rem_shares, rem_stake, rem_fee, rem_stake / rem_shares if rem_shares > 0 else fill_price, fill_price, token, lw),
         )
         conn.execute(
             "insert into ledger (ts, kind, amount, token_id, note) values (?, 'partial_sell', ?, ?, ?)",
@@ -676,7 +759,7 @@ class CopyBook:
             self._remember(
                 conn,
                 token,
-                leader_wallet,
+                lw,
                 float(follow["leader_usdc"]) * keep,
                 float(follow["copied_usdc"]) * keep,
                 max(0.0, leader_shares - (his_shares or 0.0)),
@@ -840,31 +923,37 @@ class CopyBook:
 
     def settle(self, token_id: str, winning_token: str) -> bool:
         with self._lock, self._connect() as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 "select * from positions where token_id = ? and status = 'open'", (token_id,)
-            ).fetchone()
-            if row is None or not winning_token:
+            ).fetchall()
+            if not rows or not winning_token:
                 return False
             won = winning_token == token_id
             close_price = 1.0 if won else 0.0
-            proceeds = float(row["shares"]) * close_price
-            entry_fee = float(row["fee"] if "fee" in row.keys() and row["fee"] is not None else 0.0)
-            pnl = proceeds - float(row["stake"]) - entry_fee
             reason = "resolved_win" if won else "resolved_loss"
-            conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
-            conn.execute(
-                """update positions
-                   set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?
-                   where token_id = ?""",
-                (_now(), close_price, pnl, reason, close_price, token_id),
-            )
-            conn.execute(
-                "insert into ledger (ts, kind, amount, token_id, note) values (?, 'resolve', ?, ?, ?)",
-                (_now(), proceeds, token_id, REASONS[reason]),
-            )
-            self._forget(conn, token_id)
-            self._record_snapshot(conn)
-            return True
+            now = _now()
+            settled = False
+            for row in rows:
+                proceeds = float(row["shares"]) * close_price
+                entry_fee = float(row["fee"] if "fee" in row.keys() and row["fee"] is not None else 0.0)
+                pnl = proceeds - float(row["stake"]) - entry_fee
+                lw = (row["leader_wallet"] or "").strip().lower()
+                conn.execute("update account set cash = cash + ? where id = 1", (proceeds,))
+                conn.execute(
+                    """update positions
+                       set status = 'closed', closed_at = ?, close_price = ?, pnl = ?, close_reason = ?, mark = ?
+                       where token_id = ? and leader_wallet = ?""",
+                    (now, close_price, pnl, reason, close_price, token_id, lw),
+                )
+                conn.execute(
+                    "insert into ledger (ts, kind, amount, token_id, note) values (?, 'resolve', ?, ?, ?)",
+                    (now, proceeds, token_id, REASONS[reason]),
+                )
+                self._forget(conn, token_id, lw)
+                settled = True
+            if settled:
+                self._record_snapshot(conn)
+            return settled
 
     def open_positions(self) -> list[dict]:
         with self._lock, self._connect(readonly=True) as conn:
@@ -1100,7 +1189,7 @@ def _self_check() -> None:
     assert r_w2["decision"] == "opened" and abs(r_w2["stake"] - _cents(w2_budget * MAX_POS_SHARE)) < 0.02
     assert r_w2["fee"] == 0.0  # Ornn GPU -> zero_fees
 
-    # 7. Лимит концентрации по event_slug (не более MAX_EVENT_POSITIONS разных токенов на одно событие)
+    # 7. Лимит концентрации по event_slug (не более MAX_EVENT_POSITIONS открытых токенов на одно событие)
     r_ev1 = book.apply(
         [cmd(dedupeKey="ev1", wallet=w2, leaderSlot="paper-2", leaderName="Weather", tokenId="tok_ev1", eventSlug="ev-same", usdcSize=300, size=600)],
         quotes={"tok_ev1": {"bid": 0.49, "ask": 0.50}},
@@ -1127,6 +1216,28 @@ def _self_check() -> None:
         require_live_quote=True,
     )[0]
     assert r_ev4["decision"] == "opened"
+
+    # 9. Разные лидеры на одном токене: позиции независимы, чужой SELL не трогает нашу позицию
+    book.apply(
+        [cmd(dedupeKey="w2_same_tok", wallet=w2, leaderSlot="paper-2", leaderName="Weather", tokenId="tok1", price=0.50, usdcSize=300, size=600)],
+        quotes={"tok1": {"bid": 0.49, "ask": 0.51}},
+        require_live_quote=True,
+    )
+    with book._lock, book._connect() as conn:
+        p1 = conn.execute("select shares, stake from positions where token_id = 'tok1' and lower(leader_wallet) = ? and status = 'open'", (w1.lower(),)).fetchone()
+        p2 = conn.execute("select shares, stake from positions where token_id = 'tok1' and lower(leader_wallet) = ? and status = 'open'", (w2.lower(),)).fetchone()
+    assert p1 is not None and p2 is not None and p1["shares"] != p2["shares"]
+    r_w2_sell = book.apply(
+        [cmd(dedupeKey="w2_sell_tok1", wallet=w2, leaderSlot="paper-2", leaderName="Weather", side="SELL", price=0.68, size=1000, usdcSize=680)],
+        quotes={"tok1": {"bid": 0.68, "ask": 0.70}},
+        require_live_quote=True,
+    )[0]
+    assert r_w2_sell["decision"] == "closed"
+    with book._lock, book._connect() as conn:
+        p1_after = conn.execute("select shares, status from positions where token_id = 'tok1' and lower(leader_wallet) = ? and status = 'open'", (w1.lower(),)).fetchone()
+        p2_after = conn.execute("select status from positions where token_id = 'tok1' and lower(leader_wallet) = ?", (w2.lower(),)).fetchone()
+    assert p1_after is not None and p1_after["shares"] == p1["shares"]
+    assert p2_after is not None and p2_after["status"] == "closed"
 
     s = book.summary()
     assert s["avgSlippageCents"] is not None

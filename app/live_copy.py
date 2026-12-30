@@ -749,7 +749,8 @@ class LiveCopyBook:
                 return _log_skip("no_cash", f"свободный остаток счёта {cash:.2f} $ < {MIN_STAKE:.2f} $")
 
             open_row = conn.execute(
-                "select status, shares, stake, coalesce(fee, 0) as fee from positions where token_id = ?", (token,)
+                "select status, shares, stake, coalesce(fee, 0) as fee from positions where token_id = ? and lower(leader_wallet) = ?",
+                (token, leader["wallet"]),
             ).fetchone()
             is_open = open_row is not None and open_row["status"] == "open"
             already_stake = float(open_row["stake"]) if is_open else 0.0
@@ -931,7 +932,10 @@ class LiveCopyBook:
                          leader_shares = excluded.leader_shares""",
                     (plan["token"], plan["leader_wallet"], plan["leader_usdc"], plan["copied"] + covered, plan["leader_shares"]),
                 )
-                existing = conn.execute("select * from positions where token_id = ?", (plan["token"],)).fetchone()
+                existing = conn.execute(
+                    "select * from positions where token_id = ? and lower(leader_wallet) = ?",
+                    (plan["token"], plan["leader_wallet"]),
+                ).fetchone()
                 if existing is None or existing["status"] != "open":
                     conn.execute(
                         """insert or replace into positions (
@@ -953,11 +957,11 @@ class LiveCopyBook:
                     conn.execute(
                         """update positions
                            set shares = ?, stake = ?, fee = ?, price = ?, mark = ?, order_id = ?,
-                               leader_wallet = ?, leader_name = ?
-                           where token_id = ? and status = 'open'""",
+                               leader_name = ?
+                           where token_id = ? and leader_wallet = ? and status = 'open'""",
                         (
                             tot_sh, tot_st, tot_fee, tot_st / tot_sh, fill_price, order_id or existing["order_id"],
-                            plan["leader_wallet"], plan["leader_name"], plan["token"],
+                            plan["leader_name"], plan["token"], plan["leader_wallet"],
                         ),
                     )
                 self._record_snapshot(conn)
@@ -1063,7 +1067,10 @@ class LiveCopyBook:
                        where id = ?""",
                     (px, round(usd, 4), round(sh, 6), f"подтверждено по CLOB trades: {usd:.2f} $ @ {px:.3f}", row["id"]),
                 )
-                existing = conn.execute("select * from positions where token_id = ?", (row["token_id"],)).fetchone()
+                existing = conn.execute(
+                    "select * from positions where token_id = ? and lower(leader_wallet) = ?",
+                    (row["token_id"], str(row.get("leader_wallet") or "").strip().lower()),
+                ).fetchone()
                 if existing is None or existing["status"] != "open":
                     est_fee = calc_taker_fee(usd, px, estimate_taker_fee_rate("", str(row.get("title") or "")))
                     conn.execute(
