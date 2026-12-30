@@ -123,6 +123,25 @@ class UpDownPaperTests(unittest.TestCase):
         self.assertEqual(r["entered"], 0)
         self.assertEqual(r["skippedRange"], 1)
 
+    def test_market_stop_when_bid_drops(self) -> None:
+        conn = self._conn("e.sqlite")
+        http = _FakeHttp(self.start)
+        up.run_once(conn, http, now=self.start + 3700)
+        bet = conn.execute("select * from paper_bets").fetchone()
+        self.assertEqual(bet["status"], "open")
+        # рынок «сдал» сторону: bid упал ниже 0.40
+        http.quotes = {"tu": {"BUY": "0.25", "SELL": "0.26"}, "td": {"BUY": "0.74", "SELL": "0.75"}}
+        r = up.run_once(conn, http, now=self.start + 4000)
+        self.assertEqual(r["stopped"], 1)
+        bet = conn.execute("select * from paper_bets").fetchone()
+        self.assertEqual(bet["status"], "closed")
+        self.assertEqual(bet["close_reason"], "stop_loss")
+        self.assertLess(bet["pnl"], 0)
+        # позиция закрыта — повторный резолв её не трогает
+        http.winner = "Up"
+        up.run_once(conn, http, now=self.end + 10)
+        self.assertEqual(conn.execute("select status from paper_bets").fetchone()["status"], "closed")
+
     def test_gamma_fallback_resolve(self) -> None:
         conn = self._conn("d.sqlite")
         http = _FakeHttp(self.start)

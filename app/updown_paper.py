@@ -56,6 +56,9 @@ MIN_ASK = 0.90
 # Проверка 2/3→1/3 на 4h-данных: test ROI +4.31% (n=154, t=2.53) против +1.04% у базы.
 MIN_ENTRY_OFFSET = 3600.0
 MAX_WINDOW_RANGE = 300.0
+# Стоп по рынку: продаём сторону, если её bid упал до 0.40 или ниже (резкое падение котировки,
+# рынок уже «сдал» сторону). Проверка 2/3→1/3: test ROI +4.72% (t=3.58) против +4.31% (t=2.53) без стопа.
+STOP_BID = 0.40
 MIN_SHARES = 5.0
 MIN_STAKE = 1.0
 STAKE_PCT = 0.02
@@ -342,6 +345,23 @@ def _balances(conn: sqlite3.Connection) -> tuple[float, float]:
     return cash, cash + marked
 
 
+def _stop_bet(conn: sqlite3.Connection, bet: sqlite3.Row, bid: float, now_iso: str) -> None:
+    """Стоп по рынку: продаём шары по bid (тейкер, комиссия на продажу)."""
+    shares = float(bet["shares"])
+    gross = shares * bid
+    fee = calc_taker_fee(gross, bid, FEE_RATE)
+    proceeds = max(0.0, gross - fee)
+    pnl = proceeds - float(bet["stake"]) - float(bet["fee"])
+    conn.execute("update paper_account set cash = cash + ? where id = 1", (proceeds,))
+    conn.execute(
+        """update paper_bets
+           set status = 'closed', closed_at = ?, payout = ?, pnl = ?,
+               mark = ?, close_reason = 'stop_loss'
+           where condition_id = ?""",
+        (now_iso, round(proceeds, 4), round(pnl, 4), round(bid, 4), bet["condition_id"]),
+    )
+
+
 def _record_equity(conn: sqlite3.Connection, now: float) -> None:
     cash, eq = _balances(conn)
     conn.execute(
@@ -397,6 +417,7 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
     prev_start = TF_4H.prev_start(cur_start)
     entered = 0
     resolved = 0
+    stopped = 0
     skipped_range = 0
 
     with conn:
@@ -459,9 +480,9 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
                              round(shares, 6), round(fee, 6), round(mid, 4), now_iso),
                         )
                         entered += 1
-            # маркировка открытой ставки текущего окна
+            # маркировка открытой ставки текущего окна + стоп по рынку
             bet = conn.execute(
-                "select condition_id, side from paper_bets where status = 'open' and start_ts = ?", (cur_start,)
+                "select * from paper_bets where status = 'open' and start_ts = ?", (cur_start,)
             ).fetchone()
             if bet is not None:
                 q = up if bet["side"] == "Up" else dn
@@ -472,6 +493,9 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
                         "update paper_bets set mark = ? where condition_id = ?",
                         (round(mk, 4), bet["condition_id"]),
                     )
+                if bid is not None and 0.0 < bid <= STOP_BID:
+                    _stop_bet(conn, bet, float(bid), now_iso)
+                    stopped += 1
 
         # 2. Резолв закрытых окон (текущее, если закрылось, и предыдущее)
         for start in (cur_start, prev_start):
@@ -514,7 +538,8 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
         set_meta(conn, "last_cycle_at", now_iso, now_iso)
         _record_equity(conn, now_f)
 
-    return {"start": cur_start, "entered": entered, "resolved": resolved, "skippedRange": skipped_range}
+    return {"start": cur_start, "entered": entered, "resolved": resolved,
+            "stopped": stopped, "skippedRange": skipped_range}
 
 
 def summary(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Any]:
@@ -563,6 +588,9 @@ def summary(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Any
             "end": int(TF_4H.next_start(cur_start)),
             "offset": int(now_f - cur_start),
             "priceToBeat": cur["price_to_beat"] if cur is not None else None,
+            "entryOffset": int(MIN_ENTRY_OFFSET),
+            "maxRange": MAX_WINDOW_RANGE,
+            "stopBid": STOP_BID,
         },
         "paper": {
             "start": START_CASH,
@@ -592,7 +620,9 @@ def dashboard_summary(path: Path | None = None) -> dict[str, Any]:
     }
     empty = {
         "online": False, "lastTs": None, "ageSec": None,
-        "window": {"start": 0, "end": 0, "offset": 0, "priceToBeat": None},
+        "window": {"start": 0, "end": 0, "offset": 0, "priceToBeat": None,
+                   "entryOffset": int(MIN_ENTRY_OFFSET), "maxRange": MAX_WINDOW_RANGE,
+                   "stopBid": STOP_BID},
         "paper": {
             "start": START_CASH, "cash": START_CASH, "equity": START_CASH, "locked": 0.0,
             "closedPnl": 0.0, "feesPaid": 0.0, "wins": 0, "losses": 0,
@@ -631,8 +661,9 @@ async def run_loop(resolve_client: Any = None) -> None:
             res = await asyncio.to_thread(_cycle, db_path(), now)
             last_resolve = now
             log.info(
-                "updown-paper цикл: start=%s entered=%d resolved=%d skipped_range=%d",
-                res["start"], res["entered"], res["resolved"], res.get("skippedRange", 0),
+                "updown-paper цикл: start=%s entered=%d resolved=%d stopped=%d skipped_range=%d",
+                res["start"], res["entered"], res["resolved"], res.get("stopped", 0),
+                res.get("skippedRange", 0),
             )
         except Exception:
             log.warning("ошибка цикла updown-paper", exc_info=True)
@@ -704,6 +735,17 @@ def _self_check() -> None:
     s = summary(conn, end + 20)
     assert s["paper"]["wins"] == 1 and s["paper"]["equity"] > START_CASH
     json.dumps(s, allow_nan=False)
+
+    # стоп: bid стороны упал до 0.40 — продаём и закрываем ставку
+    http2 = FakeHttp()
+    conn_stop = connect(folder / "stop.sqlite")
+    init_db(conn_stop)
+    assert run_once(conn_stop, http2, now=start + 3700)["entered"] == 1
+    http2.quotes = {"tu": {"BUY": "0.25", "SELL": "0.26"}, "td": {"BUY": "0.74", "SELL": "0.75"}}
+    rs = run_once(conn_stop, http2, now=start + 4000)
+    assert rs["stopped"] == 1 and rs["entered"] == 0
+    row = conn_stop.execute("select * from paper_bets").fetchone()
+    assert row["status"] == "closed" and row["close_reason"] == "stop_loss" and row["pnl"] < 0
 
     # короткий/высокий порог: ниже 0.90 не входим
     conn2 = connect(folder / "b.sqlite")
