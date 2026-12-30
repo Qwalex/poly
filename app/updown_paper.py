@@ -2,8 +2,10 @@
 
 Отдельная база data/updown_paper.sqlite, старт $100. Живые ордера НЕ ставит и другие
 книги не трогает. Стратегия найдена в анализе 4h-окон (`polyhistory-4h.sqlite`):
-покупать сторону с ценой ≥ 0.90 в первом тике после 30 с окна, тейкер по ask,
-комиссия крипто-фьючерса 1%.
+покупать сторону с ценой ≥ 0.90, тейкер по ask, комиссия крипто-фьючерса 1%.
+С 30.12.2026 добавлены фильтры из проверки 2/3→1/3: вход не раньше чем через 1 ч окна
+(поздний вход) и только при размахе BTC в окне ≤ $300 (спокойные окна; test ROI +4.3%
+на n=154 против +1.0% у базы).
 
 Подтверждение: 2/3 подбор → 1/3 проверка по закрытым ставкам, n ≥ 30 и roi_lo > 0
 на проверке, при положительном подборе. До этого статус — ЭКСПЕРИМЕНТАЛЬНАЯ.
@@ -46,10 +48,14 @@ ROOT = Path(__file__).resolve().parent.parent
 
 GAMMA_BASE = "https://gamma-api.polymarket.com"
 CLOB_BASE = "https://clob.polymarket.com"
+BINANCE_KLINES = "https://api.binance.com/api/v3/klines"
 
 START_CASH = 100.0
 MIN_ASK = 0.90
-MIN_ENTRY_OFFSET = 30.0
+# Поздний вход (после 1 ч окна) + отсечка разболтанных окон: размах BTC в окне ≤ $300.
+# Проверка 2/3→1/3 на 4h-данных: test ROI +4.31% (n=154, t=2.53) против +1.04% у базы.
+MIN_ENTRY_OFFSET = 3600.0
+MAX_WINDOW_RANGE = 300.0
 MIN_SHARES = 5.0
 MIN_STAKE = 1.0
 STAKE_PCT = 0.02
@@ -86,6 +92,7 @@ create table if not exists paper_bets (
   entry_ask real not null,
   entry_mid real,
   price_to_beat real,
+  window_range real,
   stake real not null,
   shares real not null,
   fee real not null default 0,
@@ -165,6 +172,9 @@ def connect(path: Path | None = None, readonly: bool = False) -> sqlite3.Connect
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
+    cols = {r[1] for r in conn.execute("pragma table_info(paper_bets)")}
+    if "window_range" not in cols:
+        conn.execute("alter table paper_bets add column window_range real")
     now = _now_iso()
     conn.execute("insert or ignore into paper_account (id, cash, started_at) values (1, ?, ?)", (START_CASH, now))
     if conn.execute("select count(*) from equity_snapshots").fetchone()[0] == 0:
@@ -267,6 +277,29 @@ def fetch_quotes(http: httpx.Client, tokens: list[str]) -> dict[str, dict[str, f
     return quotes
 
 
+def window_range(http: httpx.Client, start: int, now: float) -> float | None:
+    """Размах close 1-минутных свечей BTC от старта окна до сейчас (без текущей минуты)."""
+    end = min(int(now) - 60, start + 14400)
+    if end <= start:
+        return None
+    params = {"symbol": "BTCUSDT", "interval": "1m", "startTime": start * 1000, "endTime": end * 1000, "limit": 300}
+    try:
+        r = http.get(BINANCE_KLINES, params=params, timeout=HTTP_TIMEOUT)
+        if r.status_code != 200:
+            return None
+        rows = r.json()
+    except Exception as exc:
+        log.warning("binance klines %s: %s", start, exc)
+        return None
+    if not isinstance(rows, list) or not rows:
+        return None
+    closes = [_finite(k[4]) for k in rows if isinstance(k, list) and len(k) > 4]
+    closes = [c for c in closes if c is not None]
+    if len(closes) < 2:
+        return None
+    return max(closes) - min(closes)
+
+
 def clob_winner(http: httpx.Client, condition_id: str) -> str | None:
     try:
         r = http.get(f"{CLOB_BASE}/markets/{condition_id}", timeout=HTTP_TIMEOUT)
@@ -364,6 +397,7 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
     prev_start = TF_4H.prev_start(cur_start)
     entered = 0
     resolved = 0
+    skipped_range = 0
 
     with conn:
         # 1. Текущее окно: запись метаданных, котировки, вход/маркировка
@@ -402,7 +436,12 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
             offset = now_f - cur_start
             if open_bet is None and best is not None and offset >= MIN_ENTRY_OFFSET:
                 ask, side, bid = best
-                if ask >= MIN_ASK and ask < 1.0:
+                rng = window_range(http, cur_start, now_f)
+                # Отсечка разболтанных окон: путь BTC от старта шире $300 — не входим
+                calm = rng is not None and rng <= MAX_WINDOW_RANGE
+                if rng is not None and not calm:
+                    skipped_range += 1
+                if calm and ask >= MIN_ASK and ask < 1.0:
                     _cash, equity = _balances(conn)
                     stake = _stake_for(equity, _cash, ask)
                     if stake is not None and window["condition_id"]:
@@ -413,11 +452,11 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
                         conn.execute(
                             """insert or ignore into paper_bets(
                                  condition_id, start_ts, end_ts, title, side, entry_ask, entry_mid,
-                                 price_to_beat, stake, shares, fee, mark, opened_at, status)
-                               values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')""",
+                                 price_to_beat, window_range, stake, shares, fee, mark, opened_at, status)
+                               values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')""",
                             (window["condition_id"], cur_start, window["end_ts"], window["title"], side,
-                             ask, round(mid, 4), window["price_to_beat"], stake, round(shares, 6),
-                             round(fee, 6), round(mid, 4), now_iso),
+                             ask, round(mid, 4), window["price_to_beat"], round(rng, 2), stake,
+                             round(shares, 6), round(fee, 6), round(mid, 4), now_iso),
                         )
                         entered += 1
             # маркировка открытой ставки текущего окна
@@ -475,7 +514,7 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
         set_meta(conn, "last_cycle_at", now_iso, now_iso)
         _record_equity(conn, now_f)
 
-    return {"start": cur_start, "entered": entered, "resolved": resolved}
+    return {"start": cur_start, "entered": entered, "resolved": resolved, "skippedRange": skipped_range}
 
 
 def summary(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Any]:
@@ -592,8 +631,8 @@ async def run_loop(resolve_client: Any = None) -> None:
             res = await asyncio.to_thread(_cycle, db_path(), now)
             last_resolve = now
             log.info(
-                "updown-paper цикл: start=%s entered=%d resolved=%d",
-                res["start"], res["entered"], res["resolved"],
+                "updown-paper цикл: start=%s entered=%d resolved=%d skipped_range=%d",
+                res["start"], res["entered"], res["resolved"], res.get("skippedRange", 0),
             )
         except Exception:
             log.warning("ошибка цикла updown-paper", exc_info=True)
@@ -635,6 +674,8 @@ def _self_check() -> None:
             if "/markets/" in url:
                 return R({"tokens": [{"outcome": "Up", "winner": self.winner == "Up"},
                                      {"outcome": "Down", "winner": self.winner == "Down"}]})
+            if "binance" in url:
+                return R([[0, 0, 0, 0, 49000.0, 0], [0, 0, 0, 0, 49100.0, 0], [0, 0, 0, 0, 49050.0, 0]])
             return R({})
 
         def post(self, url, json=None, timeout=None):
@@ -646,12 +687,15 @@ def _self_check() -> None:
 
     http = FakeHttp()
     r1 = run_once(conn, http, now=start + 60)
-    assert r1["entered"] == 1, r1
+    assert r1["entered"] == 0  # вход только после 1 ч окна
+    r1b = run_once(conn, http, now=start + 3700)
+    assert r1b["entered"] == 1, r1b
     bet = conn.execute("select * from paper_bets").fetchone()
     assert bet["side"] == "Up" and bet["entry_ask"] == 0.92
     assert abs(bet["shares"] * bet["entry_ask"] - bet["stake"]) < 1e-6
+    assert bet["window_range"] == 100.0
     # второй вход в том же окне запрещён
-    r2 = run_once(conn, http, now=start + 120)
+    r2 = run_once(conn, http, now=start + 3800)
     assert r2["entered"] == 0
     # резолв
     http.winner = "Up"
@@ -665,8 +709,26 @@ def _self_check() -> None:
     conn2 = connect(folder / "b.sqlite")
     init_db(conn2)
     http.quotes = {"tu": {"BUY": "0.85", "SELL": "0.86"}, "td": {"BUY": "0.14", "SELL": "0.15"}}
-    r4 = run_once(conn2, http, now=start + 60)
+    r4 = run_once(conn2, http, now=start + 3700)
     assert r4["entered"] == 0
+
+    # разболтанное окно: размах BTC больше $300 — пропускаем
+    conn3 = connect(folder / "c.sqlite")
+    init_db(conn3)
+    http.quotes = {"tu": {"BUY": "0.91", "SELL": "0.92"}, "td": {"BUY": "0.08", "SELL": "0.09"}}
+
+    class WideHttp(FakeHttp):
+        def get(self, url, params=None, timeout=None):
+            class R:
+                status_code = 200
+                def __init__(self, data): self._data = data
+                def json(self): return self._data
+            if "binance" in url:
+                return R([[0, 0, 0, 0, 48600.0, 0], [0, 0, 0, 0, 49000.0, 0]])
+            return super().get(url, params=params, timeout=timeout)
+
+    r5 = run_once(conn3, WideHttp(), now=start + 3700)
+    assert r5["entered"] == 0 and r5["skippedRange"] == 1
 
 
 def main(argv: list[str] | None = None) -> int:

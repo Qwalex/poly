@@ -51,6 +51,8 @@ class _FakeHttp:
                 {"outcome": "Up", "winner": self.winner == "Up"},
                 {"outcome": "Down", "winner": self.winner == "Down"},
             ]})
+        if "binance" in url:
+            return _Resp([[0, 0, 0, 0, 49000.0, 0], [0, 0, 0, 0, 49100.0, 0], [0, 0, 0, 0, 49050.0, 0]])
         return _Resp({})
 
     def post(self, url, json=None, timeout=None):
@@ -72,13 +74,16 @@ class UpDownPaperTests(unittest.TestCase):
     def test_favorite_entry_and_resolve(self) -> None:
         conn = self._conn()
         http = _FakeHttp(self.start)
-        r1 = up.run_once(conn, http, now=self.start + 60)
+        r0 = up.run_once(conn, http, now=self.start + 60)
+        self.assertEqual(r0["entered"], 0)  # вход только после 1 ч окна
+        r1 = up.run_once(conn, http, now=self.start + 3700)
         self.assertEqual(r1["entered"], 1)
         bet = conn.execute("select * from paper_bets").fetchone()
         self.assertEqual(bet["side"], "Up")
         self.assertEqual(bet["entry_ask"], 0.92)
         self.assertAlmostEqual(bet["shares"], 5.0, places=6)
         self.assertAlmostEqual(bet["shares"] * bet["entry_ask"], bet["stake"], places=6)
+        self.assertEqual(bet["window_range"], 100.0)
         http.winner = "Up"
         r2 = up.run_once(conn, http, now=self.end + 10)
         self.assertEqual(r2["resolved"], 1)
@@ -90,24 +95,38 @@ class UpDownPaperTests(unittest.TestCase):
     def test_second_entry_in_same_window_is_skipped(self) -> None:
         conn = self._conn()
         http = _FakeHttp(self.start)
-        self.assertEqual(up.run_once(conn, http, now=self.start + 60)["entered"], 1)
-        self.assertEqual(up.run_once(conn, http, now=self.start + 120)["entered"], 0)
+        self.assertEqual(up.run_once(conn, http, now=self.start + 3700)["entered"], 1)
+        self.assertEqual(up.run_once(conn, http, now=self.start + 3800)["entered"], 0)
 
     def test_below_threshold_no_entry(self) -> None:
         conn = self._conn("b.sqlite")
         http = _FakeHttp(self.start)
         http.quotes = {"tu": {"BUY": "0.85", "SELL": "0.86"}, "td": {"BUY": "0.14", "SELL": "0.15"}}
-        self.assertEqual(up.run_once(conn, http, now=self.start + 60)["entered"], 0)
+        self.assertEqual(up.run_once(conn, http, now=self.start + 3700)["entered"], 0)
 
-    def test_before_offset_no_entry(self) -> None:
+    def test_wide_range_window_is_skipped(self) -> None:
         conn = self._conn("c.sqlite")
         http = _FakeHttp(self.start)
-        self.assertEqual(up.run_once(conn, http, now=self.start + 10)["entered"], 0)
+
+        def wide():  # размах $400 > $300
+            return [[0, 0, 0, 0, 48600.0, 0], [0, 0, 0, 0, 49000.0, 0]]
+
+        orig = http.get
+
+        def get(url, params=None, timeout=None):
+            if "binance" in url:
+                return _Resp(wide())
+            return orig(url, params=params, timeout=timeout)
+
+        http.get = get
+        r = up.run_once(conn, http, now=self.start + 3700)
+        self.assertEqual(r["entered"], 0)
+        self.assertEqual(r["skippedRange"], 1)
 
     def test_gamma_fallback_resolve(self) -> None:
         conn = self._conn("d.sqlite")
         http = _FakeHttp(self.start)
-        up.run_once(conn, http, now=self.start + 60)
+        up.run_once(conn, http, now=self.start + 3700)
         http.event["markets"][0]["closed"] = True
         http.event["markets"][0]["outcomePrices"] = ["0", "1"]
         r = up.run_once(conn, http, now=self.end + 10)

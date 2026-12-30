@@ -42,7 +42,7 @@
     <a class="overview-link" href="/weather">погода</a>
     <a class="overview-link" href="/barrier">барьеры</a>
   </div>
-  <div class="muted small">Изолированный бумажный счёт 100 $ (updown_paper.sqlite). Живые ордера выключены. BTC Up/Down 4h: покупаем сторону с лучшим ask ≥ 0.90 после 30 с окна, один вход на окно, лот ~2% equity (не меньше 5 шаров и 1 $), тейкер с комиссией 1%. Подтверждение — 2/3 подбор → 1/3 проверка по закрытым ставкам, n ≥ 30 и roi_lo &gt; 0. До этого статус — ЭКСПЕРИМЕНТАЛЬНАЯ. Виртуальных мейкер-лимиток у этой книги нет: вход всегда тейкером по лучшему ask, поэтому блок лимиток отсутствует.</div>
+  <div class="muted small">Изолированный бумажный счёт 100 $ (updown_paper.sqlite). Живые ордера выключены. BTC Up/Down 4h: покупаем сторону с лучшим ask ≥ 0.90 после 1 ч окна, но только если размах BTC от старта окна ≤ $300 (спокойные окна; разболтанные пропускаем), один вход на окно, лот ~2% equity (не меньше 5 шаров и 1 $), тейкер с комиссией 1%. Оценка на истории 4h: test ROI +4.3% (n=154) против +1.0% у базы ≥ 0.90 без фильтра. Подтверждение — 2/3 подбор → 1/3 проверка по закрытым ставкам, n ≥ 30 и roi_lo &gt; 0. До этого статус — ЭКСПЕРИМЕНТАЛЬНАЯ. Виртуальных мейкер-лимиток у этой книги нет: вход всегда тейкером по лучшему ask, поэтому блок лимиток отсутствует.</div>
 </header>
 <main>
   <div class="feed-bar" id="status-bar"></div>
@@ -201,6 +201,7 @@ async function paint() {
       { label: "Ask входа", num: true, cell: (r) => px(r.entry_ask) },
       { label: "Mark", num: true, cell: (r) => px(r.mark) },
       { label: "Шары", num: true, cell: (r) => Number(r.shares).toFixed(2) },
+      { label: "Размах окна", num: true, cell: (r) => r.window_range == null ? "—" : Number(r.window_range).toFixed(0) + " $" },
       { label: "Ставка", num: true, cell: (r) => money(r.stake) },
       { label: "PnL сейчас", num: true, cell: (r) => signed(r.pnl) },
     ], p.open || [], "Открытых ставок нет.");
