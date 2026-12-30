@@ -233,6 +233,14 @@ def db_path_no() -> Path:
     return db_path().parent / "weather_no.sqlite"
 
 
+def db_path_no30h30() -> Path:
+    """Шестая бумажная книга: только No 0.30–0.80, вход 30–54 ч, отмена <12 ч, без стопа."""
+    raw = (os.environ.get("WEATHER_NO30H30_DB") or "").strip()
+    if raw:
+        return Path(raw)
+    return db_path().parent / "weather_no30h30.sqlite"
+
+
 # Фильтр контрольной бумажной книги: те же сигналы/правила, но вход только >= 0.30 (как LIVE_PX_MIN реала).
 MIN30_PX_MIN = 0.30
 NO30_PX_MIN = 0.30
@@ -241,6 +249,10 @@ NO60_PX_MIN = 0.60
 NO60_PX_MAX = 0.85
 NO_PX_MIN = 0.30
 NO_PX_MAX = 0.99  # без потолка 0.80; цена CLOB остаётся строго ниже 1
+# Кандидат после проверки 30.12: только No 0.30–0.80, горизонт 30–54 ч, отмена <12 ч, без стопа.
+NO30H30_MIN_HOURS = 30.0
+NO30H30_CANCEL_HOURS = 12.0
+NO30H30_USE_STOP = False
 
 # Параметры контрольных книг по имени файла базы. Основная /weather в словарь не входит.
 CONTROL_BOOKS: dict[str, dict] = {
@@ -248,6 +260,11 @@ CONTROL_BOOKS: dict[str, dict] = {
     "weather_no30.sqlite": {"px_min": NO30_PX_MIN, "px_max": NO30_PX_MAX, "sides": ("No",)},
     "weather_no60.sqlite": {"px_min": NO60_PX_MIN, "px_max": NO60_PX_MAX, "sides": ("No",)},
     "weather_no.sqlite": {"px_min": NO_PX_MIN, "px_max": NO_PX_MAX, "sides": ("No",)},
+    "weather_no30h30.sqlite": {
+        "px_min": NO30_PX_MIN, "px_max": NO30_PX_MAX, "sides": ("No",),
+        "min_hours": NO30H30_MIN_HOURS, "cancel_hours": NO30H30_CANCEL_HOURS,
+        "use_stop": NO30H30_USE_STOP,
+    },
 }
 
 
@@ -1820,12 +1837,18 @@ class WeatherStore:
         px_min: float | None = None,
         px_max: float | None = None,
         allowed_sides: set[str] | tuple[str, ...] | list[str] | None = None,
+        min_hours: float | None = None,
+        cancel_hours: float | None = None,
+        use_stop: bool | None = None,
     ) -> dict:
         if not rows:
             return {"saved": 0, "filled": 0, "placed": 0, "stopped": 0}
         entry_px_min = float(PX_MIN if px_min is None else px_min)
         entry_px_max = float(PX_MAX if px_max is None else px_max)
         sides: set[str] | None = None if allowed_sides is None else {str(s) for s in allowed_sides}
+        entry_min_hours = float(MIN_HOURS_LEFT if min_hours is None else min_hours)
+        entry_cancel_hours = float(CANCEL_HOURS_LEFT if cancel_hours is None else cancel_hours)
+        stop_enabled = True if use_stop is None else bool(use_stop)
         now_iso = _now_iso()
         filled = placed = stopped = 0
 
@@ -1874,8 +1897,9 @@ class WeatherStore:
                         "update paper_bets set mark = ?, p_ens_now = ? where condition_id = ?",
                         (mk, round(p_now, 4), cid),
                     )
-                # Стоп-продажа в bid при сильном развороте ансамбля против нашей стороны (только в убытке)
-                if should_model_stop(float(bet["entry_px"]), float(bet["p_ens_entry"]), p_now, bid):
+                # Стоп-продажа в bid при сильном развороте ансамбля против нашей стороны (только в убытке).
+                # Контрольная книга no30h30 работает без стопа (hold до расчёта).
+                if stop_enabled and should_model_stop(float(bet["entry_px"]), float(bet["p_ens_entry"]), p_now, bid):
                     entry_fee = float(bet["fee"] if "fee" in bet.keys() and bet["fee"] is not None else 0.0)
                     proceeds, sell_fee = taker_sell_net_proceeds(float(bet["shares"]), float(bid), FEE_RATE_WEATHER)
                     pnl = proceeds - float(bet["stake"]) - entry_fee
@@ -1896,7 +1920,7 @@ class WeatherStore:
             for ord_row in open_orders:
                 cid = ord_row["condition_id"]
                 snap = by_cid.get(cid)
-                if snap is None or cid in existing_bet_cids or snap["hours_left"] < CANCEL_HOURS_LEFT:
+                if snap is None or cid in existing_bet_cids or snap["hours_left"] < entry_cancel_hours:
                     conn.execute("update paper_orders set status = 'canceled', updated_at = ? where condition_id = ?", (now_iso, cid))
                     continue
                 side = ord_row["side"]
@@ -1973,7 +1997,7 @@ class WeatherStore:
                 cid = snap["condition_id"]
                 if cid in existing_bet_cids or cid in open_order_cids:
                     continue
-                if snap["liq"] < MIN_LIQ or snap["hours_left"] < MIN_HOURS_LEFT or snap["hours_left"] > 54.0:
+                if snap["liq"] < MIN_LIQ or snap["hours_left"] < entry_min_hours or snap["hours_left"] > 54.0:
                     continue
                 ek = snap["event_key"]
                 td = snap["target_date"]
@@ -3047,6 +3071,11 @@ def dashboard_summary_no() -> dict:
     return dashboard_summary(db_path_no(), control=True)
 
 
+def dashboard_summary_no30h30() -> dict:
+    """Сводка бумажной книги «только No 0.30–0.80, 30–54 ч, отмена <12 ч, без стопа» (/weather-no30h30)."""
+    return dashboard_summary(db_path_no30h30(), control=True)
+
+
 def _build_dashboard_summary(target: Path, now: float, *, control: bool = False, book: dict | None = None) -> dict:
     """Сводка бумажной книги. control=True — контрольная книга (своя база, свои px_min/px_max/стороны)."""
     if book is None:
@@ -3236,6 +3265,8 @@ def _self_check() -> None:
     assert parse_temp_bucket("70°F-71°F") == (69.5, 71.5, "F")
     assert should_model_stop(0.54, 0.85, 0.45, 0.60) is False
     assert should_model_stop(0.54, 0.85, 0.30, 0.40) is True
+    assert db_path_no30h30().name == "weather_no30h30.sqlite"
+    assert NO30H30_MIN_HOURS == 30.0 and NO30H30_CANCEL_HOURS == 12.0 and NO30H30_USE_STOP is False
     assert _maker_stake(100.0, 100.0, 0.71) == 3.55
     assert _maker_stake(200.0, 200.0, 0.50) == 4.00
     assert _maker_stake(100.0, 2.00, 0.71) is None
@@ -3414,6 +3445,9 @@ def run_control_cycle(
     px_min: float,
     px_max: float | None = None,
     allowed_sides: tuple[str, ...] | list[str] | set[str] | None = None,
+    min_hours: float | None = None,
+    cancel_hours: float | None = None,
+    use_stop: bool | None = None,
     do_resolve: bool = True,
 ) -> dict:
     """Один цикл контрольной бумажной книги по готовым сигналам основного движка."""
@@ -3421,7 +3455,8 @@ def run_control_cycle(
     ts, rows = read_latest_signal_rows(db_path(), now_ts)
     if rows:
         stats = store.process_cycle(
-            rows, now_ts, px_min=px_min, px_max=px_max, allowed_sides=allowed_sides
+            rows, now_ts, px_min=px_min, px_max=px_max, allowed_sides=allowed_sides,
+            min_hours=min_hours, cancel_hours=cancel_hours, use_stop=use_stop,
         )
     else:
         stats = {"saved": 0, "filled": 0, "placed": 0, "stopped": 0}
@@ -3456,6 +3491,15 @@ _CONTROL_CLI: dict[str, tuple[str, Path, dict]] = {
         db_path_no(),
         {"px_min": NO_PX_MIN, "px_max": NO_PX_MAX, "allowed_sides": ("No",)},
     ),
+    "collect-no30h30": (
+        "weather_no30h30",
+        db_path_no30h30(),
+        {
+            "px_min": NO30_PX_MIN, "px_max": NO30_PX_MAX, "allowed_sides": ("No",),
+            "min_hours": NO30H30_MIN_HOURS, "cancel_hours": NO30H30_CANCEL_HOURS,
+            "use_stop": NO30H30_USE_STOP,
+        },
+    ),
 }
 
 
@@ -3468,7 +3512,7 @@ def main() -> None:
         "cmd",
         nargs="?",
         default="status",
-        choices=("collect", "collect-min30", "collect-no30", "collect-no60", "collect-no", "once", "status", "backtest"),
+        choices=("collect", "collect-min30", "collect-no30", "collect-no60", "collect-no", "collect-no30h30", "once", "status", "backtest"),
     )
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
@@ -3497,6 +3541,9 @@ def main() -> None:
                     px_min=float(params["px_min"]),
                     px_max=params.get("px_max"),
                     allowed_sides=params.get("allowed_sides"),
+                    min_hours=params.get("min_hours"),
+                    cancel_hours=params.get("cancel_hours"),
+                    use_stop=params.get("use_stop"),
                     do_resolve=do_res,
                 )
                 http.close()

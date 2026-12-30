@@ -1995,6 +1995,67 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(summary["pxMin"], we.NO_PX_MIN)
         self.assertEqual(summary["pxMax"], we.NO_PX_MAX)
 
+    def test_no30h30_paper_book_horizon_cancel_and_hold(self) -> None:
+        # Кандидат 30.12: только No 0.30–0.80, вход 30–54 ч, отмена <12 ч, без стопа (hold).
+        folder = Path(tempfile.mkdtemp())
+        book = we.WeatherStore(folder / "weather_no30h30.sqlite")
+        t0 = time.time()
+        base = {
+            "condition_id": "w-h30", "event_key": "berlin:2026-12-25", "city": "Berlin", "city_key": "berlin",
+            "target_date": "2026-12-25", "unit": "C", "bucket_label": "10°C", "title": "Berlin 10°C?",
+            "yes_token": "tyh1", "no_token": "tnh1", "liq": 3000.0, "hours_left": 24.0,
+            "p_ens_yes": 0.30, "ens_mean": 10.5, "ens_std": 0.8, "ens_n": 120, "metar_max": None,
+            "yes_bid": 0.40, "yes_ask": 0.42, "no_bid": 0.58, "no_ask": 0.60,
+            "edge_yes": -0.12, "edge_no": 0.10,
+        }
+        # 24 ч до конца: меньше min_hours=30, вход запрещён.
+        self.assertEqual(
+            book.process_cycle([base], t0, px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX, allowed_sides=("No",),
+                               min_hours=we.NO30H30_MIN_HOURS, cancel_hours=we.NO30H30_CANCEL_HOURS, use_stop=we.NO30H30_USE_STOP)["placed"],
+            0,
+        )
+        # 40 ч: вход разрешён, лимитка 0.58.
+        r_place = book.process_cycle(
+            [{**base, "hours_left": 40.0}], t0 + 1, px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX, allowed_sides=("No",),
+            min_hours=we.NO30H30_MIN_HOURS, cancel_hours=we.NO30H30_CANCEL_HOURS, use_stop=we.NO30H30_USE_STOP,
+        )
+        self.assertEqual(r_place["placed"], 1)
+        # Пробой ask<=0.57 исполняет лимитку.
+        r_fill = book.process_cycle(
+            [{**base, "hours_left": 39.9, "no_bid": 0.55, "no_ask": 0.57}], t0 + 2,
+            px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX, allowed_sides=("No",),
+            min_hours=we.NO30H30_MIN_HOURS, cancel_hours=we.NO30H30_CANCEL_HOURS, use_stop=we.NO30H30_USE_STOP,
+        )
+        self.assertEqual(r_fill["filled"], 1)
+        # Разворот модели и bid ниже входа: обычный стоп бы сработал, но no30h30 — hold.
+        r_hold = book.process_cycle(
+            [{**base, "hours_left": 30.0, "p_ens_yes": 0.55, "yes_bid": 0.48, "yes_ask": 0.52, "no_bid": 0.48, "no_ask": 0.52}], t0 + 3,
+            px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX, allowed_sides=("No",),
+            min_hours=we.NO30H30_MIN_HOURS, cancel_hours=we.NO30H30_CANCEL_HOURS, use_stop=we.NO30H30_USE_STOP,
+        )
+        self.assertEqual(r_hold["stopped"], 0)
+        # Открытая лимитка снимается, если до конца дня осталось <12 ч.
+        r_cancel = book.process_cycle(
+            [{**base, "condition_id": "w-h30-2", "event_key": "paris:2026-12-25", "city": "Paris", "city_key": "paris",
+              "hours_left": 40.0}], t0 + 4,
+            px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX, allowed_sides=("No",),
+            min_hours=we.NO30H30_MIN_HOURS, cancel_hours=we.NO30H30_CANCEL_HOURS, use_stop=we.NO30H30_USE_STOP,
+        )
+        self.assertEqual(r_cancel["placed"], 1)
+        r_cancel2 = book.process_cycle(
+            [{**base, "condition_id": "w-h30-2", "event_key": "paris:2026-12-25", "city": "Paris", "city_key": "paris",
+              "hours_left": 11.0}], t0 + 5,
+            px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX, allowed_sides=("No",),
+            min_hours=we.NO30H30_MIN_HOURS, cancel_hours=we.NO30H30_CANCEL_HOURS, use_stop=we.NO30H30_USE_STOP,
+        )
+        self.assertEqual(r_cancel2["placed"], 0)
+        summary = we.dashboard_summary(book.path, control=True)
+        self.assertTrue(summary["control"])
+        self.assertEqual(summary["pxMin"], we.NO30_PX_MIN)
+        self.assertEqual(summary["pxMax"], we.NO30_PX_MAX)
+        self.assertEqual(summary["allowedSides"], ["No"])
+        self.assertEqual(we.db_path_no30h30().name, "weather_no30h30.sqlite")
+
 
 if __name__ == "__main__":
     unittest.main()

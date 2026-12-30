@@ -1405,6 +1405,18 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
             ),
         ),
         (
+            "weather-no30h30",
+            lambda: _read_paper_engine(
+                "weather-no30h30",
+                "Погода — только No 0,30–0,80, 30–54 ч",
+                "/weather-no30h30",
+                "Те же сигналы · горизонт 30–54 ч, отмена <12 ч",
+                "Кандидат 30.12: без стопа, дальний горизонт",
+                weather_engine.db_path_no30h30(),
+                weather_engine.START_CASH,
+            ),
+        ),
+        (
             "barrier",
             lambda: _read_paper_engine(
                 "barrier",

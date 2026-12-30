@@ -48,6 +48,7 @@
     <a class="overview-link" href="/weather-no30">бумага No 0,30</a>
     <a class="overview-link" href="/weather-no60">бумага No 0,60</a>
     <a class="overview-link" href="/weather-no">бумага No ≥ 0,30</a>
+    <a class="overview-link" href="/weather-no30h30">бумага No 30–54 ч</a>
     <a class="overview-link" href="/momoney">окна</a>
     <a class="overview-link" href="/pfair">p_fair+</a>
     <a class="overview-link" href="/pinnacle">pinnacle</a>
@@ -133,13 +134,15 @@ const px = (v) => v == null ? "—" : Number(v).toFixed(3);
 const hms = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
 const WEATHER_BOOK = location.pathname.startsWith("/weather-no60")
   ? "no60"
-  : location.pathname.startsWith("/weather-no30")
-    ? "no30"
-    : location.pathname === "/weather-no" || location.pathname.startsWith("/weather-no?")
-      ? "no"
-      : location.pathname.startsWith("/weather-min30")
-        ? "min30"
-        : "main";
+  : location.pathname.startsWith("/weather-no30h30")
+    ? "no30h30"
+    : location.pathname.startsWith("/weather-no30")
+      ? "no30"
+      : location.pathname === "/weather-no" || location.pathname.startsWith("/weather-no?")
+        ? "no"
+        : location.pathname.startsWith("/weather-min30")
+          ? "min30"
+          : "main";
 const IS_CONTROL = WEATHER_BOOK !== "main";
 const API_URL = IS_CONTROL ? `/api/weather-${WEATHER_BOOK}` : "/api/weather";
 
@@ -345,6 +348,11 @@ const BOOK_META = {
     title: "Погодный ансамбль — только No, вход ≥ 0,30",
     heading: "Погодный ансамбль — только No, вход ≥ 0,30 (бумага)",
     note: "Экспериментальная бумажная книга (weather_no.sqlite): те же сигналы и правила, что у /weather-no30, но сторона только No, вход от 0,30 без потолка 0,80. Парное сравнение с no30 на одних город-днях показывает вклад верхней отсечки цены. Статистика с нуля, живые ордера выключены.",
+  },
+  no30h30: {
+    title: "Погодный ансамбль — только No 0,30–0,80, 30–54 ч",
+    heading: "Погодный ансамбль — только No 0,30–0,80, горизонт 30–54 ч (бумага)",
+    note: "Кандидат 30.12 (weather_no30h30.sqlite): те же сигналы, только No 0,30–0,80, вход не ближе 30 ч до конца локальных суток, лимитка снимается раньше 12 ч, без стопа (hold до расчёта). На 2/3 → 1/3 лучший тест: train −3,0% / test +1,1% при ещё отрицательном roi_lo. Статистика с нуля, живые ордера выключены.",
   },
 };
 if (IS_CONTROL) {
