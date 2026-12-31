@@ -1197,7 +1197,68 @@ def _read_updown_wide() -> dict[str, Any]:
     )
 
 
-def _read_matches() -> dict[str, Any]:
+def _read_events_paper() -> dict[str, Any]:
+    """Бумага по событийным рынкам политики: дорогой фаворит 0.90–0.98 (data/event_paper.sqlite)."""
+    from app.event_paper import START_CASH, db_path
+
+    subtitle = "Политика · ask 0,90–0,98 ≤72 ч · тейкер 0–1%"
+    note = "Эксперимент · бумага, без ордеров (история: 36/36, но всего 2 месяца)"
+    conn = _open_ro(db_path())
+    if conn is None:
+        return _offline_card("events-paper", "События — фаворит 0,90–0,98 (бумага)", "/events-paper", "paper", subtitle, START_CASH)
+    try:
+        acc = conn.execute("SELECT cash, started_at FROM paper_account WHERE id = 1").fetchone()
+        if not acc:
+            return _offline_card("events-paper", "События — фаворит 0,90–0,98 (бумага)", "/events-paper", "paper", subtitle, START_CASH)
+        cash = float(acc["cash"])
+        op = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(shares * COALESCE(mark, entry_ask)), 0) AS val
+               FROM paper_bets WHERE status = 'open'"""
+        ).fetchone()
+        cl = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN COALESCE(pnl, 0) > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                      MAX(closed_at) AS last_at
+               FROM paper_bets WHERE status = 'closed'"""
+        ).fetchone()
+        open_cnt = int(op["cnt"] or 0)
+        open_val = float(op["val"] or 0.0)
+        closed_cnt = int(cl["cnt"] or 0)
+        wins = int(cl["wins"] or 0)
+        equity = cash + open_val
+        pnl = equity - START_CASH
+        spark = _append_current(_sparkline(conn, "equity_snapshots"), START_CASH, equity)
+        last_eq = conn.execute("SELECT MAX(observed_at) AS ts FROM equity_snapshots").fetchone()
+        updated = (last_eq["ts"] if last_eq and last_eq["ts"] else None) or cl["last_at"] or acc["started_at"]
+        return {
+            "key": "events-paper",
+            "title": "События — фаворит 0,90–0,98 (бумага)",
+            "href": "/events-paper",
+            "mode": "paper",
+            "status": "active",
+            "available": True,
+            "subtitle": subtitle,
+            "note": note,
+            "start": round(START_CASH, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "locked": round(open_val, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, START_CASH),
+            "openPositions": open_cnt,
+            "openOrders": 0,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "ставок",
+            "sparkline": spark,
+            "startedAt": acc["started_at"],
+            "updatedAt": updated,
+        }
+    finally:
+        conn.close()
     """Бумага по матчевым футбольным рынкам (data/match_paper.sqlite)."""
     from app.match_paper import START_CASH, db_path
 
@@ -1614,6 +1675,7 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
         ("updown", _read_updown),
         ("updown-wide", _read_updown_wide),
         ("matches", _read_matches),
+        ("events-paper", _read_events_paper),
         ("markets", lambda: _read_markets_auto(state, host)),
     )
 

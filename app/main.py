@@ -798,6 +798,9 @@ async def lifespan(app: FastAPI):
     # Бумага по матчевым футбольным рынкам «Will X win on …?» (match_paper.sqlite), без ордеров.
     from app.match_paper import run_loop as match_paper_loop
     tasks.append(asyncio.create_task(match_paper_loop(resolve)))
+    # Бумага по событийным рынкам политики: дорогой фаворит 0.90–0.98 (event_paper.sqlite), без ордеров.
+    from app.event_paper import run_loop as event_paper_loop
+    tasks.append(asyncio.create_task(event_paper_loop(resolve)))
 
     for tf in HOST.frames.values():
         market = HOST.market_for(tf)
@@ -885,7 +888,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.middleware("http")
 async def revalidate_static(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/weather-min30", "/weather-no30", "/weather-no60", "/weather-no", "/weather-no30h30", "/weather-no50h30s", "/barrier", "/barrier-no40", "/barrier-dip40", "/barrier-live", "/ai-paper", "/bundle", "/updown", "/updown-wide", "/matches") or request.url.path.startswith("/static/"):
+    if request.url.path in ("/", "/markets", "/overview", "/copy", "/live", "/momoney", "/momoney-live", "/pfair", "/pfair-live", "/pinnacle", "/pinnacle-live", "/weather", "/weather-live", "/weather-min30", "/weather-no30", "/weather-no60", "/weather-no", "/weather-no30h30", "/weather-no50h30s", "/barrier", "/barrier-no40", "/barrier-dip40", "/barrier-live", "/ai-paper", "/bundle", "/updown", "/updown-wide", "/matches", "/events-paper") or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     elif request.url.path.startswith("/api/"):
         # Иначе браузер может оставить на экране старый снимок /api/live.
@@ -1031,6 +1034,7 @@ _DASHBOARD_TTL = {
     "updown": 15.0,
     "updown-wide": 15.0,
     "matches": 15.0,
+    "events-paper": 15.0,
 }
 _dashboard_cache: dict[str, tuple[float, dict]] = {}
 _dashboard_locks: dict[str, asyncio.Lock] = {}
@@ -1092,6 +1096,9 @@ def _dashboard_compute(name: str) -> dict:
         return dashboard_summary_wide()
     if name == "matches":
         from app.match_paper import dashboard_summary
+        return dashboard_summary()
+    if name == "events-paper":
+        from app.event_paper import dashboard_summary
         return dashboard_summary()
     raise KeyError(name)
 
@@ -1422,6 +1429,16 @@ def matches_page() -> HTMLResponse:
 @app.get("/api/matches")
 async def matches_state() -> dict:
     return await _dashboard_get("matches")
+
+
+@app.get("/events-paper")
+def events_paper_page() -> HTMLResponse:
+    return _html_page("events.html")
+
+
+@app.get("/api/events-paper")
+async def events_paper_state() -> dict:
+    return await _dashboard_get("events-paper")
 
 
 @app.get("/pfair")
