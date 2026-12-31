@@ -1197,6 +1197,70 @@ def _read_updown_wide() -> dict[str, Any]:
     )
 
 
+def _read_matches() -> dict[str, Any]:
+    """Бумага по матчевым футбольным рынкам (data/match_paper.sqlite)."""
+    from app.match_paper import START_CASH, db_path
+
+    subtitle = "Футбол · фак. 0,55–0,65 за ≤24 ч · тейкер 3–5%"
+    note = "Эксперимент · бумага, без ордеров (история: эджа нет)"
+    conn = _open_ro(db_path())
+    if conn is None:
+        return _offline_card("matches", "Матчи — фаворит 0,55–0,65 (бумага)", "/matches", "paper", subtitle, START_CASH)
+    try:
+        acc = conn.execute("SELECT cash, started_at FROM paper_account WHERE id = 1").fetchone()
+        if not acc:
+            return _offline_card("matches", "Матчи — фаворит 0,55–0,65 (бумага)", "/matches", "paper", subtitle, START_CASH)
+        cash = float(acc["cash"])
+        op = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(shares * COALESCE(mark, entry_ask)), 0) AS val
+               FROM paper_bets WHERE status = 'open'"""
+        ).fetchone()
+        cl = conn.execute(
+            """SELECT COUNT(*) AS cnt,
+                      COALESCE(SUM(CASE WHEN COALESCE(pnl, 0) > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                      COALESCE(SUM(COALESCE(pnl, 0)), 0) AS pnl,
+                      MAX(closed_at) AS last_at
+               FROM paper_bets WHERE status = 'closed'"""
+        ).fetchone()
+        open_cnt = int(op["cnt"] or 0)
+        open_val = float(op["val"] or 0.0)
+        closed_cnt = int(cl["cnt"] or 0)
+        wins = int(cl["wins"] or 0)
+        equity = cash + open_val
+        pnl = equity - START_CASH
+        spark = _append_current(_sparkline(conn, "equity_snapshots"), START_CASH, equity)
+        last_eq = conn.execute("SELECT MAX(observed_at) AS ts FROM equity_snapshots").fetchone()
+        updated = (last_eq["ts"] if last_eq and last_eq["ts"] else None) or cl["last_at"] or acc["started_at"]
+        return {
+            "key": "matches",
+            "title": "Матчи — фаворит 0,55–0,65 (бумага)",
+            "href": "/matches",
+            "mode": "paper",
+            "status": "active",
+            "available": True,
+            "subtitle": subtitle,
+            "note": note,
+            "start": round(START_CASH, 2),
+            "cash": round(cash, 2),
+            "equity": round(equity, 2),
+            "locked": round(open_val, 2),
+            "pnl": round(pnl, 2),
+            "roiPct": _roi_pct(pnl, START_CASH),
+            "openPositions": open_cnt,
+            "openOrders": 0,
+            "closedCount": closed_cnt,
+            "wins": wins,
+            "winratePct": _winrate(wins, closed_cnt),
+            "closedUnit": "ставок",
+            "sparkline": spark,
+            "startedAt": acc["started_at"],
+            "updatedAt": updated,
+        }
+    finally:
+        conn.close()
+
+
 def _read_paper_engine(
     key: str,
     title: str,
@@ -1549,6 +1613,7 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
         ("bundle", _read_bundle),
         ("updown", _read_updown),
         ("updown-wide", _read_updown_wide),
+        ("matches", _read_matches),
         ("markets", lambda: _read_markets_auto(state, host)),
     )
 
