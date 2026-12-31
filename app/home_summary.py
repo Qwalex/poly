@@ -1259,6 +1259,9 @@ def _read_events_paper() -> dict[str, Any]:
         }
     finally:
         conn.close()
+
+
+def _read_matches() -> dict[str, Any]:
     """Бумага по матчевым футбольным рынкам (data/match_paper.sqlite)."""
     from app.match_paper import START_CASH, db_path
 
