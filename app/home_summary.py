@@ -1116,19 +1116,18 @@ def _read_bundle() -> dict[str, Any]:
         conn.close()
 
 
-def _read_updown() -> dict[str, Any]:
-    """Бумажный фаворит 4h ≥ 0.90 (data/updown_paper.sqlite)."""
-    from app.updown_paper import START_CASH, db_path
+def _read_updown_generic(key: str, title: str, href: str, subtitle: str, path) -> dict[str, Any]:
+    """Бумажный фаворит 4h ≥ 0.90 (updown_paper.sqlite / updown_wide.sqlite)."""
+    from app.updown_paper import START_CASH
 
-    subtitle = "BTC 4h · сторона с ask ≥ 0,90 после 30 с · тейкер 1%"
     note = "Эксперимент · бумага, без ордеров"
-    conn = _open_ro(db_path())
+    conn = _open_ro(path)
     if conn is None:
-        return _offline_card("updown", "Фаворит 4h ≥ 0,90 (бумага)", "/updown", "paper", subtitle, START_CASH)
+        return _offline_card(key, title, href, "paper", subtitle, START_CASH)
     try:
         acc = conn.execute("SELECT cash, started_at FROM paper_account WHERE id = 1").fetchone()
         if not acc:
-            return _offline_card("updown", "Фаворит 4h ≥ 0,90 (бумага)", "/updown", "paper", subtitle, START_CASH)
+            return _offline_card(key, title, href, "paper", subtitle, START_CASH)
         cash = float(acc["cash"])
         op = conn.execute(
             """SELECT COUNT(*) AS cnt,
@@ -1152,9 +1151,9 @@ def _read_updown() -> dict[str, Any]:
         last_eq = conn.execute("SELECT MAX(observed_at) AS ts FROM equity_snapshots").fetchone()
         updated = (last_eq["ts"] if last_eq and last_eq["ts"] else None) or cl["last_at"] or acc["started_at"]
         return {
-            "key": "updown",
-            "title": "Фаворит 4h ≥ 0,90 (бумага)",
-            "href": "/updown",
+            "key": key,
+            "title": title,
+            "href": href,
             "mode": "paper",
             "status": "active",
             "available": True,
@@ -1178,6 +1177,24 @@ def _read_updown() -> dict[str, Any]:
         }
     finally:
         conn.close()
+
+
+def _read_updown() -> dict[str, Any]:
+    from app.updown_paper import db_path
+    return _read_updown_generic(
+        "updown", "Фаворит 4h ≥ 0,90 (бумага)", "/updown",
+        "BTC 4h · ask ≥ 0,90 после 1 ч · размах ≤ $300 · стоп 0,40",
+        db_path(),
+    )
+
+
+def _read_updown_wide() -> dict[str, Any]:
+    from app.updown_paper import db_path_wide
+    return _read_updown_generic(
+        "updown-wide", "Фаворит 4h ≥ 0,90 — частые ставки (бумага)", "/updown-wide",
+        "BTC 4h · ask ≥ 0,90 после 1 ч · размах ≤ $500 · стоп 0,40",
+        db_path_wide(),
+    )
 
 
 def _read_paper_engine(
@@ -1531,6 +1548,7 @@ def _collect_fresh(state: dict, host) -> dict[str, Any]:
         ("ai-paper", _read_ai_paper),
         ("bundle", _read_bundle),
         ("updown", _read_updown),
+        ("updown-wide", _read_updown_wide),
         ("markets", lambda: _read_markets_auto(state, host)),
     )
 

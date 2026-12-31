@@ -34,7 +34,7 @@
 <body>
 <header>
   <div class="header-main">
-    <h1>Фаворит 4h ≥ 0.90 (100 $)</h1>
+    <h1 id="page-title">Фаворит 4h ≥ 0.90 (100 $)</h1>
     <a class="overview-link" href="/">главная</a>
     <a class="overview-link" href="/overview">сводка</a>
     <a class="overview-link" href="/bundle">пакеты</a>
@@ -42,7 +42,7 @@
     <a class="overview-link" href="/weather">погода</a>
     <a class="overview-link" href="/barrier">барьеры</a>
   </div>
-  <div class="muted small">Изолированный бумажный счёт 100 $ (updown_paper.sqlite). Живые ордера выключены. BTC Up/Down 4h: покупаем сторону с лучшим ask ≥ 0.90 после 1 ч окна, но только если размах BTC от старта окна ≤ $300 (спокойные окна; разболтанные пропускаем), один вход на окно, лот ~2% equity (не меньше 5 шаров и 1 $), тейкер с комиссией 1%. Стоп по рынку: если bid купленной стороны падает до 0.40 и ниже — продаём (stop_loss). Оценка на истории 4h: test ROI +4.7% (n=154, t=3.58) со стопом против +4.3% без него и +1.0% у базы ≥ 0.90. Подтверждение — 2/3 подбор → 1/3 проверка по закрытым ставкам, n ≥ 30 и roi_lo &gt; 0. До этого статус — ЭКСПЕРИМЕНТАЛЬНАЯ. Виртуальных мейкер-лимиток у этой книги нет: вход всегда тейкером по лучшему ask, поэтому блок лимиток отсутствует.</div>
+  <div class="muted small" id="page-note">Изолированный бумажный счёт 100 $ (updown_paper.sqlite). Живые ордера выключены. BTC Up/Down 4h: покупаем сторону с лучшим ask ≥ 0.90 после 1 ч окна, но только если размах BTC от старта окна ≤ $300 (спокойные окна; разболтанные пропускаем), один вход на окно, лот ~2% equity (не меньше 5 шаров и 1 $), тейкер с комиссией 1%. Стоп по рынку: если bid купленной стороны падает до 0.40 и ниже — продаём (stop_loss). Оценка на истории 4h: test ROI +4.7% (n=154, t=3.58) со стопом против +4.3% без него и +1.0% у базы ≥ 0.90. Подтверждение — 2/3 подбор → 1/3 проверка по закрытым ставкам, n ≥ 30 и roi_lo &gt; 0. До этого статус — ЭКСПЕРИМЕНТАЛЬНАЯ. Виртуальных мейкер-лимиток у этой книги нет: вход всегда тейкером по лучшему ask, поэтому блок лимиток отсутствует.</div>
 </header>
 <main>
   <div class="feed-bar" id="status-bar"></div>
@@ -79,6 +79,15 @@
   </article>
 </main>
 <script>
+const IS_WIDE = location.pathname.startsWith("/updown-wide");
+const API_URL = IS_WIDE ? "/api/updown-wide" : "/api/updown";
+if (IS_WIDE) {
+  document.title = "Фаворит 4h ≥ 0.90 — частые ставки (100 $)";
+  const h = document.getElementById("page-title");
+  if (h) h.textContent = "Фаворит 4h ≥ 0.90 — частые ставки (100 $)";
+  const nt = document.getElementById("page-note");
+  if (nt) nt.textContent = "Изолированный бумажный счёт 100 $ (updown_wide.sqlite). Живые ордера выключены. Контрольная книга «частые ставки»: те же правила, но размах BTC в окне ≤ $500 вместо $300 — входов в ~2.7 раза больше. BTC Up/Down 4h: ask ≥ 0.90 после 1 ч окна, один вход на окно, лот ~2% equity (≥ 5 шаров, ≥ 1 $), тейкер 1%. Стоп по рынку: bid ≤ 0.40 → продажа (stop_loss). История 4h: test ROI +2.97% (n=347, t=2.67) против +4.7% у книги с ≤ $300. Статус — ЭКСПЕРИМЕНТАЛЬНАЯ.";
+}
 const tone = (v) => v > 0 ? "up" : v < 0 ? "down" : "";
 const money = (v) => v == null ? "—" : Number(v).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " $";
 const signed = (v) => {
@@ -168,7 +177,7 @@ async function paint() {
   if (painting) return;
   painting = true;
   try {
-    const res = await fetch("/api/updown", { cache: "no-store" });
+    const res = await fetch(API_URL, { cache: "no-store" });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (data.pending) return;

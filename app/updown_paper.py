@@ -132,6 +132,21 @@ def db_path() -> Path:
     return ROOT / "data" / "updown_paper.sqlite"
 
 
+def db_path_wide() -> Path:
+    """Контрольная книга «частые ставки»: размах окна ≤ $500 (вместо $300)."""
+    raw = (os.environ.get("UPDOWN_WIDE_DB") or "").strip()
+    if raw:
+        return Path(raw)
+    return db_path().parent / "updown_wide.sqlite"
+
+
+# Настройки контрольной книги «частые ставки» (тест 2/3→1/3: n=347, ROI +2.97%, t=2.67).
+WIDE_MAX_RANGE = 500.0
+WIDE_STOP_BID = 0.40
+WIDE_MIN_ASK = 0.90
+WIDE_MIN_ENTRY_OFFSET = 3600.0
+
+
 def _now_iso(now: float | None = None) -> str:
     return datetime.fromtimestamp(now if now is not None else time.time(), timezone.utc).isoformat(timespec="seconds")
 
@@ -410,11 +425,17 @@ def evaluate(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = None) -> dict[str, Any]:
+def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = None,
+             *, max_range: float | None = None, stop_bid: float | None = None,
+             min_ask: float | None = None, min_offset: float | None = None) -> dict[str, Any]:
     now_f = time.time() if now is None else float(now)
     now_iso = _now_iso(now_f)
     cur_start = TF_4H.window_start(now_f)
     prev_start = TF_4H.prev_start(cur_start)
+    max_range_val = MAX_WINDOW_RANGE if max_range is None else float(max_range)
+    stop_bid_val = STOP_BID if stop_bid is None else float(stop_bid)
+    min_ask_val = MIN_ASK if min_ask is None else float(min_ask)
+    min_offset_val = MIN_ENTRY_OFFSET if min_offset is None else float(min_offset)
     entered = 0
     resolved = 0
     stopped = 0
@@ -455,15 +476,15 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
                 "select condition_id from paper_bets where start_ts = ?", (cur_start,)
             ).fetchone()
             offset = now_f - cur_start
-            if open_bet is None and best is not None and offset >= MIN_ENTRY_OFFSET:
+            if open_bet is None and best is not None and offset >= min_offset_val:
                 ask, side, bid = best
                 stats = window_stats(http, cur_start, now_f)
                 rng = None if stats is None else stats[0]
-                # Отсечка разболтанных окон: путь BTC от старта шире $300 — не входим
-                calm = rng is not None and rng <= MAX_WINDOW_RANGE
+                # Отсечка разболтанных окон: путь BTC от старта шире max_range — не входим
+                calm = rng is not None and rng <= max_range_val
                 if rng is not None and not calm:
                     skipped_range += 1
-                if calm and ask >= MIN_ASK and ask < 1.0:
+                if calm and ask >= min_ask_val and ask < 1.0:
                     _cash, equity = _balances(conn)
                     stake = _stake_for(equity, _cash, ask)
                     if stake is not None and window["condition_id"]:
@@ -494,7 +515,7 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
                         "update paper_bets set mark = ? where condition_id = ?",
                         (round(mk, 4), bet["condition_id"]),
                     )
-                if bid is not None and 0.0 < bid <= STOP_BID:
+                if bid is not None and 0.0 < bid <= stop_bid_val:
                     _stop_bet(conn, bet, float(bid), now_iso)
                     stopped += 1
 
@@ -543,7 +564,9 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
             "stopped": stopped, "skippedRange": skipped_range}
 
 
-def summary(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Any]:
+def summary(conn: sqlite3.Connection, now: float | None = None,
+            *, min_offset: float | None = None, max_range: float | None = None,
+            stop_bid: float | None = None, extra: dict[str, Any] | None = None) -> dict[str, Any]:
     now_f = time.time() if now is None else float(now)
     acc = conn.execute("select cash, started_at from paper_account where id = 1").fetchone()
     cash, equity = _balances(conn)
@@ -589,9 +612,9 @@ def summary(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Any
             "end": int(TF_4H.next_start(cur_start)),
             "offset": int(now_f - cur_start),
             "priceToBeat": cur["price_to_beat"] if cur is not None else None,
-            "entryOffset": int(MIN_ENTRY_OFFSET),
-            "maxRange": MAX_WINDOW_RANGE,
-            "stopBid": STOP_BID,
+            "entryOffset": int(min_offset if min_offset is not None else MIN_ENTRY_OFFSET),
+            "maxRange": float(max_range if max_range is not None else MAX_WINDOW_RANGE),
+            "stopBid": float(stop_bid if stop_bid is not None else STOP_BID),
         },
         "paper": {
             "start": START_CASH,
@@ -611,8 +634,13 @@ def summary(conn: sqlite3.Connection, now: float | None = None) -> dict[str, Any
     }
 
 
-def dashboard_summary(path: Path | None = None) -> dict[str, Any]:
-    target = Path(path) if path is not None else db_path()
+def dashboard_summary(path: Path | None = None, *,
+                      wide: bool = False) -> dict[str, Any]:
+    target = Path(path) if path is not None else (db_path_wide() if wide else db_path())
+    max_range = WIDE_MAX_RANGE if wide else MAX_WINDOW_RANGE
+    stop_bid = WIDE_STOP_BID if wide else STOP_BID
+    min_ask = WIDE_MIN_ASK if wide else MIN_ASK
+    min_offset = WIDE_MIN_ENTRY_OFFSET if wide else MIN_ENTRY_OFFSET
     empty_eval = {
         "total_bets": 0, "all": {"n": 0, "wins": 0, "roi": None, "roi_lo": None},
         "train": {"n": 0, "wins": 0, "roi": None, "roi_lo": None},
@@ -622,8 +650,8 @@ def dashboard_summary(path: Path | None = None) -> dict[str, Any]:
     empty = {
         "online": False, "lastTs": None, "ageSec": None,
         "window": {"start": 0, "end": 0, "offset": 0, "priceToBeat": None,
-                   "entryOffset": int(MIN_ENTRY_OFFSET), "maxRange": MAX_WINDOW_RANGE,
-                   "stopBid": STOP_BID},
+                   "entryOffset": int(min_offset), "maxRange": float(max_range),
+                   "stopBid": float(stop_bid)},
         "paper": {
             "start": START_CASH, "cash": START_CASH, "equity": START_CASH, "locked": 0.0,
             "closedPnl": 0.0, "feesPaid": 0.0, "wins": 0, "losses": 0,
@@ -638,17 +666,25 @@ def dashboard_summary(path: Path | None = None) -> dict[str, Any]:
     try:
         if conn.execute("select count(*) from sqlite_master where type='table' and name='paper_bets'").fetchone()[0] == 0:
             return empty
-        return summary(conn, time.time())
+        return summary(conn, time.time(), min_offset=min_offset, max_range=max_range, stop_bid=stop_bid)
     finally:
         conn.close()
 
 
-def _cycle(path: Path, now: float) -> dict[str, Any]:
+def dashboard_summary_wide(path: Path | None = None) -> dict[str, Any]:
+    """Контрольная книга «частые ставки»: размах окна ≤ $500."""
+    return dashboard_summary(path, wide=True)
+
+
+def _cycle(path: Path, now: float, *, max_range: float | None = None,
+           stop_bid: float | None = None, min_ask: float | None = None,
+           min_offset: float | None = None) -> dict[str, Any]:
     conn = connect(path)
     try:
         init_db(conn)
         with httpx.Client(timeout=HTTP_TIMEOUT, trust_env=False) as http:
-            return run_once(conn, http, now=now)
+            return run_once(conn, http, now=now, max_range=max_range, stop_bid=stop_bid,
+                            min_ask=min_ask, min_offset=min_offset)
     finally:
         conn.close()
 
@@ -668,6 +704,28 @@ async def run_loop(resolve_client: Any = None) -> None:
             )
         except Exception:
             log.warning("ошибка цикла updown-paper", exc_info=True)
+        await asyncio.sleep(POLL_INTERVAL)
+
+
+async def run_loop_wide(resolve_client: Any = None) -> None:
+    """Контрольная книга «частые ставки»: размах окна ≤ $500 (тест ROI +2.97%, n=347)."""
+    log.info("updown-wide: старт (старт %.0f $, база %s, размах ≤ %.0f $)",
+             START_CASH, db_path_wide(), WIDE_MAX_RANGE)
+    while True:
+        try:
+            now = time.time()
+            res = await asyncio.to_thread(
+                _cycle, db_path_wide(), now,
+                max_range=WIDE_MAX_RANGE, stop_bid=WIDE_STOP_BID,
+                min_ask=WIDE_MIN_ASK, min_offset=WIDE_MIN_ENTRY_OFFSET,
+            )
+            log.info(
+                "updown-wide цикл: start=%s entered=%d resolved=%d stopped=%d skipped_range=%d",
+                res["start"], res["entered"], res["resolved"], res.get("stopped", 0),
+                res.get("skippedRange", 0),
+            )
+        except Exception:
+            log.warning("ошибка цикла updown-wide", exc_info=True)
         await asyncio.sleep(POLL_INTERVAL)
 
 
@@ -773,11 +831,31 @@ def _self_check() -> None:
     r5 = run_once(conn3, WideHttp(), now=start + 3700)
     assert r5["entered"] == 0 and r5["skippedRange"] == 1
 
+    # контрольная книга «частые ставки»: размах ≤ $500, окно $400 — входим
+    conn4 = connect(folder / "wide.sqlite")
+    init_db(conn4)
+    http_mid = FakeHttp()
+    orig_get = http_mid.get
+    def mid_get(url, params=None, timeout=None):
+        class R:
+            status_code = 200
+            def __init__(self, data): self._data = data
+            def json(self): return self._data
+        if "binance" in url:
+            return R([[0, 0, 0, 0, 48600.0, 0], [0, 0, 0, 0, 49000.0, 0]])
+        return orig_get(url, params=params, timeout=timeout)
+    http_mid.get = mid_get
+    r7 = run_once(conn4, http_mid, now=start + 3700,
+                  max_range=WIDE_MAX_RANGE, stop_bid=WIDE_STOP_BID,
+                  min_ask=WIDE_MIN_ASK, min_offset=WIDE_MIN_ENTRY_OFFSET)
+    assert r7["entered"] == 1, r7
+    assert db_path_wide().name == "updown_wide.sqlite"
+
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="Бумажная стратегия фаворита 4h ≥ 0.90")
-    parser.add_argument("cmd", nargs="?", default="status", choices=("once", "status"))
+    parser.add_argument("cmd", nargs="?", default="status", choices=("once", "wide", "status"))
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args(argv)
     if args.self_check:
@@ -786,6 +864,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "once":
         print(json.dumps(_cycle(db_path(), time.time()), ensure_ascii=False))
+        return 0
+    if args.cmd == "wide":
+        print(json.dumps(_cycle(db_path_wide(), time.time(), max_range=WIDE_MAX_RANGE,
+                                stop_bid=WIDE_STOP_BID, min_ask=WIDE_MIN_ASK,
+                                min_offset=WIDE_MIN_ENTRY_OFFSET), ensure_ascii=False))
         return 0
     print(json.dumps(dashboard_summary(), ensure_ascii=False, indent=2))
     return 0
