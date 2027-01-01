@@ -3192,7 +3192,12 @@ def _build_dashboard_summary(target: Path, now: float, *, control: bool = False,
         tot_ev = int(conn.execute("select count(distinct event_key) from markets").fetchone()[0])
         tot_bk = int(conn.execute("select count(*) from markets").fetchone()[0])
         res_ev = int(conn.execute("select count(distinct event_key) from markets where outcome in ('Yes','No')").fetchone()[0])
-        tot_sn = int(conn.execute("select coalesce(max(id), 0) from snapshots").fetchone()[0])
+        # Контрольные книги держат только последний срез (сотни строк) — count(*) дёшев;
+        # у основной книги max(id) вместо COUNT по миллионам строк (порядок величины тот же).
+        if control:
+            tot_sn = int(conn.execute("select count(*) from snapshots").fetchone()[0])
+        else:
+            tot_sn = int(conn.execute("select coalesce(max(id), 0) from snapshots").fetchone()[0])
         ts_row = conn.execute("select ts from snapshots order by ts desc limit 1").fetchone()
         last_ts = float(ts_row[0]) if ts_row is not None and ts_row[0] is not None else None
         age_sec = None if last_ts is None else max(0.0, round(now - float(last_ts), 1))
