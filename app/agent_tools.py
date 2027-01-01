@@ -123,7 +123,7 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
 
 STRATEGIES: dict[str, dict[str, Any]] = {
     "live": {
-        "title": "Live copy (Счёт 1)", "db": "live_copy.sqlite", "table": "positions", "unit": "row",
+        "title": "Live copy (Счёт 1, ComTruise)", "db": "live_copy.sqlite", "table": "positions", "unit": "row",
         "opened": "opened_at", "closed": "closed_at", "dims": ["close_reason", "outcome"],
         "cost": "stake + COALESCE(fee, 0)", "value": "shares * COALESCE(mark, price)",
     },
@@ -1272,7 +1272,7 @@ def copy_audit(days: float | None = None) -> dict[str, Any]:
     cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat() if cutoff else "1970-01-01T00:00:00+00:00"
     base = data_dir()
     live_accounts = []
-    for db, account in (("live_copy.sqlite", "Счёт 1 (wangyou1288 + fountaim)"), ("live_copy_2.sqlite", "Счёт 3 (архив justdance)"), ("live_copy_3.sqlite", "Счёт 2 (архив fountaim)")):
+    for db, account in (("live_copy.sqlite", "Счёт 1 (ComTruise)"), ("live_copy_2.sqlite", "Счёт 3 (архив justdance)"), ("live_copy_3.sqlite", "Счёт 2 (архив fountaim)")):
         conn = _open_ro(base / db)
         if conn is None:
             live_accounts.append({"db": db, "error": "нет базы"})

@@ -2,7 +2,8 @@
 
 Изолирована от бумажных баз (собственная БД live_copy.sqlite).
 Жёсткие предохранители:
-- Торгует ТОЛЬКО белый список Счёта 1: wangyou1288 (paper-4) и fountaim (paper-26).
+- Торгует ТОЛЬКО белый список Счёта 1: ComTruise (paper-23). Прежние лидеры
+  wangyou1288 и fountaim с 01.01.2027 не копируются; их закрытые сделки остаются в истории.
 - Размер входа — от всего свободного баланса кошелька Счёта 1; кто раньше прислал сигнал, тот занимает остаток. `budget` — база PnL/ROI.
 - Идемпотентность по dedupe_key (сначала запись-резерв в SQLite, затем ордер на биржу).
 - Только рыночный BUY (FAK) с защитой от слиппеджа (<= 3¢ от цены лидера, лимит ask + 1¢).
@@ -80,14 +81,19 @@ def fetch_market_resolution(condition_id: str) -> dict[str, float] | None:
 
 log = logging.getLogger("app.live_copy")
 
-DEFAULT_LEADER_WALLET = "0x92839e2d4f467ae41dc141913585afad1d474277"
-DEFAULT_LEADER_NAME = "wangyou1288"
-DEFAULT_LEADER_SLOT = "paper-4"
+# Счёт 1 с 01.01.2027 копирует ComTruise (paper-23). Прежний основной лидер
+# wangyou1288 и fountaim (paper-26, архивный кошелёк _2) больше не копируются:
+# в бумаге они давали слишком мало филлов из-за слиппеджа и цен вне коридора.
+DEFAULT_LEADER_WALLET = "0xeee92f1cc6d6e0ad0b4ffda20b01cf3678e27ecb"
+DEFAULT_LEADER_NAME = "ComTruise"
+DEFAULT_LEADER_SLOT = "paper-23"
+# Прежние лидеры Счёта 1: строки без leader_wallet/leader_name в старой базе — их сделки.
+LEGACY_LEADER_WALLET = "0x92839e2d4f467ae41dc141913585afad1d474277"
+LEGACY_LEADER_NAME = "wangyou1288"
 DEFAULT_BUDGET = 67.0
 DEFAULT_BUDGET_CAP = 67.0
 # Счёт 2 (_2): до 23.12.2026 вёл живое копирование fountaim. С 23.12.2026
-# fountaim копируется вместе с wangyou1288 на Счёте 1, а кошелёк _2 отдан
-# реальному Deribit IV (app/barrier_live.py). live_copy_3.sqlite — архив.
+# кошелёк _2 отдан реальному Deribit IV (app/barrier_live.py). live_copy_3.sqlite — архив.
 THIRD_LEADER_WALLET = "0x4b72b21f7e9999d568d9b93f0be110257d9938d5"
 THIRD_LEADER_NAME = "fountaim"
 THIRD_LEADER_SLOT = "paper-26"
@@ -135,7 +141,7 @@ class LiveAccount:
 
 
 def live_accounts() -> dict[str, LiveAccount]:
-    """Активные счета живой копии. Счёт 1 копирует wangyou1288 и fountaim в один кошелёк.
+    """Активные счета живой копии. Счёт 1 копирует ComTruise в один кошелёк.
     Счёт 2 (justdance, live_copy_2.sqlite) и Счёт 3 (fountaim, live_copy_3.sqlite) — архивы:
     кошелёк _3 занят погодным ансамблем, кошелёк _2 — реальным Deribit IV (barrier_live)."""
     return {
@@ -146,11 +152,11 @@ def live_accounts() -> dict[str, LiveAccount]:
             leader_name=DEFAULT_LEADER_NAME,
             leader_slot=DEFAULT_LEADER_SLOT,
             env_suffix="",
-            label="Счёт 1 · wangyou1288 + fountaim",
+            label="Счёт 1 · ComTruise",
             max_pos_share=MAX_POS_SHARE,
             max_event_share=MAX_EVENT_SHARE,
             max_event_positions=MAX_EVENT_POSITIONS,
-            leaders=((THIRD_LEADER_WALLET, THIRD_LEADER_NAME, THIRD_LEADER_SLOT),),
+            leaders=(),
         ),
     }
 
@@ -337,7 +343,7 @@ def _ping(text: str) -> None:
 class LiveCopyBook:
     """Изолированная книга реальной торговли по одному проверенному лидеру.
 
-    account="1" — wangyou1288 + fountaim, live_copy.sqlite, ключи Счёта 1.
+    account="1" — ComTruise, live_copy.sqlite, ключи Счёта 1.
     account="3" (fountaim) — архив live_copy_3.sqlite: кошелёк _2 с 23.12.2026
     ведёт реальный Deribit IV (app/barrier_live.py).
     account="2" (justdance) — архив live_copy_2.sqlite: кошелёк _3 с 20.12.2026
@@ -509,6 +515,26 @@ class LiveCopyBook:
                     now,
                 ),
             )
+            # Смена лидера в существующей книге: config получает актуального лидера,
+            # `budget` и `started_at` (база PnL/ROI) сохраняются, закрытые сделки не переписываются.
+            if not self.archived:
+                cfg_row = conn.execute(
+                    "select leader_wallet, leader_name, leader_slot from config where id = 1"
+                ).fetchone()
+                if cfg_row is not None and (
+                    str(cfg_row["leader_wallet"] or "").strip().lower()
+                    != str(self.spec.leader_wallet or "").strip().lower()
+                    or str(cfg_row["leader_name"] or "") != self.spec.leader_name
+                    or str(cfg_row["leader_slot"] or "") != self.spec.leader_slot
+                ):
+                    conn.execute(
+                        "update config set leader_wallet = ?, leader_name = ?, leader_slot = ? where id = 1",
+                        (
+                            self.spec.leader_wallet,
+                            self.spec.leader_name,
+                            self.spec.leader_slot,
+                        ),
+                    )
             if self.archived:
                 # Архивный кошелёк занят другой стратегией: книга не торгует даже если enabled=1 остался в базе.
                 conn.execute("update config set enabled = 0 where id = 1")
@@ -575,7 +601,7 @@ class LiveCopyBook:
     ) -> tuple[float, float]:
         """(cash, equity) для расчёта размера входа и лимитов позиции/события.
 
-        Для Счёта 1 (wangyou1288 + fountaim) задействует весь реальный баланс кошелька (`wallet_balance`):
+        Для Счёта 1 (ComTruise) задействует весь реальный баланс кошелька (`wallet_balance`):
         при росте счёта (прибыль или пополнение) в работу сразу идут все средства и работает
         сложный процент; `budget` остаётся базой отсчёта PnL/ROI. Если баланс кошелька ещё не
         известен, используется книжный `(cash, equity)` от `budget`.
@@ -1176,13 +1202,18 @@ class LiveCopyBook:
                 for r in conn.execute("select decision, count(*) as n from orders group by decision")
             }
             snaps = conn.execute("select observed_at, equity from equity_snapshots order by id asc").fetchall()
-        # Старые строки до мультилидера писались без лидера — это сделки основного лидера.
+        # Старые строки до мультилидера писались без лидера — это сделки wangyou1288
+        # (прежний лидер Счёта 1). Для остальных книг — текущий основной лидер.
+        legacy_wallet = (
+            LEGACY_LEADER_WALLET if self.account_id == "1" else str(self.spec.leader_wallet or "").strip().lower()
+        )
+        legacy_name = LEGACY_LEADER_NAME if self.account_id == "1" else self._primary_leader_name()
         for rows in (opened, closed_all, recent):
             for item in rows:
                 if not item.get("leader_name"):
-                    item["leader_name"] = self._primary_leader_name()
+                    item["leader_name"] = legacy_name
                 if not item.get("leader_wallet"):
-                    item["leader_wallet"] = str(self.spec.leader_wallet or "").strip().lower()
+                    item["leader_wallet"] = legacy_wallet
 
         open_cost = 0.0
         open_val = 0.0
@@ -1387,7 +1418,7 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
     # 1. Чужой лидер игнорируется и в чат не пишется
     assert book.apply([{**cmd, "dedupeKey": "tx-other", "wallet": "0x0000"}], quotes={"tok-live-1": {"ask": 0.69}}, exchange=ex) == []
     assert sent == []
-    # 2. Живая покупка wangyou1288
+    # 2. Живая покупка ComTruise
     r1 = book.apply([cmd], quotes={"tok-live-1": {"ask": 0.69}}, exchange=ex)[0]
     assert r1["decision"] == "filled" and r1["orderId"] == "ord-1" and ex.posts == 1
     assert len(sent) == 1
@@ -1617,79 +1648,88 @@ def _check_book(mock_cls, skip_cls, sent: list[str]) -> None:
         if saved_budget3 is not None:
             os.environ["LIVE_COPY_3_BUDGET"] = saved_budget3
 
-    # Счёт 1 копирует обоих лидеров; follows считается отдельно по лидеру и токену.
+    # Счёт 1 копирует только ComTruise; прежние лидеры (wangyou1288, fountaim) не торгуются.
     folder_dual = Path(tempfile.mkdtemp())
     book_dual = LiveCopyBook(folder_dual / "live_copy.sqlite", account="1")
     ex_dual = mock_cls(balance=67.0)
     book_dual.refresh_wallet(exchange=ex_dual)
-    assert [item["wallet"] for item in book_dual._leaders()] == [DEFAULT_LEADER_WALLET, THIRD_LEADER_WALLET]
-    r_w = book_dual.apply(
-        [{**cmd, "dedupeKey": "dual-w", "tokenId": "tok-dual", "conditionId": "cond-dual", "usdcSize": 1500.0, "portfolioUsdc": 33500.0}],
-        quotes={"tok-dual": {"ask": 0.69}},
+    assert [item["wallet"] for item in book_dual._leaders()] == [DEFAULT_LEADER_WALLET]
+    assert book_dual.spec.leader_name == "ComTruise" and book_dual.spec.leader_slot == "paper-23"
+    assert book_dual.apply(
+        [{**cmd, "dedupeKey": "old-w", "wallet": LEGACY_LEADER_WALLET, "tokenId": "tok-old"}],
+        quotes={"tok-old": {"ask": 0.69}},
+        exchange=ex_dual,
+    ) == []
+    assert book_dual.apply(
+        [{**cmd, "dedupeKey": "old-f", "wallet": THIRD_LEADER_WALLET, "tokenId": "tok-old-f"}],
+        quotes={"tok-old-f": {"ask": 0.69}},
+        exchange=ex_dual,
+    ) == []
+    assert ex_dual.posts == 0
+    r_main = book_dual.apply(
+        [{**cmd, "dedupeKey": "main-1", "tokenId": "tok-main", "conditionId": "cond-main",
+          "usdcSize": 1500.0, "portfolioUsdc": 33500.0}],
+        quotes={"tok-main": {"ask": 0.69}},
         exchange=ex_dual,
     )[0]
-    assert r_w["decision"] == "filled"
-    r_f_small = book_dual.apply(
-        [{**cmd, "dedupeKey": "dual-f0", "wallet": THIRD_LEADER_WALLET, "tokenId": "tok-dual-f", "conditionId": "cond-dual-f",
-          "usdcSize": 12.0, "portfolioUsdc": 3000.0}],
-        quotes={"tok-dual-f": {"ask": 0.50}},
-        exchange=ex_dual,
-    )[0]
-    assert r_f_small["decision"] == "accum", r_f_small
-    r_f = book_dual.apply(
-        [{**cmd, "dedupeKey": "dual-f1", "wallet": THIRD_LEADER_WALLET, "tokenId": "tok-dual-f", "conditionId": "cond-dual-f",
-          "usdcSize": 30.0, "portfolioUsdc": 3000.0}],
-        quotes={"tok-dual-f": {"ask": 0.50}},
-        exchange=ex_dual,
-    )[0]
-    assert r_f["decision"] == "filled", r_f
+    assert r_main["decision"] == "filled", r_main
     dual_summary = book_dual.summary()
-    assert [item["userName"] for item in dual_summary["leaders"]] == ["wangyou1288", "fountaim"]
-    row_f = next(row for row in dual_summary["open"] if row["token_id"] == "tok-dual-f")
-    assert row_f["leader_name"] == "fountaim" and row_f["leader_wallet"] == THIRD_LEADER_WALLET
+    assert [item["userName"] for item in dual_summary["leaders"]] == ["ComTruise"]
+    assert dual_summary["label"] == "Счёт 1 · ComTruise"
+    row_main = next(row for row in dual_summary["open"] if row["token_id"] == "tok-main")
+    assert row_main["leader_name"] == "ComTruise" and row_main["leader_wallet"] == DEFAULT_LEADER_WALLET
     with book_dual._connect(readonly=True) as conn:
         follows_keys = {(r["token_id"], r["leader_wallet"]) for r in conn.execute("select * from follows")}
-    assert ("tok-dual", DEFAULT_LEADER_WALLET) in follows_keys
-    assert ("tok-dual-f", THIRD_LEADER_WALLET) in follows_keys
+        cfg_row = dict(conn.execute("select leader_wallet, leader_name, leader_slot from config where id = 1").fetchone())
+    assert ("tok-main", DEFAULT_LEADER_WALLET) in follows_keys
+    assert cfg_row == {
+        "leader_wallet": DEFAULT_LEADER_WALLET,
+        "leader_name": "ComTruise",
+        "leader_slot": "paper-23",
+    }, cfg_row
 
-    # Общий банк: fountaim считает размер от остатка после филла wangyou1288, без квоты 50/50.
-    folder_cash = Path(tempfile.mkdtemp())
-    book_cash = LiveCopyBook(folder_cash / "live_copy.sqlite", account="1")
-    ex_cash = mock_cls(balance=12.0)
-    book_cash.refresh_wallet(exchange=ex_cash)
-    r_cash_w = book_cash.apply(
-        [{**cmd, "dedupeKey": "cash-w", "tokenId": "tok-cash-w", "conditionId": "cond-cash-w",
-          "eventSlug": "ev-cash-w", "usdcSize": 4000.0, "portfolioUsdc": 33500.0}],
-        quotes={"tok-cash-w": {"ask": 0.69}},
-        exchange=ex_cash,
-    )[0]
-    assert r_cash_w["decision"] == "filled", r_cash_w
-    left = float(book_cash.summary()["walletBalance"])
-    assert left < 12.0 - float(r_cash_w["stake"]) + 1e-9, (left, r_cash_w)
-    r_cash_f = book_cash.apply(
-        [{**cmd, "dedupeKey": "cash-f", "wallet": THIRD_LEADER_WALLET, "tokenId": "tok-cash-f",
-          "conditionId": "cond-cash-f", "eventSlug": "ev-cash-f",
-          "usdcSize": 20000.0, "portfolioUsdc": 3000.0, "price": 0.49}],
-        quotes={"tok-cash-f": {"ask": 0.50}},
-        exchange=ex_cash,
-    )[0]
-    assert r_cash_f["decision"] == "filled", r_cash_f
-    assert float(r_cash_f["stake"]) <= left + 1e-9, (r_cash_f, left)
+    # Смена лидера в существующей книге: config обновляется, а budget/started_at и закрытые
+    # сделки сохраняются; старые строки без лидера читаются как wangyou1288.
+    folder_switch = Path(tempfile.mkdtemp())
+    old_path = folder_switch / "live_copy.sqlite"
+    old_book = LiveCopyBook(old_path, account="1")
+    with old_book._lock, old_book._connect() as conn:
+        conn.execute(
+            """update config set leader_wallet = ?, leader_name = ?, leader_slot = ?,
+                   budget = 64.58, started_at = '2026-12-12T19:38:45+00:00' where id = 1""",
+            (LEGACY_LEADER_WALLET, LEGACY_LEADER_NAME, "paper-4"),
+        )
+        conn.execute(
+            """insert into positions (
+                 token_id, condition_id, title, outcome, event_slug, shares, price, stake, fee,
+                 opened_at, status, closed_at, close_price, pnl, close_reason, mark, order_id,
+                 leader_wallet, leader_name
+               ) values ('tok-legacy', 'cond-legacy', 'Legacy market', 'Yes', '', 10.0, 0.5, 5.0, 0.1,
+                         '2026-12-13T00:00:00+00:00', 'closed', '2026-12-14T00:00:00+00:00', 1.0, 4.9,
+                         'resolved_win', 1.0, 'ord-legacy', '', '')"""
+        )
+    _INITIALIZED.discard(str(old_path.resolve()))
+    switched = LiveCopyBook(old_path, account="1")
+    sw = switched.summary()
+    assert sw["budget"] == 64.58
+    assert sw["leader"]["wallet"] == DEFAULT_LEADER_WALLET and sw["leader"]["userName"] == "ComTruise"
+    legacy_row = next(row for row in sw["closed"] if row["token_id"] == "tok-legacy")
+    assert legacy_row["leader_name"] == LEGACY_LEADER_NAME and legacy_row["leader_wallet"] == LEGACY_LEADER_WALLET
+    assert sw["closedPnl"] == 4.9 and sw["budget"] == 64.58
 
-    # Тот же батч: вторая команда видит уже уменьшенный остаток.
+    # Тот же батч на малом остатке: одна команда видит уже уменьшенный balance.
     folder_batch = Path(tempfile.mkdtemp())
     book_batch = LiveCopyBook(folder_batch / "live_copy.sqlite", account="1")
     ex_batch = mock_cls(balance=2.00)
     book_batch.refresh_wallet(exchange=ex_batch)
     batch = book_batch.apply(
         [
-            {**cmd, "dedupeKey": "batch-w", "tokenId": "tok-batch-w", "conditionId": "cond-batch-w",
-             "eventSlug": "ev-batch-w", "usdcSize": 15000.0, "portfolioUsdc": 33500.0},
-            {**cmd, "dedupeKey": "batch-f", "wallet": THIRD_LEADER_WALLET, "tokenId": "tok-batch-f",
-             "conditionId": "cond-batch-f", "eventSlug": "ev-batch-f",
-             "usdcSize": 20000.0, "portfolioUsdc": 3000.0, "price": 0.49},
+            {**cmd, "dedupeKey": "batch-1", "tokenId": "tok-batch-1", "conditionId": "cond-batch-1",
+             "eventSlug": "ev-batch-1", "usdcSize": 15000.0, "portfolioUsdc": 33500.0},
+            {**cmd, "dedupeKey": "batch-2", "tokenId": "tok-batch-2", "conditionId": "cond-batch-2",
+             "eventSlug": "ev-batch-2", "usdcSize": 20000.0, "portfolioUsdc": 33500.0, "price": 0.49},
         ],
-        quotes={"tok-batch-w": {"ask": 0.69}, "tok-batch-f": {"ask": 0.50}},
+        quotes={"tok-batch-1": {"ask": 0.50}, "tok-batch-2": {"ask": 0.50}},
         exchange=ex_batch,
     )
     assert batch[0]["decision"] == "filled", batch
