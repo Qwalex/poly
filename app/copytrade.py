@@ -483,7 +483,9 @@ class CopyBook:
             open_cost += float(r["stake"]) + float(r["fee"])
             mk = r["mark"] if r["mark"] is not None else r["price"]
             open_val += float(r["shares"]) * float(mk)
-        leader_cash = max(0.0, budget + closed_pnl - open_cost)
+        # Кэш лидера может уйти в минус (убыток больше бюджета при открытых позициях):
+        # equity тогда равна только оценочной стоимости открытых позиций, без «фантомного» кэша.
+        leader_cash = budget + closed_pnl - open_cost
         leader_equity = max(0.0, leader_cash + open_val)
         return budget, leader_cash, leader_equity, open_cost
 
@@ -496,8 +498,8 @@ class CopyBook:
             open_cost += float(row["stake"]) + float(row["fee"])
             mark = row["mark"] if row["mark"] is not None else row["price"]
             marked += float(row["shares"]) * float(mark)
-        cash = max(0.0, total_budget + closed_pnl - open_cost)
-        return cash, cash + marked
+        cash = total_budget + closed_pnl - open_cost
+        return max(0.0, cash), max(0.0, cash + marked)
 
     def _leader_open_stake(self, conn: sqlite3.Connection, leader_wallet: str) -> float:
         if not leader_wallet:
@@ -1051,7 +1053,8 @@ class CopyBook:
             cl = closed_by_leader.get(lw, {"cnt": 0, "wins": 0, "pnl": 0.0})
             sl = slip_by_w.get(lw)
             tot_pnl = op["pnl"] + cl["pnl"]
-            l_cash = max(0.0, budget + cl["pnl"] - op["cost"])
+            # Кэш без обрезки снизу: отрицательный кэш — долг лидера, он не должен превращаться в плюс.
+            l_cash = budget + cl["pnl"] - op["cost"]
             l_equity = max(0.0, l_cash + op["val"])
             total_start += budget
             total_cash += l_cash
@@ -1243,6 +1246,46 @@ def _self_check() -> None:
     assert s["avgSlippageCents"] is not None
     assert any(l["wallet"] == w1 and l["openCount"] == 1 for l in s["leaders"])
     assert any(l["wallet"] == w2 and l["openCount"] == 4 for l in s["leaders"])
+
+    # 10. Отрицательный кэш лидера не превращается в «фантомный» плюс equity.
+    folder_neg = Path(tempfile.mkdtemp())
+    book_neg = CopyBook(folder_neg / "copy.sqlite")
+    with book_neg._lock, book_neg._connect() as conn:
+        conn.execute(
+            """insert into positions (
+                 token_id, leader_wallet, leader_name, condition_id, title, outcome, event_slug,
+                 shares, price, stake, fee, opened_at, status, closed_at, close_price, pnl, close_reason, mark
+               ) values ('tok_loss', ?, 'AI Arena', 'c-loss', 'Loss market', 'Yes', 'ev-loss',
+                         10.0, 0.5, 5.0, 0.0, '2026-12-12T00:00:00+00:00', 'closed',
+                         '2026-12-12T01:00:00+00:00', 0.0, -70.0, 'resolved_loss', 0.0)""",
+            (w1.lower(),),
+        )
+        conn.execute(
+            """insert into positions (
+                 token_id, leader_wallet, leader_name, condition_id, title, outcome, event_slug,
+                 shares, price, stake, fee, opened_at, status, mark
+               ) values ('tok_open_neg', ?, 'AI Arena', 'c-open-neg', 'Open market', 'No', 'ev-open-neg',
+                         20.0, 0.5, 10.0, 0.0, '2026-12-12T02:00:00+00:00', 'open', 0.5)""",
+            (w1.lower(),),
+        )
+    neg = book_neg.summary()
+    w1_neg = next(l for l in neg["leaders"] if l["wallet"] == w1.lower())
+    assert abs(w1_neg["cash"] - (-30.0)) < 1e-9, w1_neg
+    assert abs(w1_neg["equity"] - 0.0) < 1e-9, w1_neg
+    # Суммарная equity: бюджеты прочих лидеров (250) + 0 у w1; PnL = -50, а не -40.
+    assert abs(neg["equity"] - 250.0) < 1e-6, neg
+    assert abs(neg["perf"]["pnl"] - (-50.0)) < 1e-6, neg
+    assert abs(neg["closedPnlShown"] - (-70.0)) < 1e-6
+    # Вход при отрицательном кэше лидера запрещён (equity 0 → доля 0 → accum, либо no_cash).
+    r_neg_buy = book_neg.apply(
+        [cmd(dedupeKey="neg-buy", wallet=w1, leaderSlot="paper-1", leaderName="AI Arena",
+             tokenId="tok_neg_new", eventSlug="ev-neg-new", usdcSize=100.0, size=200.0)],
+        quotes={"tok_neg_new": {"bid": 0.49, "ask": 0.50}},
+        require_live_quote=True,
+    )[0]
+    assert r_neg_buy["decision"] in ("accum", "no_cash"), r_neg_buy
+    with book_neg._connect(readonly=True) as conn:
+        assert conn.execute("select count(*) from positions where token_id = 'tok_neg_new'").fetchone()[0] == 0
 
 
 if __name__ == "__main__":

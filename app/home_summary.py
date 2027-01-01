@@ -773,7 +773,7 @@ def _read_copytrade() -> dict[str, Any]:
             op_cost = float(op["cost"]) if op else 0.0
             op_val = float(op["val"]) if op else 0.0
             cl_pnl = float(cl["pnl"]) if cl else 0.0
-            l_cash = max(0.0, budget + cl_pnl - op_cost)
+            l_cash = budget + cl_pnl - op_cost
             l_eq = max(0.0, l_cash + op_val)
             total_start += budget
             total_cash += l_cash
