@@ -59,6 +59,11 @@ MAX_WINDOW_RANGE = 300.0
 # Стоп по рынку: продаём сторону, если её bid упал до 0.40 или ниже (резкое падение котировки,
 # рынок уже «сдал» сторону). Проверка 2/3→1/3: test ROI +4.72% (t=3.58) против +4.31% (t=2.53) без стопа.
 STOP_BID = 0.40
+# Пауза перед стопом: сразу после входа две-три минуты могут быть пилой, которой ещё нет
+# в 1-минутной истории тиков. По 4h-данным задержка 15–30 мин улучшает и основной (тест ROI
+# +4.72%→+5.72%/t 5.0), и широкий (тест +2.97%→+3.79%/t 3.5) сценарии. В бумаге цикл 60 с —
+# ставим 120 с (2 цикла), чтобы не ловить мгновенный прокол.
+STOP_DELAY_SEC = 120.0
 MIN_SHARES = 5.0
 MIN_STAKE = 1.0
 STAKE_PCT = 0.02
@@ -515,7 +520,16 @@ def run_once(conn: sqlite3.Connection, http: httpx.Client, now: float | None = N
                         "update paper_bets set mark = ? where condition_id = ?",
                         (round(mk, 4), bet["condition_id"]),
                     )
-                if bid is not None and 0.0 < bid <= stop_bid_val:
+                # Стоп только после "карантина" STOP_DELAY_SEC от входа: две минуты после покупки
+                # (15–30 мин по истории) — пила цены; ждём, пока рынок действительно "сдаст" сторону.
+                opened_at = bet["opened_at"]
+                elapsed = None
+                try:
+                    elapsed = now_f - datetime.fromisoformat(str(opened_at)).timestamp()
+                except ValueError:
+                    elapsed = None
+                if (bid is not None and 0.0 < bid <= stop_bid_val
+                        and (elapsed is None or elapsed >= STOP_DELAY_SEC)):
                     _stop_bet(conn, bet, float(bid), now_iso)
                     stopped += 1
 
@@ -615,6 +629,7 @@ def summary(conn: sqlite3.Connection, now: float | None = None,
             "entryOffset": int(min_offset if min_offset is not None else MIN_ENTRY_OFFSET),
             "maxRange": float(max_range if max_range is not None else MAX_WINDOW_RANGE),
             "stopBid": float(stop_bid if stop_bid is not None else STOP_BID),
+            "stopDelaySec": int(STOP_DELAY_SEC),
         },
         "paper": {
             "start": START_CASH,
@@ -651,7 +666,7 @@ def dashboard_summary(path: Path | None = None, *,
         "online": False, "lastTs": None, "ageSec": None,
         "window": {"start": 0, "end": 0, "offset": 0, "priceToBeat": None,
                    "entryOffset": int(min_offset), "maxRange": float(max_range),
-                   "stopBid": float(stop_bid)},
+                   "stopBid": float(stop_bid), "stopDelaySec": int(STOP_DELAY_SEC)},
         "paper": {
             "start": START_CASH, "cash": START_CASH, "equity": START_CASH, "locked": 0.0,
             "closedPnl": 0.0, "feesPaid": 0.0, "wins": 0, "losses": 0,

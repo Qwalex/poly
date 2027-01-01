@@ -129,9 +129,14 @@ class UpDownPaperTests(unittest.TestCase):
         up.run_once(conn, http, now=self.start + 3700)
         bet = conn.execute("select * from paper_bets").fetchone()
         self.assertEqual(bet["status"], "open")
-        # рынок «сдал» сторону: bid упал ниже 0.40
+        # рынок «сдал» сторону: bid упал ниже 0.40, но ещё идёт "карантин" 120 с — стопа нет
         http.quotes = {"tu": {"BUY": "0.25", "SELL": "0.26"}, "td": {"BUY": "0.74", "SELL": "0.75"}}
-        r = up.run_once(conn, http, now=self.start + 4000)
+        r0 = up.run_once(conn, http, now=self.start + 3760)
+        self.assertEqual(r0["stopped"], 0)
+        bet = conn.execute("select * from paper_bets").fetchone()
+        self.assertEqual(bet["status"], "open")
+        # после карантина — продаём
+        r = up.run_once(conn, http, now=self.start + 3900)
         self.assertEqual(r["stopped"], 1)
         bet = conn.execute("select * from paper_bets").fetchone()
         self.assertEqual(bet["status"], "closed")
