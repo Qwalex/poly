@@ -89,6 +89,10 @@ MAX_DAY_EXPOSURE_PCT = 0.20
 MAX_TOTAL_EXPOSURE_PCT = 0.60
 POLL_INTERVAL = 300.0
 RESOLVE_INTERVAL = 900.0
+# Хранение истории снимков основной книги: 0 = хранить всё (нужно бэктесту и калибровке).
+# Задать WEATHER_SNAPSHOT_RETENTION_DAYS > 0, если потребуется ограничить размер weather.sqlite.
+SNAPSHOT_RETENTION_SEC = 0.0
+PROVIDER_QUALITY_REFRESH_SEC = 1800.0   # пересчёт качества источников не чаще раза в 30 мин
 BACKTEST_REFRESH_MIN_SEC = 3600.0  # фоновый пересчёт бэктеста в collect не чаще раза в час
 MIN_CONFIRM = 30
 SIGMA_CALIB_MULT = 1.00      # множитель разброса: ens_std уже ≈ фактической RMSE (Brier подбор 0.0683->0.0620, проверка 0.0732->0.0705)
@@ -1864,6 +1868,8 @@ class WeatherStore:
         use_stop: bool | None = None,
         min_p_side: float | None = None,
         min_gap_mid: float | None = None,
+        persist_snapshots: bool = True,
+        prune_before: float | None = None,
     ) -> dict:
         if not rows:
             return {"saved": 0, "filled": 0, "placed": 0, "stopped": 0}
@@ -1881,6 +1887,9 @@ class WeatherStore:
         with self._connect() as conn:
             # 1. Записываем рынки и снимки
             by_cid: dict[str, dict] = {}
+            if not persist_snapshots:
+                # Контрольные книги не держат историю снимков: только последний срез.
+                conn.execute("delete from snapshots")
             for r in rows:
                 cid = r["condition_id"]
                 by_cid[cid] = r
@@ -1905,6 +1914,15 @@ class WeatherStore:
                         r["yes_bid"], r["yes_ask"], r["no_bid"], r["no_ask"], r["edge_yes"], r["edge_no"],
                     ),
                 )
+            if persist_snapshots and prune_before is not None:
+                # Retention: снимки старше порога удаляем батчами, чтобы не держать долгую транзакцию.
+                while True:
+                    cur = conn.execute(
+                        "delete from snapshots where id in (select id from snapshots where ts < ? limit 50000)",
+                        (float(prune_before),),
+                    )
+                    if cur.rowcount < 50000:
+                        break
 
             # 2. Обновляем mark открытых позиций + проверяем СТОП ПО СМЕНЕ МОДЕЛИ (механика 0x65f7226a)
             open_bets = conn.execute("select * from paper_bets where status = 'open'").fetchall()
@@ -2263,6 +2281,18 @@ def _schedule_backtest_refresh(db_file: Path) -> bool:
     return True
 
 
+def _snapshot_retention_sec() -> float:
+    """Retention снимков основной книги: env WEATHER_SNAPSHOT_RETENTION_DAYS (дни), 0 = выключен."""
+    raw = (os.environ.get("WEATHER_SNAPSHOT_RETENTION_DAYS") or "").strip()
+    if not raw:
+        return float(SNAPSHOT_RETENTION_SEC)
+    try:
+        days = float(raw)
+    except ValueError:
+        return float(SNAPSHOT_RETENTION_SEC)
+    return max(0.0, days) * 86400.0
+
+
 def run_once(
     store: WeatherStore,
     http: httpx.Client,
@@ -2491,7 +2521,9 @@ def run_once(
             })
 
     snap_ts = time.time()
-    stats = store.process_cycle(rows, snap_ts)
+    retention_sec = _snapshot_retention_sec()
+    prune_before = (snap_ts - retention_sec) if retention_sec > 0 else None
+    stats = store.process_cycle(rows, snap_ts, prune_before=prune_before)
     resolved = resolve_finished(http, store) if do_resolve else 0
     try:
         with store._connect() as conn:
@@ -2927,18 +2959,33 @@ def _cached_backtest(conn: sqlite3.Connection, cache_key: tuple[str, int], now: 
     return res
 
 
+_PROVIDER_QUALITY_CACHE: dict[str, tuple[float, list[dict]]] = {}
+
+
+def _cached_provider_quality(conn: sqlite3.Connection, cache_key: str, now: float) -> list[dict]:
+    """Кэш provider_quality в памяти (TTL 30 мин): сама функция точечно читает snapshots."""
+    hit = _PROVIDER_QUALITY_CACHE.get(cache_key)
+    if hit is not None and (now - hit[0]) < PROVIDER_QUALITY_REFRESH_SEC:
+        return hit[1]
+    res = compute_provider_quality(conn, now)
+    _PROVIDER_QUALITY_CACHE[cache_key] = (now, res)
+    return res
+
+
 def compute_provider_quality(conn: sqlite3.Connection, now: float) -> list[dict]:
     """Сравнивает качество прогнозов (MAE °C, Bias °C, попадание в бакет, P_win) по каждому API."""
     from statistics import NormalDist
 
     # 1. Выигравшие бакеты закрытых событий: (city_key, target_date) -> (low, high, unit)
     actuals: dict[tuple[str, str], tuple[float | None, float | None, str]] = {}
-    for r in conn.execute("select city, target_date, bucket_label, unit from markets where outcome = 'Yes'"):
+    actuals_cid: dict[tuple[str, str], str] = {}
+    for r in conn.execute("select condition_id, city, target_date, bucket_label, unit from markets where outcome = 'Yes'"):
         ck = str(r["city"] or "").strip().lower()
         td = str(r["target_date"] or "").strip()
         parsed = parse_temp_bucket(str(r["bucket_label"] or ""))
         if ck and td and parsed is not None:
             actuals[(ck, td)] = parsed
+            actuals_cid[(ck, td)] = str(r["condition_id"])
 
     # 2. Загружаем все прогнозы из provider_forecasts
     by_prov: dict[str, dict[tuple[str, str], tuple[float, float, str, float]]] = {k: {} for k, _ in PROVIDER_META}
@@ -2951,21 +2998,22 @@ def compute_provider_quality(conn: sqlite3.Connection, now: float) -> list[dict]
                     float(r["pred_max"]), float(r["pred_std"]), str(r["unit"]), float(r["fetched_at"]),
                 )
 
-    # Для open_meteo догружаем исторические оценки по уже закрытым событиям из snapshots (если ещё не в provider_forecasts)
+    # Для open_meteo догружаем исторические оценки по уже закрытым событиям из snapshots
+    # (если ещё не в provider_forecasts). Точечно по condition_id — индекс ws_cid_ts_idx,
+    # вместо JOIN snapshots × markets по миллионам строк.
     if actuals:
-        snap_rows = conn.execute(
-            """select lower(m.city) as ck, m.target_date as td, m.unit as u,
-                      avg(s.ens_mean) as mu, avg(s.ens_std) as sd, max(s.ts) as ts
-               from snapshots s
-               join markets m on m.condition_id = s.condition_id
-               where m.outcome = 'Yes' and s.ens_mean is not null
-               group by lower(m.city), m.target_date"""
-        ).fetchall()
-        for r in snap_rows:
-            key = (str(r["ck"]), str(r["td"]))
-            if key not in by_prov["open_meteo"]:
+        for key, cid in actuals_cid.items():
+            if key in by_prov["open_meteo"]:
+                continue
+            row = conn.execute(
+                "select avg(ens_mean) as mu, avg(ens_std) as sd, max(ts) as ts from snapshots "
+                "where condition_id = ? and ens_mean is not null",
+                (cid,),
+            ).fetchone()
+            if row is not None and row["mu"] is not None:
                 by_prov["open_meteo"][key] = (
-                    float(r["mu"]), max(0.8, float(r["sd"] or 1.2)), str(r["u"] or "C"), float(r["ts"] or 0.0),
+                    float(row["mu"]), max(0.8, float(row["sd"] or 1.2)),
+                    str(actuals[key][2] or "C"), float(row["ts"] or 0.0),
                 )
 
     # Читаем backoff Open-Meteo и Яндекс из kv_cache
@@ -3145,7 +3193,8 @@ def _build_dashboard_summary(target: Path, now: float, *, control: bool = False,
         tot_bk = int(conn.execute("select count(*) from markets").fetchone()[0])
         res_ev = int(conn.execute("select count(distinct event_key) from markets where outcome in ('Yes','No')").fetchone()[0])
         tot_sn = int(conn.execute("select coalesce(max(id), 0) from snapshots").fetchone()[0])
-        last_ts = conn.execute("select max(ts) from snapshots").fetchone()[0]
+        ts_row = conn.execute("select ts from snapshots order by ts desc limit 1").fetchone()
+        last_ts = float(ts_row[0]) if ts_row is not None and ts_row[0] is not None else None
         age_sec = None if last_ts is None else max(0.0, round(now - float(last_ts), 1))
 
         acc = conn.execute("select cash, started_at from paper_account where id = 1").fetchone()
@@ -3208,26 +3257,25 @@ def _build_dashboard_summary(target: Path, now: float, *, control: bool = False,
             curve = [{"observed_at": acc["started_at"] if acc else _now_iso(), "equity": START_CASH}]
         curve.append({"observed_at": _now_iso(), "equity": round(equity, 2)})
 
-        # Топ живых перекосов по активным торгуемым вёдрам (исключая решённые 0.001 / 0.999)
+        # Топ живых перекосов по активным торгуемым вёдрам (исключая решённые 0.001 / 0.999).
+        # Используем последний срез (ws_ts_idx) вместо GROUP BY max(id) по всей таблице.
         cutoff = now - 1800
-        latest_rows = conn.execute(
-            """select m.city, m.target_date, m.unit, m.bucket_label, m.liq,
-                      s.ts, s.p_ens_yes, s.ens_mean, s.ens_std, s.ens_n, s.metar_max,
-                      s.yes_bid, s.yes_ask, s.no_bid, s.no_ask, s.edge_yes, s.edge_no
-               from snapshots s
-               join (
-                 select condition_id, max(id) as max_id
-                 from snapshots
-                 where ts >= ?
-                 group by condition_id
-               ) last on last.max_id = s.id
-               join markets m on m.condition_id = s.condition_id
-               where m.outcome is null
-                 and ((s.yes_ask between 0.08 and 0.92) or (s.no_ask between 0.08 and 0.92))
-               order by max(ifnull(s.edge_yes, -9), ifnull(s.edge_no, -9)) desc
-               limit 50""",
-            (cutoff,),
-        ).fetchall()
+        if last_ts is not None and last_ts >= cutoff:
+            latest_rows = conn.execute(
+                """select m.city, m.target_date, m.unit, m.bucket_label, m.liq,
+                          s.ts, s.p_ens_yes, s.ens_mean, s.ens_std, s.ens_n, s.metar_max,
+                          s.yes_bid, s.yes_ask, s.no_bid, s.no_ask, s.edge_yes, s.edge_no
+                   from snapshots s
+                   join markets m on m.condition_id = s.condition_id
+                   where s.ts = ?
+                     and m.outcome is null
+                     and ((s.yes_ask between 0.08 and 0.92) or (s.no_ask between 0.08 and 0.92))
+                   order by max(ifnull(s.edge_yes, -9), ifnull(s.edge_no, -9)) desc
+                   limit 50""",
+                (last_ts,),
+            ).fetchall()
+        else:
+            latest_rows = []
         live_edges = []
         for r in latest_rows:
             ey = r["edge_yes"] if r["edge_yes"] is not None else -9.0
@@ -3268,7 +3316,7 @@ def _build_dashboard_summary(target: Path, now: float, *, control: bool = False,
             "liveEdges": live_edges,
             "byCity": by_city,
             "orders": orders,
-            "providers": [] if control else compute_provider_quality(conn, now),
+            "providers": [] if control else _cached_provider_quality(conn, str(target), now),
             "backtest": {"resolvedEvents": 0, "trainEvents": 0, "testEvents": 0, "minConfirm": MIN_CONFIRM, "ready": False, "strategies": []} if control else _cached_backtest(conn, (str(target), res_ev), now),
             "paper": {
                 "start": START_CASH,
@@ -3504,6 +3552,7 @@ def run_control_cycle(
             rows, now_ts, px_min=px_min, px_max=px_max, allowed_sides=allowed_sides,
             min_hours=min_hours, cancel_hours=cancel_hours, use_stop=use_stop,
             min_p_side=min_p_side, min_gap_mid=min_gap_mid,
+            persist_snapshots=False,
         )
     else:
         stats = {"saved": 0, "filled": 0, "placed": 0, "stopped": 0}

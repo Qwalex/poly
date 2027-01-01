@@ -2097,6 +2097,70 @@ class TestWeatherLiveBook(unittest.TestCase):
         self.assertEqual(r3["placed"], 0)
         self.assertEqual(we.db_path_no50h30s().name, "weather_no50h30s.sqlite")
 
+    def test_snapshot_retention_and_control_books_keep_latest_only(self) -> None:
+        # Контрольная книга не копит историю снимков: после двух циклов остаётся только последний срез.
+        folder = Path(tempfile.mkdtemp())
+        ctrl = we.WeatherStore(folder / "weather_no30.sqlite")
+        t0 = time.time()
+        row = {
+            "condition_id": "wc-keep", "event_key": "london:2026-12-24", "city": "London", "city_key": "london",
+            "target_date": "2026-12-24", "unit": "C", "bucket_label": "12°C",
+            "title": "London 12°C Dec 24?", "yes_token": "ty", "no_token": "tn",
+            "liq": 3000.0, "hours_left": 24.0, "p_ens_yes": 0.30, "ens_mean": 12.0,
+            "ens_std": 0.8, "ens_n": 120, "metar_max": None,
+            "yes_bid": 0.40, "yes_ask": 0.42, "no_bid": 0.58, "no_ask": 0.60,
+            "edge_yes": -0.12, "edge_no": 0.10,
+        }
+        ctrl.process_cycle([row], t0, px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX,
+                           allowed_sides=("No",), persist_snapshots=False)
+        ctrl.process_cycle([row], t0 + 300.0, px_min=we.NO30_PX_MIN, px_max=we.NO30_PX_MAX,
+                           allowed_sides=("No",), persist_snapshots=False)
+        with ctrl._connect(readonly=True) as conn:
+            self.assertEqual(conn.execute("select count(*) from snapshots").fetchone()[0], 1)
+            self.assertAlmostEqual(float(conn.execute("select max(ts) from snapshots").fetchone()[0]), t0 + 300.0)
+        # Основная книга копит историю, а retention по prune_before удаляет только старые строки.
+        main_store = we.WeatherStore(folder / "weather.sqlite")
+        main_store.process_cycle([row], t0)
+        main_store.process_cycle([row], t0 + 300.0)
+        main_store.process_cycle([row], t0 + 600.0, prune_before=t0 + 450.0)
+        with main_store._connect(readonly=True) as conn:
+            self.assertEqual(conn.execute("select count(*) from snapshots").fetchone()[0], 1)
+            self.assertAlmostEqual(float(conn.execute("select max(ts) from snapshots").fetchone()[0]), t0 + 600.0)
+
+    def test_provider_quality_uses_point_lookups_and_summary_edges_latest_snapshot(self) -> None:
+        folder = Path(tempfile.mkdtemp())
+        store = we.WeatherStore(folder / "weather.sqlite")
+        t0 = time.time()
+        base = {
+            "condition_id": "wc-pq", "event_key": "london:2026-12-24", "city": "London", "city_key": "london",
+            "target_date": "2026-12-24", "unit": "C", "bucket_label": "12°C",
+            "title": "London 12°C Dec 24?", "yes_token": "ty", "no_token": "tn",
+            "liq": 3000.0, "hours_left": 24.0, "p_ens_yes": 0.65, "ens_mean": 12.0,
+            "ens_std": 0.8, "ens_n": 120, "metar_max": None,
+            "yes_bid": 0.54, "yes_ask": 0.57, "no_bid": 0.43, "no_ask": 0.46,
+            "edge_yes": 0.08, "edge_no": -0.11,
+        }
+        store.process_cycle([base], t0)
+        store.set_outcome("wc-pq", "Yes")
+        # В provider_forecasts no записи open_meteo — качество должно догрузиться точечно из snapshots.
+        with store._connect(readonly=True) as conn:
+            pq = we.compute_provider_quality(conn, t0 + 100.0)
+        om = next(p for p in pq if p["id"] == "open_meteo")
+        self.assertEqual(om["evaluated"], 1)
+        self.assertIsNotNone(om["maeC"])
+        # Сводка main-книги берёт liveEdges с последнего среза; второй срез со сменой ask попадает в топ.
+        row2 = {
+            **base, "condition_id": "wc-pq2", "event_key": "paris:2026-12-24",
+            "city": "Paris", "city_key": "paris", "title": "Paris 12°C Dec 24?",
+            "yes_bid": 0.40, "yes_ask": 0.42, "no_bid": 0.58, "no_ask": 0.60,
+            "edge_yes": 0.23, "edge_no": -0.18,
+        }
+        store.process_cycle([row2], t0 + 300.0)
+        summary = we.dashboard_summary(store.path)
+        self.assertEqual(summary["liveEdges"][0]["city"], "Paris")
+        import json
+        json.dumps(summary, allow_nan=False)
+
 
 if __name__ == "__main__":
     unittest.main()
