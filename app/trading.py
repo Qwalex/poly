@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -344,7 +345,7 @@ class Exchange:
         try:
             client = ClobClient(**kwargs)
             if "creds" not in kwargs:
-                client.set_api_creds(client.create_or_derive_api_key())
+                client.set_api_creds(ensure_api_creds(client))
         except Exception as exc:
             self.error = _safe(str(exc))[:300]
             raise RuntimeError(self.error) from exc
@@ -495,14 +496,22 @@ class Exchange:
             except TypeError:
                 args = MarketOrderArgs(**kwargs)
             options = _order_options(PartialCreateOrderOptions, preview)
-            try:
-                resp = client.create_and_post_market_order(
-                    order_args=args, options=options, order_type=OrderType.FAK)
-            except Exception as exc:
-                killed = _fok_killed(exc)
-                if killed:
-                    return killed
-                raise
+            resp = None
+            for attempt in range(2):
+                try:
+                    resp = client.create_and_post_market_order(
+                        order_args=args, options=options, order_type=OrderType.FAK)
+                    break
+                except Exception as exc:
+                    killed = _fok_killed(exc)
+                    if killed:
+                        return killed
+                    if attempt == 0 and is_rate_limited(exc):
+                        time.sleep(rate_limit_wait_s(exc))
+                        continue
+                    raise
+            if resp is None:
+                raise RuntimeError("биржа не ответила на рыночный ордер")
             plain = _plain(resp)
             log.debug("ответ биржи %s", _safe(json.dumps(plain, ensure_ascii=False, default=str)[:1500]))
             parsed = _parse_order(plain if isinstance(plain, dict) else {}, preview["stake"], preview["limit"])
@@ -532,6 +541,57 @@ def _hex_body(value: str) -> str:
 def _is_hex(value: str, size: int) -> bool:
     body = _hex_body(value)
     return len(body) == size and all(ch in "0123456789abcdefABCDEF" for ch in body)
+
+
+def _creds_api_key(creds: Any) -> str:
+    if creds is None:
+        return ""
+    if isinstance(creds, dict):
+        return str(creds.get("api_key") or creds.get("apiKey") or "").strip()
+    return str(getattr(creds, "api_key", "") or "").strip()
+
+
+def ensure_api_creds(client: Any):
+    """Сначала выводит уже существующий ключ. Создаёт новый только если derive пуст."""
+    creds = None
+    try:
+        creds = client.derive_api_key()
+    except Exception:
+        creds = None
+    if _creds_api_key(creds):
+        return creds
+    return client.create_api_key()
+
+
+_RATE_LIMIT_PAUSE_S = 2.0
+
+
+def is_rate_limited(value: Any) -> bool:
+    status = getattr(value, "status_code", None)
+    if status == 429:
+        return True
+    if isinstance(value, dict):
+        raw_status = value.get("status_code", value.get("status"))
+        if raw_status == 429 or str(raw_status) == "429":
+            return True
+        text = " ".join(str(value.get(key) or "") for key in ("reason", "error", "errorMsg", "message"))
+    else:
+        text = str(value or "")
+    low = text.lower()
+    return (
+        "too many requests" in low
+        or "status_code=429" in low
+        or "status code 429" in low
+        or low.strip().startswith("429")
+    )
+
+
+def rate_limit_wait_s(value: Any) -> float:
+    text = str(value or "")
+    match = re.search(r"retry-after[:\s]+(\d+(?:\.\d+)?)", text, re.I)
+    if match:
+        return min(30.0, max(0.5, float(match.group(1))))
+    return _RATE_LIMIT_PAUSE_S
 
 
 def _key_problem(env_suffix: str = "") -> str | None:

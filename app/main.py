@@ -741,14 +741,14 @@ async def lifespan(app: FastAPI):
     tfs: dict[str, dict] = {}
     # Один пул на все режимы. Свой клиент у каждого из 22 сборщиков открывал сотню рукопожатий
     # разом, Gamma и CLOB отвечали ConnectTimeout, и тик занимал минуту.
-    # Клиент цен не ходит в Gamma. Пакет цен — одна попытка.
-    # Срок 3 с: ответ CLOB с этой машины приходит примерно за 2,5 с, при 2 с цена не успевала ни разу.
+    # Клиент цен не ходит в Gamma. Пакет цен — две попытки.
+    # Срок 8 с: рукопожатие TLS иногда не укладывается в 3 с при нагрузке, ответ CLOB обычно ~2,5 с.
     try:
         from app import clob_http
         clob_http.install()
     except Exception:
         pass
-    live = PolymarketClient(concurrency=8, timeout=3, attempts=1)
+    live = PolymarketClient(concurrency=8, timeout=8, attempts=2)
     resolve = PolymarketClient(concurrency=2, timeout=6, attempts=2)
     bg = PolymarketClient(concurrency=2)
     # Текущее окно — одна короткая попытка Gamma. Клиент обслуживания ходит по 30 с пять раз

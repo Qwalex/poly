@@ -146,43 +146,61 @@ class CLOBLiveExecutor:
         sz = round(max(MIN_SHARES, float(shares)), 2)
         if not (0.01 <= px <= 0.99) or sz < MIN_SHARES - 1e-9:
             return {"ok": False, "status": "invalid", "order_id": "", "reason": f"bad params px={px} sz={sz}"}
-        try:
-            meta = self._book_meta(token_id)
-            opts = self._order_options(meta)
-            kwargs = {
-                **self._asset_kwarg(token_id, meta),
-                "price": px,
-                "size": sz,
-                "side": Side.BUY,
-            }
-            with self.exchange._lock:
-                cl = self._client()
-                args = OrderArgs(**kwargs)
-                resp = cl.create_and_post_order(
-                    order_args=args,
-                    options=opts,
-                    order_type=OrderType.GTC,
-                    post_only=True,
-                )
-            plain = _plain(resp) if not isinstance(resp, dict) else resp
-            oid = str(plain.get("orderID") or plain.get("orderId") or plain.get("id") or "").strip()
-            status = str(plain.get("status") or "").lower()
-            err = str(plain.get("errorMsg") or plain.get("error") or "").strip()
-            success = plain.get("success", True)
-            if oid and success is not False and not err:
-                return {"ok": True, "status": status or "live", "order_id": oid, "reason": ""}
-            return {
-                "ok": False,
-                "status": status or "rejected",
-                "order_id": oid,
-                "reason": _safe_text(err or f"status={status or 'rejected'}"),
-            }
-        except Exception as exc:
-            msg = _safe_text(exc)
-            low = msg.lower()
-            if "post-only" in low or "post only" in low or "crosses book" in low:
-                return {"ok": False, "status": "post_only_rejected", "order_id": "", "reason": "post_only пересёк стакан"}
-            return {"ok": False, "status": "error", "order_id": "", "reason": msg}
+        last_rate_limit = ""
+        for attempt in range(2):
+            try:
+                meta = self._book_meta(token_id)
+                opts = self._order_options(meta)
+                kwargs = {
+                    **self._asset_kwarg(token_id, meta),
+                    "price": px,
+                    "size": sz,
+                    "side": Side.BUY,
+                }
+                with self.exchange._lock:
+                    cl = self._client()
+                    args = OrderArgs(**kwargs)
+                    resp = cl.create_and_post_order(
+                        order_args=args,
+                        options=opts,
+                        order_type=OrderType.GTC,
+                        post_only=True,
+                    )
+                plain = _plain(resp) if not isinstance(resp, dict) else resp
+                oid = str(plain.get("orderID") or plain.get("orderId") or plain.get("id") or "").strip()
+                status = str(plain.get("status") or "").lower()
+                err = str(plain.get("errorMsg") or plain.get("error") or "").strip()
+                success = plain.get("success", True)
+                if oid and success is not False and not err:
+                    return {"ok": True, "status": status or "live", "order_id": oid, "reason": ""}
+                reason = _safe_text(err or f"status={status or 'rejected'}")
+                from app.trading import is_rate_limited, rate_limit_wait_s
+                if attempt == 0 and (is_rate_limited(plain) or is_rate_limited(reason)):
+                    last_rate_limit = reason
+                    time.sleep(rate_limit_wait_s(reason or plain))
+                    continue
+                if is_rate_limited(plain) or is_rate_limited(reason):
+                    return {"ok": False, "status": "error", "order_id": oid, "reason": reason or "rate limit 429"}
+                return {
+                    "ok": False,
+                    "status": status or "rejected",
+                    "order_id": oid,
+                    "reason": reason,
+                }
+            except Exception as exc:
+                msg = _safe_text(exc)
+                low = msg.lower()
+                if "post-only" in low or "post only" in low or "crosses book" in low:
+                    return {"ok": False, "status": "post_only_rejected", "order_id": "", "reason": "post_only пересёк стакан"}
+                from app.trading import is_rate_limited, rate_limit_wait_s
+                if attempt == 0 and is_rate_limited(exc):
+                    last_rate_limit = msg
+                    time.sleep(rate_limit_wait_s(exc))
+                    continue
+                if is_rate_limited(exc):
+                    return {"ok": False, "status": "error", "order_id": "", "reason": msg or last_rate_limit or "rate limit 429"}
+                return {"ok": False, "status": "error", "order_id": "", "reason": msg}
+        return {"ok": False, "status": "error", "order_id": "", "reason": last_rate_limit or "rate limit 429"}
 
     def cancel_order(self, order_id: str) -> dict:
         if not order_id:
@@ -275,6 +293,8 @@ class CLOBLiveExecutor:
                     "allowance": prev.get("allowance"),
                     "reason": _safe_text(prev["skip"]),
                 }
+            from app.trading import is_rate_limited
+            # Exchange.post уже делает один повтор при 429.
             res = self.exchange.post(prev)
             oid = str(res.get("order_id") or "")
             filled_usd = float(res.get("filled_usd") or 0.0)
@@ -288,16 +308,21 @@ class CLOBLiveExecutor:
                 fill_px = float(limit_px)
             if filled_usd > 0 and shares <= 0 and fill_px:
                 shares = filled_usd / fill_px
+            status = "filled" if filled_usd > 0 else str(res.get("status") or "rejected")
+            reason = _safe_text(res.get("reason") or "")
+            if filled_usd <= 0 and (is_rate_limited(res) or is_rate_limited(reason)):
+                status = "error"
+                reason = reason or "rate limit 429"
             return {
                 "ok": filled_usd > 0 and shares > 0,
-                "status": "filled" if filled_usd > 0 else str(res.get("status") or "rejected"),
+                "status": status,
                 "order_id": oid,
                 "filled_usd": filled_usd,
                 "shares": shares,
                 "fill_price": fill_px,
                 "balance": prev.get("balance"),
                 "allowance": prev.get("allowance"),
-                "reason": _safe_text(res.get("reason") or ""),
+                "reason": reason,
             }
         except Exception as exc:
             return {

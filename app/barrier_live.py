@@ -1294,6 +1294,7 @@ class BarrierLiveBook:
                 if self._place_taker(ex, plan, stake, f_ask):
                     taker_n += 1
                     placed += 1
+                time.sleep(0.4)
             else:
                 lim = be._cents(min(f_bid, p_side - MAKER_MARGIN))
                 if not (PX_MIN <= lim <= PX_MAX) or (p_side - lim) < MAKER_MARGIN - 1e-9:
@@ -1309,6 +1310,7 @@ class BarrierLiveBook:
                 shares = max(MIN_SHARES, round(stake / lim, 2))
                 if self._place_maker(ex, plan, lim, stake, shares):
                     placed += 1
+                time.sleep(0.4)
         self.record_equity()
         return {"riskMode": False, "cancelled": cancelled, "placed": placed, "taker": taker_n}
 

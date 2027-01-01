@@ -228,7 +228,7 @@ class PolymarketClient:
         # Рукопожатий мало, потому что одновременные тики уже слиты в один вызов, и слотов всего несколько.
         cap = max(1.0, float(self._timeout))
         return httpx.AsyncClient(
-            timeout=httpx.Timeout(cap, connect=min(3.0, cap), pool=1.0),
+            timeout=httpx.Timeout(cap, connect=min(8.0, cap), pool=1.0),
             headers={"User-Agent": "polyhistory/0.1"},
             trust_env=False,
             limits=httpx.Limits(
