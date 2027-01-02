@@ -60,6 +60,42 @@ except ImportError:  # pragma: no cover
 
 log = logging.getLogger("app.barrier_live")
 
+CURVE_LIMIT = 1500
+CURVE_TAIL = 750
+
+
+def sample_equity_rows(conn: sqlite3.Connection, limit: int = CURVE_LIMIT, tail: int = CURVE_TAIL) -> list:
+    """Кривая для графика: вся история, но не больше ~limit точек.
+
+    Свежий хвост оставляем целиком, старую часть прореживаем. Иначе /api/barrier-live
+    отдаёт сотни тысяч точек и страница перестаёт открываться.
+    """
+    n = int(conn.execute("select count(*) from equity").fetchone()[0] or 0)
+    if n <= limit:
+        return conn.execute("select observed_at, equity from equity order by id asc").fetchall()
+    tail_rows = list(conn.execute(
+        "select id, observed_at, equity from equity order by id desc limit ?",
+        (tail,),
+    ).fetchall())
+    tail_rows.reverse()
+    cutoff = int(tail_rows[0]["id"])
+    head_n = int(conn.execute("select count(*) from equity where id < ?", (cutoff,)).fetchone()[0] or 0)
+    head_budget = max(1, limit - tail)
+    step = max(1, (head_n + head_budget - 1) // head_budget)
+    head = conn.execute(
+        """
+        select observed_at, equity from (
+            select observed_at, equity, row_number() over (order by id) as rn
+            from equity
+            where id < ?
+        )
+        where rn = 1 or (rn % ?) = 0
+        order by rn
+        """,
+        (cutoff, step),
+    ).fetchall()
+    return list(head) + tail_rows
+
 ENV_SUFFIX = "_2"
 DEFAULT_BUDGET = 42.0
 BUDGET_CAP = 50.0
@@ -1419,7 +1455,7 @@ class BarrierLiveBook:
             ).fetchall()]
             recent = [dict(r) for r in conn.execute("select * from live_orders order by id desc limit 50").fetchall()]
             events = [dict(r) for r in conn.execute("select * from events_log order by id desc limit 40").fetchall()]
-            snaps = conn.execute("select observed_at, equity from equity order by id asc").fetchall()
+            snaps = sample_equity_rows(conn)
             locked = self._locked_orders_conn(conn)
 
         open_cost = open_val = open_pnl = 0.0

@@ -1691,7 +1691,7 @@ class PFairLiveBook:
         if eq_rows:
             if len(eq_rows) > 1500:
                 head, tail = eq_rows[:-750], eq_rows[-750:]
-                step = max(1, len(head) // 750)
+                step = max(1, (len(head) + 749) // 750)
                 sampled = [head[0]] + head[1::step] + tail
             else:
                 sampled = eq_rows

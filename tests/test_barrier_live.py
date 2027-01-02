@@ -405,6 +405,17 @@ class BarrierLiveBookTests(unittest.TestCase):
         self.assertEqual(pos["status"], "closed")
         self.assertAlmostEqual(pos["pnl"], 5.0 - 2.5, places=6)
 
+    def test_summary_curve_is_downsampled(self) -> None:
+        with self.book._lock, self.book._connect() as conn:
+            conn.executemany(
+                "insert into equity (observed_at, cash, equity, wallet_balance) values (?, 42, ?, null)",
+                [(f"2027-01-01T00:{i // 60:02d}:{i % 60:02d}+00:00", 40.0 + (i % 9)) for i in range(2200)],
+            )
+        curve = self.book.summary()["curve"]
+        self.assertGreater(len(curve), 100)
+        self.assertLessEqual(len(curve), bl.CURVE_LIMIT + 2)
+        self.assertAlmostEqual(float(curve[0]["equity"]), float(self.book.summary()["budget"]), places=2)
+
     def test_env_budget_configured(self) -> None:
         saved = os.environ.get("BARRIER_LIVE_BUDGET")
         os.environ["BARRIER_LIVE_BUDGET"] = "35"
